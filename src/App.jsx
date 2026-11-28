@@ -5180,7 +5180,7 @@ function SelectConta({ centros, value, onChange, natureza, style }) {
   useEffect(() => { if (aberto && listaRef.current) { const el = listaRef.current.querySelector(`[data-i="${hl}"]`); if (el) el.scrollIntoView({ block: "nearest" }); } }, [hl, aberto]);
   let grupoAnt = "";
   return (
-    <div style={{ position: "relative", display: "inline-block", minWidth: style?.minWidth || 200, maxWidth: style?.maxWidth, width: style?.width || "100%", opacity: style?.opacity }}>
+    <div style={{ position: "relative", display: "inline-block", minWidth: style?.minWidth || 0, maxWidth: style?.maxWidth, width: style?.width || "100%", opacity: style?.opacity }}>
       <input ref={inpRef} value={aberto ? q : (sel ? rotulo(sel) : "")} placeholder={aberto ? "digite código ou nome..." : "— sem conta —"}
         onFocus={abrir} onClick={() => { if (!aberto) abrir(); }} onBlur={() => setTimeout(() => setAberto(false), 150)}
         onChange={(e) => { setQ(e.target.value); setHl(1); if (!aberto) abrir(); }}
@@ -5306,6 +5306,11 @@ function FormLancamento({ session, setErro, centros, valorInicial, ehNovo, onSal
   const [f, setF] = useState(valorInicial);
   const set = (k, v) => setF((x) => ({ ...x, [k]: v }));
   const natureza = f.tipo === "receber" ? "receita" : "despesa";
+  // despesa variável deve apontar o evento (PR) — senão o botão Custos do orçamento fica zerado
+  const contaSel = centros.find((c) => String(c.id) === String(f.centroCustoId));
+  const pedeEvento = f.tipo === "pagar" && contaSel?.classificacao === "variavel" && !f.orcamentoId;
+  const [confirmaSemEvento, setConfirmaSemEvento] = useState(false);
+  useEffect(() => { setConfirmaSemEvento(false); }, [pedeEvento]);
   const listaId = `pessoas-${f.tipo}`;
   const candidatos = pessoas.filter((p) => (f.tipo === "receber" ? p.cliente !== false : p.fornecedor !== false));
   const valorNum = numDigitado(f.valorTxt);
@@ -5398,7 +5403,8 @@ function FormLancamento({ session, setErro, centros, valorInicial, ehNovo, onSal
         </label>
       )}
 
-      <div>
+      <div style={pedeEvento ? { background: "#FFF8E6", border: `1px solid ${GOLD}`, borderRadius: 8, padding: 10 } : undefined}>
+        {pedeEvento && <div style={{ fontSize: 13, fontWeight: 700, color: "#8A6A00", marginBottom: 6 }}>⚠ Despesa variável sem evento. Qual o PR? Busque abaixo — assim o custo entra no botão Custos do orçamento.</div>}
         <div style={{ fontSize: 12, color: MUTED, marginBottom: 6 }}>
           Orçamento / evento: {f.orcamentoId ? <b style={{ color: TEXT }}>{f.orcamentoRotulo || "vinculado"}</b> : "nenhum"}
           {f.orcamentoId && <button onClick={() => { set("orcamentoId", null); set("orcamentoRotulo", ""); }} style={{ ...btnGhostSmall, marginLeft: 8, padding: "2px 8px" }}>Remover vínculo</button>}
@@ -5410,8 +5416,18 @@ function FormLancamento({ session, setErro, centros, valorInicial, ehNovo, onSal
         }} />
       </div>
       <div style={{ display: "flex", gap: 10 }}>
-        <button onClick={() => onSalvar(f)} disabled={salvando} style={btnPrimary}><Save size={15} /> {salvando ? "Salvando..." : ehNovo && n > 1 && f.repeticao !== "unica" ? `Salvar ${n} lançamentos` : "Salvar"}</button>
-        <button onClick={onCancelar} style={btnGhostSmall}>Cancelar</button>
+        {confirmaSemEvento && pedeEvento ? (
+          <>
+            <span style={{ fontSize: 13, color: "#8A6A00", fontWeight: 600, alignSelf: "center" }}>Salvar sem vincular a um evento?</span>
+            <button onClick={() => onSalvar(f)} disabled={salvando} style={btnPrimary}><Save size={15} /> {salvando ? "Salvando..." : "Sim, salvar sem evento"}</button>
+            <button onClick={() => setConfirmaSemEvento(false)} style={btnGhostSmall}>Voltar e informar o PR</button>
+          </>
+        ) : (
+          <>
+            <button onClick={() => (pedeEvento ? setConfirmaSemEvento(true) : onSalvar(f))} disabled={salvando} style={btnPrimary}><Save size={15} /> {salvando ? "Salvando..." : ehNovo && n > 1 && f.repeticao !== "unica" ? `Salvar ${n} lançamentos` : "Salvar"}</button>
+            <button onClick={onCancelar} style={btnGhostSmall}>Cancelar</button>
+          </>
+        )}
       </div>
     </div>
   );
