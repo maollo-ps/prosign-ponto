@@ -6069,7 +6069,7 @@ function ResultadoFinView({ session, setErro, centros, onAbrirEvento }) {
             <th style={thS}>Emp.</th><th style={thS}>Evento</th><th style={thS}>Cliente</th>
             <th style={{ ...thS, textAlign: "right" }}>Receita</th><th style={{ ...thS, textAlign: "right" }}>Custos diretos</th>
             <th style={{ ...thS, textAlign: "right" }}>Margem</th><th style={{ ...thS, textAlign: "right" }}>Fixos rateados</th>
-            <th style={{ ...thS, textAlign: "right" }}>Resultado</th><th style={{ ...thS, textAlign: "right" }}>%</th>
+            <th style={{ ...thS, textAlign: "right" }}>Resultado</th><th style={{ ...thS, textAlign: "right" }}>%</th>{onAbrirEvento && <th style={thS}></th>}
           </tr></thead>
           <tbody>
             {eventosVis.length === 0 && <tr><td colSpan={9} style={{ ...tdS, color: MUTED }}>Nenhuma venda nesta competência.</td></tr>}
@@ -6084,6 +6084,7 @@ function ResultadoFinView({ session, setErro, centros, onAbrirEvento }) {
                 <td style={{ ...tdS, textAlign: "right", fontFamily: FONT_MONO }}>{brl(e.fixo)}</td>
                 <td style={{ ...tdS, textAlign: "right", fontFamily: FONT_MONO, fontWeight: 700, color: e.resultado >= 0 ? "#2E7D5B" : DANGER }}>{brl(e.resultado)}</td>
                 <td style={{ ...tdS, textAlign: "right" }}>{pctFmt(e.pct)}</td>
+                {onAbrirEvento && <td style={tdS}>{e.receita > 0 && <button onClick={() => onAbrirEvento(e.id)} style={{ ...btnGhostSmall, borderColor: "#2E7D5B", color: "#2E7D5B", fontWeight: 600 }}>Custos</button>}</td>}
               </tr>
             ))}
             {tipoServ !== "todos" && eventosVis.length > 0 && (
@@ -10733,10 +10734,246 @@ function CadastrosView({ session, setErro }) {
 // =========================================================
 // Resultados (somente administradores) · análise mensal
 // =========================================================
+// =========================================================
+// Resultados · Apresentação (mês, trimestre, semestre, ano)
+// Para mostrar à equipe onde o dinheiro entra e sai e onde atacar.
+// Pode mostrar em R$ ou só em % da receita (para não expor valores).
+// =========================================================
+const NOMES_MES = ["jan", "fev", "mar", "abr", "mai", "jun", "jul", "ago", "set", "out", "nov", "dez"];
+function mesesDoPeriodo(mesRef, periodo) {
+  const [a, m] = mesRef.split("-").map(Number);
+  let ini = m, fim = m;
+  if (periodo === "tri") { ini = Math.floor((m - 1) / 3) * 3 + 1; fim = ini + 2; }
+  else if (periodo === "sem") { ini = m <= 6 ? 1 : 7; fim = ini + 5; }
+  else if (periodo === "ano") { ini = 1; fim = 12; }
+  const out = [];
+  for (let i = ini; i <= fim; i++) out.push(`${a}-${String(i).padStart(2, "0")}`);
+  return out;
+}
+function tituloPeriodo(mesRef, periodo) {
+  const [a, m] = mesRef.split("-").map(Number);
+  if (periodo === "mes") return `${NOMES_MES[m - 1]}/${a}`;
+  if (periodo === "tri") return `${Math.floor((m - 1) / 3) + 1}º trimestre de ${a}`;
+  if (periodo === "sem") return `${m <= 6 ? 1 : 2}º semestre de ${a}`;
+  return `Ano de ${a}`;
+}
+async function sbTodasPaginas(caminho, session) {
+  const out = [];
+  for (let off = 0; off < 20000; off += 1000) {
+    const r = (await sbRequest(`${caminho}&limit=1000&offset=${off}`, session)) || [];
+    out.push(...r);
+    if (r.length < 1000) break;
+  }
+  return out;
+}
+
+function ApresentacaoResultados({ session, setErro, centros, onAbrirEvento, onFechar }) {
+  const [mesRef, setMesRef] = useState(mesAtualFin());
+  const [periodo, setPeriodo] = useState("tri");
+  const [empresa, setEmpresa] = useState("todas");
+  const [emReais, setEmReais] = useState(false); // começa em %: seguro para mostrar à equipe
+  const [lancs, setLancs] = useState([]);
+  const [orcs, setOrcs] = useState([]);
+  const [carregando, setCarregando] = useState(false);
+  const porId = useMemo(() => Object.fromEntries(centros.map((c) => [c.id, c])), [centros]);
+  const nomesGrupo = useMemo(() => Object.fromEntries(centros.filter((c) => c.tipo === "sintetico").map((c) => [c.codigo, c.nome])), [centros]);
+  const meses = mesesDoPeriodo(mesRef, periodo);
+
+  useEffect(() => {
+    const ini = `${meses[0]}-01`, fimEx = mesFimFin(meses[meses.length - 1]);
+    setCarregando(true);
+    Promise.all([
+      sbTodasPaginas(`lancamentos_fin?select=*,orcamentos(evento,numero_or,empresa,contrato,clientes:pessoas(nome))&competencia=gte.${ini}&competencia=lt.${fimEx}`, session),
+      sbTodasPaginas(`orcamentos?select=*,clientes:pessoas(nome)&mes_ref=gte.${ini}&mes_ref=lt.${fimEx}&status=in.(aprovado,autorizado_faturamento,faturado)`, session),
+    ])
+      .then(([a, b]) => { setLancs(a); setOrcs(b.map(orcamentoFromRow)); })
+      .catch((e) => setErro(msgSupabase(e)))
+      .finally(() => setCarregando(false));
+  }, [mesRef, periodo]); // eslint-disable-line
+
+  // calcula mês a mês (o rateio dos fixos é feito dentro de cada mês) e soma
+  const dados = useMemo(() => {
+    const porMes = meses.map((mm) => {
+      const ls = lancs.filter((l) => String(l.competencia || "").slice(0, 7) === mm);
+      const os = orcs.filter((o) => String(o.mesRef || o.mes_ref || "").slice(0, 7) === mm);
+      const r = calcularResultado({ lancs: ls, orcs: os, centrosPorId: porId, empresaFiltro: empresa });
+      const temDespesas = ls.some((l) => l.tipo === "pagar" && (empresa === "todas" || l.empresa === empresa));
+      return { mes: mm, r, temDespesas };
+    });
+    const validos = porMes.filter((x) => x.temDespesas);
+    const tot = { receita: 0, variaveis: 0, variaveisSemEvento: 0, fixos: 0, aClassificar: 0 };
+    const porGrupo = {};
+    const ev = {};
+    validos.forEach(({ r }) => {
+      ["receita", "variaveis", "variaveisSemEvento", "fixos", "aClassificar"].forEach((k) => { tot[k] += r.tot[k] || 0; });
+      Object.entries(r.porGrupo).forEach(([g, v]) => { porGrupo[g] = (porGrupo[g] || 0) + v; });
+      r.eventos.forEach((e) => {
+        const x = ev[e.id] || (ev[e.id] = { ...e, receita: 0, direto: 0, fixo: 0 });
+        x.receita += e.receita; x.direto += e.direto; x.fixo += e.fixo;
+      });
+    });
+    tot.margem = tot.receita - tot.variaveis;
+    tot.resultado = tot.margem - tot.fixos;
+    const eventos = Object.values(ev).filter((e) => e.receita > 0).map((e) => ({ ...e, margem: e.receita - e.direto, resultado: e.receita - e.direto - e.fixo, pctMargem: (e.receita - e.direto) / e.receita }));
+    const comCusto = eventos.filter((e) => e.direto > 0);
+    return { porMes, validos, semDados: porMes.filter((x) => !x.temDespesas).map((x) => x.mes), tot, porGrupo, eventos, comCusto };
+  }, [lancs, orcs, porId, empresa, mesRef, periodo]); // eslint-disable-line
+
+  const t = dados.tot;
+  const R = t.receita || 0;
+  const pct = (v) => (R > 0 ? pctFmt(v / R) : "—");
+  const val = (v) => (emReais ? brlR(v) : pct(v));
+  const sub = (v) => (emReais ? pct(v) + " da receita" : "");
+  const corRes = t.resultado >= 0 ? "#2E7D5B" : DANGER;
+  const grupos = Object.entries(dados.porGrupo).filter(([, v]) => v > 0).sort((a, b) => b[1] - a[1]);
+  const maxG = grupos.length ? grupos[0][1] : 1;
+  const melhores = [...dados.comCusto].sort((a, b) => b.pctMargem - a.pctMargem).slice(0, 5);
+  const piores = [...dados.comCusto].sort((a, b) => a.pctMargem - b.pctMargem).slice(0, 5);
+  const maxMes = Math.max(1, ...dados.validos.map((x) => Math.max(x.r.tot.receita, x.r.tot.variaveis + x.r.tot.fixos)));
+
+  // "onde atacar": frases automáticas a partir dos números
+  const dicas = [];
+  if (grupos[0] && R > 0) dicas.push(`O maior gasto é ${nomesGrupo[grupos[0][0]] || grupos[0][0]}: ${pct(grupos[0][1])} de tudo o que entrou.${grupos[1] ? ` Em seguida vem ${nomesGrupo[grupos[1][0]] || grupos[1][0]} (${pct(grupos[1][1])}).` : ""}`);
+  if (R > 0) dicas.push(`De cada R$ 100 vendidos, R$ ${Math.round((t.variaveis / R) * 100)} vão em custo direto dos eventos e R$ ${Math.round((t.fixos / R) * 100)} na estrutura fixa — sobram R$ ${Math.round((t.resultado / R) * 100)}.`);
+  const negativos = dados.comCusto.filter((e) => e.resultado < 0);
+  if (negativos.length) dicas.push(`${negativos.length} evento${negativos.length > 1 ? "s" : ""} deu prejuízo depois do rateio dos fixos: ${negativos.slice(0, 3).map((e) => e.evento.trim()).join(", ")}${negativos.length > 3 ? "…" : ""}.`);
+  if (t.variaveisSemEvento > 0 && t.variaveis > 0) dicas.push(`${pctFmt(t.variaveisSemEvento / t.variaveis)} dos custos diretos ainda não estão ligados a um evento — enquanto isso, a margem por evento parece melhor do que é. Vincular o PR em cada compra é a primeira melhoria.`);
+  if (dados.eventos.length && dados.comCusto.length < dados.eventos.length) dicas.push(`${dados.eventos.length - dados.comCusto.length} de ${dados.eventos.length} eventos vendidos não têm nenhum custo lançado.`);
+
+  const caixa = { background: "#fff", border: `1px solid ${BORDER}`, borderRadius: 12, padding: 18 };
+  const big = (rot, v, cor, s) => (
+    <div style={{ ...caixa, padding: 16 }}>
+      <div style={{ fontSize: 13, color: MUTED }}>{rot}</div>
+      <div style={{ fontSize: 28, fontWeight: 800, color: cor || NAVY, fontFamily: FONT_MONO, marginTop: 4 }}>{v}</div>
+      {s && <div style={{ fontSize: 12, color: MUTED, marginTop: 2 }}>{s}</div>}
+    </div>
+  );
+
+  return (
+    <div className="apres-res">
+      <style>{`@media print { header, .nao-imprimir { display: none !important; } .apres-res { zoom: .78; } @page { size: A4 landscape; margin: 10mm; } }`}</style>
+      <div className="nao-imprimir" style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "flex-end", marginBottom: 16 }}>
+        <button onClick={onFechar} style={btnGhostSmall}>← Voltar aos resultados</button>
+        <Field label="Período">
+          <select value={periodo} onChange={(e) => setPeriodo(e.target.value)} style={selStyle}>
+            <option value="mes">Mês</option><option value="tri">Trimestre</option><option value="sem">Semestre</option><option value="ano">Ano</option>
+          </select>
+        </Field>
+        <Field label="Contendo o mês"><input type="month" value={mesRef} onChange={(e) => e.target.value && setMesRef(e.target.value)} style={inputStyle} /></Field>
+        <Field label="Empresa"><FiltroEmpresa value={empresa} onChange={setEmpresa} rotuloTodas="Consolidado (Prosign + VS)" /></Field>
+        <div style={{ display: "flex", border: `1px solid ${BORDER}`, borderRadius: 8, overflow: "hidden" }}>
+          <button onClick={() => setEmReais(false)} style={{ ...btnGhostSmall, border: "none", borderRadius: 0, background: !emReais ? NAVY : "#fff", color: !emReais ? "#fff" : NAVY }}>Só %</button>
+          <button onClick={() => setEmReais(true)} style={{ ...btnGhostSmall, border: "none", borderRadius: 0, background: emReais ? NAVY : "#fff", color: emReais ? "#fff" : NAVY }}>Em R$</button>
+        </div>
+        <span style={{ flex: 1 }} />
+        <button onClick={() => window.print()} style={btnPrimary}>🖨 Imprimir / PDF</button>
+      </div>
+
+      <div style={{ background: NAVY, color: "#fff", borderRadius: 12, padding: "18px 22px", marginBottom: 16, display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+        <div>
+          <div style={{ fontSize: 13, color: "#C7CEDB", letterSpacing: 1 }}>RESULTADO · {empresa === "todas" ? "PROSIGN + VS" : nomeEmpresa(empresa).toUpperCase()}</div>
+          <div style={{ fontSize: 26, fontWeight: 800 }}>{tituloPeriodo(mesRef, periodo)}</div>
+        </div>
+        <div style={{ textAlign: "right" }}>
+          <div style={{ fontSize: 13, color: "#C7CEDB" }}>Resultado operacional</div>
+          <div style={{ fontSize: 30, fontWeight: 800, color: t.resultado >= 0 ? "#8FE3B4" : "#FF9C9C", fontFamily: FONT_MONO }}>{R > 0 ? pctFmt(t.resultado / R) : "—"}{emReais ? <span style={{ fontSize: 16, marginLeft: 10 }}>{brlR(t.resultado)}</span> : null}</div>
+        </div>
+      </div>
+
+      {carregando && <div style={{ color: MUTED, marginBottom: 12 }}>Carregando...</div>}
+      {dados.semDados.length > 0 && (
+        <div style={{ background: "#FFF8E6", border: "1px solid #E8D49A", borderRadius: 8, padding: "8px 12px", fontSize: 13, marginBottom: 14 }}>
+          Fora da conta por não terem despesas lançadas no sistema: <b>{dados.semDados.map((m) => `${NOMES_MES[Number(m.slice(5)) - 1]}/${m.slice(2, 4)}`).join(", ")}</b>.
+        </div>
+      )}
+
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(190px, 1fr))", gap: 12, marginBottom: 16 }}>
+        {big("Vendas (receita)", emReais ? brlR(R) : "100%", NAVY, emReais ? `${dados.eventos.length} eventos vendidos` : `${dados.eventos.length} eventos vendidos`)}
+        {big("Custos diretos dos eventos", val(t.variaveis), "#B8860B", sub(t.variaveis))}
+        {big("Margem de contribuição", val(t.margem), "#2E7D5B", sub(t.margem))}
+        {big("Estrutura fixa", val(t.fixos), "#1D6FA5", sub(t.fixos))}
+        {big("Resultado", val(t.resultado), corRes, sub(t.resultado))}
+      </div>
+
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(420px, 1fr))", gap: 16, marginBottom: 16 }}>
+        <div style={caixa}>
+          <div style={{ fontWeight: 700, color: NAVY, marginBottom: 12 }}>Mês a mês</div>
+          {dados.validos.length === 0 && <div style={{ color: MUTED, fontSize: 13 }}>Sem meses com dados.</div>}
+          <div style={{ display: "flex", gap: 14, alignItems: "flex-end", height: 190, overflowX: "auto" }}>
+            {dados.validos.map(({ mes, r }) => {
+              const h = (v) => Math.max(2, (v / maxMes) * 150);
+              const res = r.tot.resultadoOperacional, rr = r.tot.receita;
+              return (
+                <div key={mes} style={{ display: "flex", flexDirection: "column", alignItems: "center", minWidth: 64 }}>
+                  <div style={{ fontSize: 11, fontWeight: 700, color: res >= 0 ? "#2E7D5B" : DANGER, marginBottom: 4 }}>{rr > 0 ? pctFmt(res / rr) : "—"}</div>
+                  <div style={{ display: "flex", gap: 3, alignItems: "flex-end" }}>
+                    <div title={`Vendas ${brlR(rr)}`} style={{ width: 20, height: h(rr), background: NAVY, borderRadius: "3px 3px 0 0" }} />
+                    <div style={{ display: "flex", flexDirection: "column", width: 20 }}>
+                      <div title={`Fixos ${brlR(r.tot.fixos)}`} style={{ height: h(r.tot.fixos), background: "#1D6FA5" }} />
+                      <div title={`Diretos ${brlR(r.tot.variaveis)}`} style={{ height: h(r.tot.variaveis), background: GOLD, borderRadius: 0 }} />
+                    </div>
+                  </div>
+                  <div style={{ fontSize: 12, color: MUTED, marginTop: 4 }}>{NOMES_MES[Number(mes.slice(5)) - 1]}</div>
+                </div>
+              );
+            })}
+          </div>
+          <div style={{ display: "flex", gap: 14, fontSize: 11, color: MUTED, marginTop: 8 }}>
+            <span><span style={{ display: "inline-block", width: 10, height: 10, background: NAVY, marginRight: 4 }} />Vendas</span>
+            <span><span style={{ display: "inline-block", width: 10, height: 10, background: GOLD, marginRight: 4 }} />Custos diretos</span>
+            <span><span style={{ display: "inline-block", width: 10, height: 10, background: "#1D6FA5", marginRight: 4 }} />Fixos</span>
+            <span>Número em cima = resultado do mês</span>
+          </div>
+        </div>
+
+        <div style={caixa}>
+          <div style={{ fontWeight: 700, color: NAVY, marginBottom: 12 }}>Para onde vai o dinheiro <span style={{ fontWeight: 400, color: MUTED, fontSize: 12 }}>· % sobre as vendas</span></div>
+          {grupos.slice(0, 8).map(([g, v]) => (
+            <div key={g} style={{ marginBottom: 8 }}>
+              <div style={{ display: "flex", justifyContent: "space-between", fontSize: 13 }}>
+                <span>{nomesGrupo[g] || g}</span>
+                <b style={{ fontFamily: FONT_MONO }}>{pct(v)}{emReais ? <span style={{ color: MUTED, fontWeight: 400 }}> · {brlR(v)}</span> : null}</b>
+              </div>
+              <div style={{ height: 8, background: "#EEF1F6", borderRadius: 4 }}><div style={{ width: `${(v / maxG) * 100}%`, height: 8, background: GOLD, borderRadius: 4 }} /></div>
+            </div>
+          ))}
+          {grupos.length === 0 && <div style={{ color: MUTED, fontSize: 13 }}>Sem despesas no período.</div>}
+        </div>
+      </div>
+
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(420px, 1fr))", gap: 16, marginBottom: 16 }}>
+        {[["🏆 Eventos com melhor margem", melhores], ["🔎 Eventos com menor margem", piores]].map(([tit, lista]) => (
+          <div key={tit} style={caixa}>
+            <div style={{ fontWeight: 700, color: NAVY, marginBottom: 8 }}>{tit} <span style={{ fontWeight: 400, color: MUTED, fontSize: 12 }}>· só eventos com custo lançado</span></div>
+            {lista.length === 0 && <div style={{ color: MUTED, fontSize: 13 }}>Nenhum evento com custos vinculados no período.</div>}
+            {lista.map((e) => (
+              <div key={e.id} style={{ display: "flex", justifyContent: "space-between", gap: 10, padding: "6px 0", borderTop: `1px solid ${BORDER}`, fontSize: 13 }}>
+                <span>
+                  {onAbrirEvento ? <span className="nao-imprimir-link" onClick={() => onAbrirEvento(e.id)} style={{ cursor: "pointer", textDecoration: "underline", color: NAVY }}>{e.evento}</span> : e.evento}
+                  {e.numeroOr ? <span style={{ color: MUTED }}> · PR {e.numeroOr}</span> : null}
+                </span>
+                <b style={{ fontFamily: FONT_MONO, color: e.pctMargem >= 0.5 ? "#2E7D5B" : e.pctMargem >= 0.3 ? "#B8860B" : DANGER, whiteSpace: "nowrap" }}>margem {pctFmt(e.pctMargem)}{emReais ? <span style={{ color: MUTED, fontWeight: 400 }}> · {brlR(e.receita)}</span> : null}</b>
+              </div>
+            ))}
+          </div>
+        ))}
+      </div>
+
+      <div style={{ ...caixa, borderLeft: `5px solid ${GOLD}` }}>
+        <div style={{ fontWeight: 700, color: NAVY, marginBottom: 8 }}>🎯 Onde atacar</div>
+        {dicas.length === 0 ? <div style={{ color: MUTED, fontSize: 13 }}>Sem dados suficientes no período.</div> : (
+          <ol style={{ margin: 0, paddingLeft: 20, fontSize: 14, lineHeight: 1.7 }}>{dicas.map((d, i) => <li key={i}>{d}</li>)}</ol>
+        )}
+      </div>
+    </div>
+  );
+}
+
 function ResultadosAdminView({ session, setErro }) {
   const [centros, setCentros] = useState([]);
   const [carregando, setCarregando] = useState(true);
   const [eventoAberto, setEventoAberto] = useState(null);
+  const [apresentando, setApresentando] = useState(false);
   useEffect(() => {
     sbRequest("centros_custo?select=*&order=codigo.asc&limit=1000", session)
       .then((rows) => setCentros(rows || []))
@@ -10744,9 +10981,13 @@ function ResultadosAdminView({ session, setErro }) {
       .finally(() => setCarregando(false));
   }, []); // eslint-disable-line
   if (eventoAberto) return <CustosEventoView orcamentoId={eventoAberto} session={session} setErro={setErro} onVoltar={() => setEventoAberto(null)} />;
+  if (apresentando && !carregando) return <ApresentacaoResultados session={session} setErro={setErro} centros={centros} onAbrirEvento={setEventoAberto} onFechar={() => setApresentando(false)} />;
   return (
     <div>
-      <h2 style={{ margin: "0 0 6px", fontSize: 18, fontWeight: 700 }}>Resultados</h2>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+        <h2 style={{ margin: "0 0 6px", fontSize: 18, fontWeight: 700 }}>Resultados</h2>
+        <button onClick={() => setApresentando(true)} style={btnPrimary}>📊 Apresentação (mês, trimestre, ano)</button>
+      </div>
       <p style={{ margin: "0 0 16px", color: MUTED, fontSize: 13 }}>Análise mensal por competência. Clique no nome de um evento para ver os custos reais e o rateio dos fixos.</p>
       {carregando ? <div style={{ color: MUTED, fontSize: 13 }}>Carregando...</div> : <ResultadoFinView session={session} setErro={setErro} centros={centros} onAbrirEvento={setEventoAberto} />}
     </div>
