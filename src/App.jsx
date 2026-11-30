@@ -9501,7 +9501,19 @@ const TIPOS_ANOTACAO = [
   { id: "outro", label: "Outro", icone: "•", cor: "#7A7A7A" },
 ];
 const tipoAnotacao = (id) => TIPOS_ANOTACAO.find((t) => t.id === id) || TIPOS_ANOTACAO[0];
-const anotacaoVazia = (data) => ({ data, hora: "", hora_fim: "", tipo: "observacao", pessoa: "", texto: "", fornecedor_id: null, servico: "", valor: "" });
+const anotacaoVazia = (data) => ({ data, hora: "", hora_fim: "", tipo: "observacao", pessoa: "", texto: "", fornecedor_id: null, servico: "", valor: "", repetir: 0, soUteis: true });
+// próximas datas para repetir uma anotação (pula sábado e domingo se pedido)
+function datasRepeticao(inicio, n, soUteis) {
+  const out = [];
+  let d = inicio;
+  while (out.length < n) {
+    d = somaDias(d, 1);
+    const dow = new Date(`${d}T12:00:00`).getDay();
+    if (soUteis && (dow === 0 || dow === 6)) continue;
+    out.push(d);
+  }
+  return out;
+}
 const SERVICOS_TERCEIRO = ["Motorista", "Técnico / manutenção de equipamento", "Montador", "Eletricista", "Frete / transporte", "Locação de equipamento", "Segurança", "Limpeza"];
 const faixaHora = (a) => { const h1 = a.hora ? a.hora.slice(0, 5) : ""; const h2 = a.hora_fim ? a.hora_fim.slice(0, 5) : ""; return h1 && h2 ? `${h1}–${h2}` : h1 || (h2 ? `até ${h2}` : ""); };
 const tarefaVazia = (data) => ({ data, hora: "", tipo: "montagem", descricao: "", equipe: [], freelas: 0, veiculo: "", os_id: "", obs: "" });
@@ -9555,7 +9567,11 @@ function AgendaLogistica({ session, setErro, lista, nomesEquipe, onAbrirOS }) {
     };
     try {
       if (anot.id) await sbRequest(`agenda_anotacoes?id=eq.${anot.id}`, session, { method: "PATCH", body: corpo });
-      else await sbRequest("agenda_anotacoes", session, { method: "POST", body: { ...corpo, criado_por_nome: meuNome || null } });
+      else {
+        const extras = datasRepeticao(anot.data, Math.max(0, Number(anot.repetir) || 0), anot.soUteis !== false);
+        const linhas = [anot.data, ...extras].map((dt) => ({ ...corpo, data: dt, criado_por_nome: meuNome || null }));
+        await sbRequest("agenda_anotacoes", session, { method: "POST", body: linhas.length === 1 ? linhas[0] : linhas });
+      }
       setAnot(anotacaoVazia(anot.data));
       const r = await sbRequest(`agenda_anotacoes?select=*&data=gte.${inicio}&data=lte.${fim}&order=hora.asc.nullsfirst,criado_em.asc`, session);
       setAnotacoes(r || []);
@@ -9743,7 +9759,22 @@ function AgendaLogistica({ session, setErro, lista, nomesEquipe, onAbrirOS }) {
                 </>
               )}
               <input value={x.texto} onChange={(e) => setX("texto", e.target.value)} onKeyDown={(e) => e.key === "Enter" && salvarAnotacao()} placeholder={x.tipo === "fornecedor" ? "Motivo (ex.: manutenção da impressora, levar palco)" : "Escreva o que aconteceu ou o que precisa ser feito…"} style={{ ...inputStyle, flex: 1, minWidth: 220 }} />
-              <button onClick={() => (anot && anot.data === d ? salvarAnotacao() : null)} disabled={!editando} style={btnPrimary}>{editando?.id ? "Salvar" : "+ Anotar"}</button>
+              {!editando?.id && (() => {
+                const n = Number(x.repetir) || 0;
+                const datas = n ? datasRepeticao(d, n, x.soUteis !== false) : [];
+                return (
+                  <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", width: "100%", fontSize: 12, color: x.pessoa ? NAVY : MUTED, background: n ? "#E8EEF8" : "transparent", borderRadius: 6, padding: n ? "4px 8px" : 0 }}>
+                    <span>↻ Continua nos próximos dias?</span>
+                    <select value={n} onChange={(e) => setX("repetir", Number(e.target.value))} style={{ ...selStyle, width: "auto", fontSize: 12, padding: "4px 8px" }}>
+                      <option value={0}>Não, só neste dia</option>
+                      {Array.from({ length: 20 }, (_, i) => i + 1).map((k) => <option key={k} value={k}>Sim, mais {k} dia{k > 1 ? "s" : ""}</option>)}
+                    </select>
+                    {n > 0 && <label style={{ display: "flex", alignItems: "center", gap: 4, cursor: "pointer" }}><input type="checkbox" checked={x.soUteis !== false} onChange={(e) => setX("soUteis", e.target.checked)} /> pular sábado e domingo</label>}
+                    {n > 0 && <span style={{ color: MUTED }}>→ também em {datas.map((dt) => fmtDataBR(dt).slice(0, 5)).join(", ")}</span>}
+                  </div>
+                );
+              })()}
+              <button onClick={() => (anot && anot.data === d ? salvarAnotacao() : null)} disabled={!editando} style={btnPrimary}>{editando?.id ? "Salvar" : (Number(x.repetir) || 0) > 0 ? `+ Anotar (${(Number(x.repetir) || 0) + 1} dias)` : "+ Anotar"}</button>
               {editando?.id && <button onClick={() => setAnot(null)} style={btnGhostSmall}>Cancelar</button>}
             </div>
           );
