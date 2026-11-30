@@ -9567,6 +9567,12 @@ function AgendaLogistica({ session, setErro, lista, nomesEquipe, onAbrirOS }) {
     catch (e) { setErro(msgSupabase(e)); }
   }
   const anotacoesDoDia = (d) => anotacoes.filter((a) => a.data === d);
+  async function alternarConcluida(a) {
+    const corpo = a.concluida ? { concluida: false, concluida_em: null, concluida_por: null } : { concluida: true, concluida_em: new Date().toISOString(), concluida_por: meuNome || null };
+    setAnotacoes((xs) => xs.map((x) => (x.id === a.id ? { ...x, ...corpo } : x)));
+    try { await sbRequest(`agenda_anotacoes?id=eq.${a.id}`, session, { method: "PATCH", body: corpo }); }
+    catch (e) { setAnotacoes((xs) => xs.map((x) => (x.id === a.id ? a : x))); setErro(msgSupabase(e)); }
+  }
 
   async function salvarDia(d, campos) {
     const atual = dias[d] || { data: d, folga: [], empresa: [] };
@@ -9682,7 +9688,7 @@ function AgendaLogistica({ session, setErro, lista, nomesEquipe, onAbrirOS }) {
       return (
         <div style={{ marginTop: 6, borderTop: `1px dashed ${BORDER}`, paddingTop: 6, display: "grid", gap: 2 }}>
           {lista_.map((a) => { const tp = tipoAnotacao(a.tipo); return (
-            <div key={a.id} style={{ fontSize: 11, color: tp.cor }}>{tp.icone} {faixaHora(a) && <span style={{ fontFamily: FONT_MONO }}>{faixaHora(a)} </span>}{a.pessoa ? <b>{a.pessoa}{a.tipo === "fornecedor" && a.servico && a.texto !== a.servico ? ` (${a.servico})` : ""}: </b> : null}<span style={{ color: TEXT }}>{a.texto}</span></div>
+            <div key={a.id} style={{ fontSize: 11, color: tp.cor, opacity: a.concluida ? 0.55 : 1, textDecoration: a.concluida ? "line-through" : "none" }}>{a.concluida ? "✔ " : ""}{tp.icone} {faixaHora(a) && <span style={{ fontFamily: FONT_MONO }}>{faixaHora(a)} </span>}{a.pessoa ? <b>{a.pessoa}{a.tipo === "fornecedor" && a.servico && a.texto !== a.servico ? ` (${a.servico})` : ""}: </b> : null}<span style={{ color: TEXT }}>{a.texto}</span></div>
           ); })}
         </div>
       );
@@ -9694,15 +9700,19 @@ function AgendaLogistica({ session, setErro, lista, nomesEquipe, onAbrirOS }) {
         <div style={{ display: "grid", gap: 6 }}>
           {lista_.length === 0 && <div style={{ fontSize: 12, color: MUTED }}>Nenhuma anotação. Use a linha abaixo para registrar faltas, atestados, saídas ou qualquer observação.</div>}
           {lista_.map((a) => { const tp = tipoAnotacao(a.tipo); return (
-            <div key={a.id} style={{ display: "flex", gap: 10, alignItems: "flex-start", padding: "7px 10px", background: "#FBFAF6", borderLeft: `4px solid ${tp.cor}`, borderRadius: 6 }}>
+            <div key={a.id} style={{ display: "flex", gap: 10, alignItems: "flex-start", padding: "7px 10px", background: a.concluida ? "#EEF7F1" : "#FBFAF6", borderLeft: `4px solid ${a.concluida ? "#2E7D5B" : tp.cor}`, borderRadius: 6 }}>
+              <label title={a.concluida ? "Desmarcar" : "Marcar como concluída"} style={{ display: "flex", alignItems: "center", gap: 4, cursor: "pointer", fontSize: 11, fontWeight: 700, color: a.concluida ? "#2E7D5B" : MUTED, whiteSpace: "nowrap", paddingTop: 1 }}>
+                <input type="checkbox" checked={!!a.concluida} onChange={() => alternarConcluida(a)} style={{ width: 17, height: 17, accentColor: "#2E7D5B", cursor: "pointer" }} />
+                {a.concluida ? "Concluída" : ""}
+              </label>
               <div style={{ fontFamily: FONT_MONO, fontSize: 12, minWidth: 78, color: MUTED }}>{faixaHora(a) || "—"}</div>
-              <div style={{ flex: 1, fontSize: 13 }}>
+              <div style={{ flex: 1, fontSize: 13, opacity: a.concluida ? 0.7 : 1 }}>
                 <span style={{ fontSize: 11, fontWeight: 700, color: tp.cor }}>{tp.icone} {tp.label.toUpperCase()}</span>
                 {a.pessoa && <> · <b>{a.pessoa}</b></>}
                 {a.tipo === "fornecedor" && a.servico && <> <span style={{ fontSize: 12, color: "#5B4B8A" }}>({a.servico})</span></>}
                 {a.tipo === "fornecedor" && a.pessoa && !a.fornecedor_id && <span style={{ fontSize: 10, color: "#8A5A00", marginLeft: 6 }}>(fora do cadastro)</span>}
                 {a.texto && a.texto !== tp.label && a.texto !== a.servico && <> · {a.texto}</>}
-                {a.criado_por_nome && <div style={{ fontSize: 10, color: MUTED }}>por {a.criado_por_nome}</div>}
+                {(a.criado_por_nome || a.concluida) && <div style={{ fontSize: 10, color: MUTED }}>{a.criado_por_nome ? `por ${a.criado_por_nome}` : ""}{a.concluida ? <span style={{ color: "#2E7D5B", fontWeight: 700 }}>{a.criado_por_nome ? " · " : ""}✔ concluída{a.concluida_por ? ` por ${a.concluida_por}` : ""}{a.concluida_em ? ` em ${fmtDataBR(a.concluida_em.slice(0, 10))} ${new Date(a.concluida_em).toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" })}` : ""}</span> : null}</div>}
               </div>
               <button onClick={() => setAnot({ ...a, hora: a.hora ? a.hora.slice(0, 5) : "", hora_fim: a.hora_fim ? a.hora_fim.slice(0, 5) : "", pessoa: a.pessoa || "", servico: a.servico || "", texto: a.texto === tipoAnotacao(a.tipo).label || a.texto === a.servico ? "" : a.texto })} style={btnGhostSmall}>Editar</button>
               <button onClick={() => excluirAnotacao(a)} style={btnDangerSmall}><Trash2 size={12} /></button>
@@ -9754,7 +9764,7 @@ function AgendaLogistica({ session, setErro, lista, nomesEquipe, onAbrirOS }) {
       const dia = dias[d] || {};
       const folga = dia.folga || [], empresa = dia.empresa || [];
       const anots = anotacoesDoDia(d);
-      const blocoAnot = anots.length ? `<table class="tanot"><thead><tr><th colspan="5" class="tit">ANOTAÇÕES DO DIA (${anots.length})</th></tr><tr><th style="width:80px">Horário</th><th style="width:120px">Tipo</th><th style="width:22%">Funcionário / fornecedor</th><th>Anotação</th><th style="width:90px">Anotado por</th></tr></thead><tbody>${anots.map((a) => { const tp = tipoAnotacao(a.tipo); return `<tr><td class="h1">${e(faixaHora(a) || "—")}</td><td><b style="color:${tp.cor}">${e(tp.curto || tp.label)}</b></td><td><b>${e(a.pessoa || "")}</b>${a.tipo === "fornecedor" && a.servico ? `<div class="s">${e(a.servico)}</div>` : ""}</td><td>${a.texto && a.texto !== tp.label && a.texto !== a.servico ? e(a.texto) : ""}</td><td class="s">${e(a.criado_por_nome || "")}</td></tr>`; }).join("")}</tbody></table>` : "";
+      const blocoAnot = anots.length ? `<table class="tanot"><thead><tr><th colspan="6" class="tit">ANOTAÇÕES DO DIA (${anots.length})</th></tr><tr><th class="c">OK</th><th style="width:80px">Horário</th><th style="width:120px">Tipo</th><th style="width:22%">Funcionário / fornecedor</th><th>Anotação</th><th style="width:90px">Anotado por</th></tr></thead><tbody>${anots.map((a) => { const tp = tipoAnotacao(a.tipo); return `<tr><td class="c"><span class="cx">${a.concluida ? "✔" : ""}</span></td><td class="h1">${e(faixaHora(a) || "—")}</td><td><b style="color:${tp.cor}">${e(tp.curto || tp.label)}</b></td><td><b>${e(a.pessoa || "")}</b>${a.tipo === "fornecedor" && a.servico ? `<div class="s">${e(a.servico)}</div>` : ""}</td><td>${a.texto && a.texto !== tp.label && a.texto !== a.servico ? e(a.texto) : ""}</td><td class="s">${e(a.criado_por_nome || "")}</td></tr>`; }).join("")}</tbody></table>` : "";
       const linhas = itens.length ? itens.map((i) => {
         const tp = tipoTarefa(i.tipo);
         const os = i.os ? `${numOS(i.os.numero)}${i.os.orcamentos?.numero_or ? `<div class="s">PR ${e(i.os.orcamentos.numero_or)}</div>` : ""}` : "";
