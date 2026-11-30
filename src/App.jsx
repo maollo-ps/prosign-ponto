@@ -8571,6 +8571,31 @@ function OpcoesNomes({ nomes }) {
   const vistos = new Set();
   return nomes.map((n) => { const c = primeiroNome(n); if (!c || vistos.has(c)) return null; vistos.add(c); return <option key={n} value={c}>{n}</option>; });
 }
+// freelancers contratados de uma empresa (fornecedor) + quantidade, sem nomes
+const totalFreelas = (lista) => (lista || []).reduce((a, f) => a + (Number(f.qtd) || 0), 0);
+const textoFreelas = (lista) => (lista || []).filter((f) => Number(f.qtd) > 0).map((f) => `${f.qtd} freela${Number(f.qtd) > 1 ? "s" : ""}${f.fornecedor ? ` (${f.fornecedor})` : ""}`).join(" + ");
+function CampoFreelas({ label, valor, onChange, fornecedores, listaId }) {
+  const lista = valor || [];
+  const setLinha = (i, k, v) => onChange(lista.map((f, j) => (j === i ? { ...f, [k]: v } : f)));
+  return (
+    <div style={{ marginTop: 6, background: "#F7F5EE", borderRadius: 8, padding: "6px 8px" }}>
+      <div style={{ fontSize: 11, fontWeight: 700, color: MUTED, marginBottom: 4 }}>+ FREELANCERS TERCEIRIZADOS — {label.toUpperCase()}</div>
+      {lista.map((f, i) => (
+        <div key={i} style={{ marginBottom: 6 }}>
+          <div style={{ display: "flex", gap: 6, alignItems: "center", marginBottom: 3 }}>
+            <input type="number" min={1} value={f.qtd ?? ""} onChange={(e) => setLinha(i, "qtd", e.target.value === "" ? "" : Math.max(0, Number(e.target.value)))} title="Quantidade de pessoas" style={{ ...inputStyle, width: 70, flex: "none" }} />
+            <span style={{ fontSize: 12, color: MUTED, flex: 1 }}>pessoa(s)</span>
+            <button type="button" onClick={() => onChange(lista.filter((_, j) => j !== i))} title="Tirar" style={btnGhostSmall}>✕</button>
+          </div>
+          <input list={listaId} value={f.fornecedor || ""} onChange={(e) => { const nome = e.target.value; const p = fornecedores.find((x) => x.nome.trim().toLowerCase() === nome.trim().toLowerCase()); onChange(lista.map((x, j) => (j === i ? { ...x, fornecedor: nome, fornecedor_id: p?.id || null } : x))); }} placeholder="empresa fornecedora" style={{ ...inputStyle, width: "100%", boxSizing: "border-box" }} />
+        </div>
+      ))}
+      <datalist id={listaId}>{fornecedores.map((p) => <option key={p.id} value={p.nome} />)}</datalist>
+      <button type="button" onClick={() => onChange([...lista, { qtd: 1, fornecedor: "", fornecedor_id: null }])} style={{ ...btnGhostSmall, fontSize: 12 }}>+ freelancers</button>
+    </div>
+  );
+}
+
 function CampoEquipe({ label, valor, onChange, sugestoes, listaId }) {
   const [txt, setTxt] = useState("");
   const add = () => { const t = primeiroNome(txt); if (t && !valor.map(primeiroNome).includes(t)) onChange([...valor, t]); setTxt(""); };
@@ -8593,7 +8618,7 @@ function CampoEquipe({ label, valor, onChange, sugestoes, listaId }) {
 const osVazia = () => ({
   id: null, orcamento_id: null, empresa: "prosign", cliente_id: null, cliente_nome: "", contato: "", telefone: "", evento: "", local: "", endereco: "", ponto_referencia: "",
   montagem_inicio: null, montagem_fim: null, evento_inicio: null, evento_fim: null, desmontagem_inicio: null, desmontagem_fim: null,
-  equipe_separacao: [], equipe_montagem: [], equipe_operacao: [], equipe_desmontagem: [],
+  equipe_separacao: [], equipe_montagem: [], equipe_operacao: [], equipe_desmontagem: [], freelas_montagem: [], freelas_desmontagem: [],
   padrao: PADRAO_OS.map((d) => ({ descricao: d, qtd: 1, ida: false, volta: false })),
   veiculos: [],
   resp_separacao: "", resp_desmontagem: "", entrega_meio: "", observacao: "", relatorio_instalacao: "", status: "aberta",
@@ -8657,7 +8682,7 @@ function imprimirOS(os, itens, pr, catItens = null) {
   <table class="big eqs">
     <tr><td class="h" colspan="4">EQUIPES</td></tr>
     <tr><td class="l">SEPARAÇÃO</td><td class="l">MONTAGEM</td><td class="l">OPERAÇÃO</td><td class="l">DESMONTAGEM</td></tr>
-    <tr><td class="v">${eq(os.equipe_separacao)}</td><td class="v">${eq(os.equipe_montagem)}</td><td class="v">${eq(os.equipe_operacao)}</td><td class="v">${eq(os.equipe_desmontagem)}</td></tr>
+    <tr><td class="v">${eq(os.equipe_separacao)}</td><td class="v">${eq(os.equipe_montagem)}${textoFreelas(os.freelas_montagem) ? `<div>+ ${e(textoFreelas(os.freelas_montagem))}</div>` : ""}</td><td class="v">${eq(os.equipe_operacao)}</td><td class="v">${eq(os.equipe_desmontagem)}${textoFreelas(os.freelas_desmontagem) ? `<div>+ ${e(textoFreelas(os.freelas_desmontagem))}</div>` : ""}</td></tr>
   </table>
   <table>
     <tr><td class="h" colspan="4">EQUIPAMENTOS / COMUNICAÇÃO</td></tr>
@@ -8797,6 +8822,8 @@ function FormOS({ session, setErro, osId, orcamentoInicial, onFechar, onSalvo, d
         montagem_inicio: os.montagem_inicio, montagem_fim: os.montagem_fim, evento_inicio: os.evento_inicio, evento_fim: os.evento_fim,
         desmontagem_inicio: os.desmontagem_inicio, desmontagem_fim: os.desmontagem_fim,
         equipe_separacao: os.equipe_separacao, equipe_montagem: os.equipe_montagem, equipe_operacao: os.equipe_operacao, equipe_desmontagem: os.equipe_desmontagem || [],
+        freelas_montagem: (os.freelas_montagem || []).filter((f) => Number(f.qtd) > 0).map((f) => ({ qtd: Number(f.qtd), fornecedor: (f.fornecedor || "").trim(), fornecedor_id: f.fornecedor_id || null })),
+        freelas_desmontagem: (os.freelas_desmontagem || []).filter((f) => Number(f.qtd) > 0).map((f) => ({ qtd: Number(f.qtd), fornecedor: (f.fornecedor || "").trim(), fornecedor_id: f.fornecedor_id || null })),
         padrao: (os.padrao || []).filter((p) => (p.descricao || "").trim()).map((p) => ({ ...p, descricao: p.descricao.trim().toUpperCase() })),
         veiculos: veiculosParaSalvar,
         // resumo nos campos antigos (agenda, relatórios e OS antigas)
@@ -8910,10 +8937,14 @@ function FormOS({ session, setErro, osId, orcamentoInicial, onFechar, onSalvo, d
       {titulo("Equipes")}
       <div style={grid}>
         <CampoEquipe label="Separação" valor={os.equipe_separacao} onChange={(v) => set("equipe_separacao", v)} sugestoes={nomesEquipe} listaId="eq-sep" />
-        <CampoEquipe label="Montagem" valor={os.equipe_montagem} onChange={(v) => set("equipe_montagem", v)} sugestoes={nomesEquipe} listaId="eq-mon" />
+        <div>
+          <CampoEquipe label="Montagem" valor={os.equipe_montagem} onChange={(v) => set("equipe_montagem", v)} sugestoes={nomesEquipe} listaId="eq-mon" />
+          <CampoFreelas label="Montagem" valor={os.freelas_montagem} onChange={(v) => set("freelas_montagem", v)} fornecedores={fornecedores} listaId="fr-mon" />
+        </div>
         <CampoEquipe label="Operação" valor={os.equipe_operacao} onChange={(v) => set("equipe_operacao", v)} sugestoes={nomesEquipe} listaId="eq-op" />
         <div>
           <CampoEquipe label="Desmontagem" valor={os.equipe_desmontagem || []} onChange={(v) => set("equipe_desmontagem", v)} sugestoes={nomesEquipe} listaId="eq-desm" />
+          <CampoFreelas label="Desmontagem" valor={os.freelas_desmontagem} onChange={(v) => set("freelas_desmontagem", v)} fornecedores={fornecedores} listaId="fr-desm" />
           {(os.equipe_montagem || []).length > 0 && !(os.equipe_desmontagem || []).length && (
             <button type="button" onClick={() => set("equipe_desmontagem", [...os.equipe_montagem])} style={{ ...btnGhostSmall, fontSize: 11, marginTop: 4 }}>copiar a equipe da montagem</button>
           )}
@@ -9644,7 +9675,7 @@ function AgendaLogistica({ session, setErro, lista, nomesEquipe, onAbrirOS }) {
       [["montagem_inicio", "montagem", o.equipe_montagem], ["evento_inicio", "evento", o.equipe_operacao], ["desmontagem_inicio", "desmontagem", o.equipe_desmontagem || []]].forEach(([k, tipo, eq]) => {
         // evento só aparece quando há equipe de operação (serviço só de montagem fica com uma linha)
         if (tipo === "evento" && !(o.equipe_operacao || []).length) return;
-        if (o[k] && diaISO(o[k]) === d) res.push({ chave: `${o.id}-${k}`, os: o, hora: horaDe(o[k]), tipo, descricao: `${o.evento}${o.local ? ` — ${o.local}` : ""}`, equipe: eq || [], veiculo: tipo !== "evento" ? veiculosDaEtapa(o, tipo) : null, doOS: true });
+        if (o[k] && diaISO(o[k]) === d) res.push({ chave: `${o.id}-${k}`, os: o, hora: horaDe(o[k]), tipo, descricao: `${o.evento}${o.local ? ` — ${o.local}` : ""}`, equipe: eq || [], freelas: tipo === "montagem" ? totalFreelas(o.freelas_montagem) : tipo === "desmontagem" ? totalFreelas(o.freelas_desmontagem) : 0, freelasTxt: tipo === "montagem" ? textoFreelas(o.freelas_montagem) : tipo === "desmontagem" ? textoFreelas(o.freelas_desmontagem) : "", veiculo: tipo !== "evento" ? veiculosDaEtapa(o, tipo) : null, doOS: true });
       });
     });
     tarefas.filter((t) => t.data === d).forEach((t) => res.push({ chave: t.id, tarefa: t, hora: t.hora ? t.hora.slice(0, 5) : "", tipo: t.tipo, descricao: t.descricao, equipe: t.equipe || [], freelas: t.freelas, veiculo: t.veiculo, feito: t.feito, os: lista.find((o) => o.id === t.os_id) }));
@@ -9691,7 +9722,7 @@ function AgendaLogistica({ session, setErro, lista, nomesEquipe, onAbrirOS }) {
                   {(i.equipe.length > 0 || i.freelas > 0 || i.veiculo) && (
                     <div style={{ fontSize: 12, color: TEXT, marginTop: 2 }}>
                       {i.equipe.length > 0 && <>👷 {i.equipe.map((n) => <span key={n} style={{ color: (dia.folga || []).includes(n) ? DANGER : TEXT }}>{n}</span>).reduce((a, b) => [a, " / ", b])}</>}
-                      {i.freelas > 0 && <> + {i.freelas} freela(s)</>}
+                      {i.freelas > 0 && <> + {i.freelasTxt || `${i.freelas} freela(s)`}</>}
                       {i.veiculo && <> · 🚚 {i.veiculo}</>}
                     </div>
                   )}
@@ -9836,7 +9867,7 @@ function AgendaLogistica({ session, setErro, lista, nomesEquipe, onAbrirOS }) {
         const tp = tipoTarefa(i.tipo);
         const os = i.os ? `${numOS(i.os.numero)}${i.os.orcamentos?.numero_or ? `<div class="s">PR ${e(i.os.orcamentos.numero_or)}</div>` : ""}` : "";
         const eq = (i.equipe || []).map((n) => folga.includes(n) ? `<b style="color:#B00">${e(n)} (folga!)</b>` : e(n)).join(" / ");
-        return `<tr><td class="c"><span class="cx">${i.feito ? "✔" : ""}</span></td><td class="h1">${e(i.hora || "—")}</td><td><span class="tp" style="border-color:${tp.cor};color:${tp.cor}">${e(tp.label)}</span></td><td><b>${e(i.descricao)}</b>${i.tarefa?.obs ? `<div class="s">${e(i.tarefa.obs)}</div>` : ""}</td><td>${os}</td><td>${eq}${i.freelas > 0 ? ` + ${e(i.freelas)} freela(s)` : ""}</td><td>${e(i.veiculo || "")}</td></tr>`;
+        return `<tr><td class="c"><span class="cx">${i.feito ? "✔" : ""}</span></td><td class="h1">${e(i.hora || "—")}</td><td><span class="tp" style="border-color:${tp.cor};color:${tp.cor}">${e(tp.label)}</span></td><td><b>${e(i.descricao)}</b>${i.tarefa?.obs ? `<div class="s">${e(i.tarefa.obs)}</div>` : ""}</td><td>${os}</td><td>${eq}${i.freelas > 0 ? ` + ${e(i.freelasTxt || i.freelas + " freela(s)")}` : ""}</td><td>${e(i.veiculo || "")}</td></tr>`;
       }).join("") : `<tr><td colspan="7" class="vazio">Nenhum compromisso de OS ou tarefa.</td></tr>`;
       return `<div class="dia"><div class="cab"><span>${e(nomeDiaLongo(d))}</span>${folga.length ? `<span class="fx">Folga: <b>${e(folga.join(", "))}</b></span>` : ""}${empresa.length ? `<span class="fx">Fica na empresa: <b>${e(empresa.join(", "))}</b></span>` : ""}</div>
         <table><thead><tr><th class="c">OK</th><th style="width:44px">Hora</th><th style="width:88px">Tipo</th><th>O que fazer</th><th style="width:70px">OS</th><th style="width:22%">Equipe</th><th style="width:15%">Veículo</th></tr></thead><tbody>${linhas}</tbody></table>${blocoAnot}</div>`;
