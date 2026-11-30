@@ -5265,7 +5265,7 @@ function BuscaOrcamento({ session, setErro, onEscolher }) {
 // ---------------------------------------------------------
 const FORMAS_PGTO = ["PIX", "Boleto", "Transferência", "Cartão de crédito", "Cartão de débito", "Dinheiro", "Cheque", "Débito automático"];
 const BANCOS_FIN = ["SIC PRO -SICCOB PROSIGN", "SIC VS -SICOOB VS", "BB PRO -BB PROSIGN", "BB VS -BANCO DO BRASIL VS", "VM -VM-PF"];
-const ORIGEM_LABEL = { importado: "Importado", manual: "Manual", faturamento: "Faturamento", ordem_pagamento: "Ordem de pagto" };
+const ORIGEM_LABEL = { importado: "Importado", manual: "Manual", faturamento: "Faturamento", ordem_pagamento: "Ordem de pagto", sistema_antigo: "Sistema antigo" };
 const situacaoReal = (l) => (l.situacao === "quitada" ? "quitada" : l.vencimento && l.vencimento < hojeISO() ? "vencida" : "aberta");
 const SIT_COR = { quitada: "#2E7D5B", vencida: DANGER, aberta: GOLD };
 const SIT_LABEL = { quitada: "Quitada", vencida: "Vencida", aberta: "Em aberto" };
@@ -6808,6 +6808,8 @@ function ImportarFinView({ session, setErro, centros }) {
   const [montando, setMontando] = useState(false);
   const [importando, setImportando] = useState(false);
   const [resultado, setResultado] = useState(null);
+  const [comoAntigo, setComoAntigo] = useState(false); // marca como "Sistema antigo" (histórico)
+  const [confirmando, setConfirmando] = useState(false);
   const centrosPorCodigo = useMemo(() => Object.fromEntries(centros.filter((c) => c.tipo === "analitico").map((c) => [c.codigo, { id: c.id, classificacao: c.classificacao }])), [centros]);
 
   async function lerArquivos(fileList) {
@@ -6894,14 +6896,14 @@ function ImportarFinView({ session, setErro, centros }) {
     const novos = marcadas.filter((l) => l.acao === "novo");
     const atualiza = marcadas.filter((l) => l.acao === "atualiza");
     if (novos.length + atualiza.length === 0) { setErro("Nada marcado para importar."); return; }
-    if (!window.confirm(`Importar ${novos.length} lançamentos novos e atualizar ${atualiza.length}?`)) return;
+    setConfirmando(false);
     setImportando(true); setErro("");
     try {
       const corpo = novos.map((l) => ({
         empresa: l.empresa, tipo: l.tipo, numero_conta: l.numero, vencimento: l.vencimento, pagamento: l.pagamento || null,
         competencia: `${(l.orcamento?.mesRef || l.vencimento).slice(0, 7)}-01`, fornecedor_cliente: l.party || null, cnpj: l.cnpj || null,
         centro_custo_id: l.centroCustoId || null, historico: l.hist || null, valor: l.valor, situacao: l.situacao, banco: l.banco || null,
-        forma_pagamento: l.forma || null, nota_fiscal: l.nf || null, orcamento_id: l.orcamento?.id || null, origem: "importado",
+        forma_pagamento: l.forma || null, nota_fiscal: l.nf || null, orcamento_id: l.orcamento?.id || null, origem: comoAntigo ? "sistema_antigo" : "importado",
       }));
       for (let i = 0; i < corpo.length; i += 100) {
         await sbRequest("lancamentos_fin?on_conflict=empresa,tipo,numero_conta", session, {
@@ -7030,9 +7032,21 @@ function ImportarFinView({ session, setErro, centros }) {
               </tbody>
             </table>
           </Card>
-          <button onClick={importar} disabled={importando || nNovos + nAtual === 0} style={btnPrimary}>
-            <Save size={15} /> {importando ? "Importando..." : `Importar ${nNovos} novos e atualizar ${nAtual}`}
-          </button>
+          <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13, marginBottom: 10, cursor: "pointer" }}>
+            <input type="checkbox" checked={comoAntigo} onChange={(e) => setComoAntigo(e.target.checked)} />
+            Marcar como <b>histórico do sistema antigo</b> (etiqueta "Sistema antigo" na lista de lançamentos)
+          </label>
+          {!confirmando ? (
+            <button onClick={() => setConfirmando(true)} disabled={importando || nNovos + nAtual === 0} style={btnPrimary}>
+              <Save size={15} /> {importando ? "Importando..." : `Importar ${nNovos} novos e atualizar ${nAtual}`}
+            </button>
+          ) : (
+            <span style={{ display: "inline-flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+              <b style={{ color: NAVY }}>Confirmar: {nNovos} novos e {nAtual} atualizados{comoAntigo ? ", como Sistema antigo" : ""}?</b>
+              <button onClick={importar} style={btnPrimary}><Save size={15} /> Sim, importar</button>
+              <button onClick={() => setConfirmando(false)} style={btnGhostSmall}>Cancelar</button>
+            </span>
+          )}
         </>
       )}
     </div>
