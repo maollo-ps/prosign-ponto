@@ -9501,7 +9501,9 @@ const TIPOS_ANOTACAO = [
   { id: "outro", label: "Outro", icone: "•", cor: "#7A7A7A" },
 ];
 const tipoAnotacao = (id) => TIPOS_ANOTACAO.find((t) => t.id === id) || TIPOS_ANOTACAO[0];
-const anotacaoVazia = (data) => ({ data, hora: "", hora_fim: "", tipo: "observacao", pessoa: "", texto: "", fornecedor_id: null, servico: "", valor: "", repetir: 0, soUteis: true });
+// várias pessoas na mesma anotação ficam guardadas como "LUIZ, NICOLAS, FABIO"
+const pessoasDaAnotacao = (txt) => String(txt || "").split(/\s*[,/;]\s*/).map((n) => n.trim()).filter(Boolean);
+const anotacaoVazia = (data) => ({ data, hora: "", hora_fim: "", tipo: "observacao", pessoa: "", texto: "", fornecedor_id: null, servico: "", valor: "", repetir: 0, soUteis: true, digitando: "" });
 // próximas datas para repetir uma anotação (pula sábado e domingo se pedido)
 function datasRepeticao(inicio, n, soUteis) {
   const out = [];
@@ -9557,11 +9559,11 @@ function AgendaLogistica({ session, setErro, lista, nomesEquipe, onAbrirOS }) {
     const tp = tipoAnotacao(anot.tipo);
     const ehForn = anot.tipo === "fornecedor";
     if (ehForn && !anot.pessoa.trim()) { setErro("Informe o fornecedor chamado."); return; }
-    const texto = anot.texto.trim() || (ehForn ? (anot.servico || "").trim() || tp.label : anot.tipo !== "observacao" && anot.tipo !== "outro" && anot.pessoa.trim() ? tp.label : "");
+    const texto = anot.texto.trim() || (ehForn ? (anot.servico || "").trim() || tp.label : anot.tipo !== "observacao" && anot.tipo !== "outro" && (anot.pessoa.trim() || (anot.digitando || "").trim()) ? tp.label : "");
     if (!texto) { setErro("Escreva a anotação."); return; }
     setErro("");
     const corpo = {
-      data: anot.data, hora: anot.hora || null, hora_fim: anot.hora_fim || null, tipo: anot.tipo, pessoa: ehForn ? anot.pessoa.trim() || null : primeiroNome(anot.pessoa) || null, texto,
+      data: anot.data, hora: anot.hora || null, hora_fim: anot.hora_fim || null, tipo: anot.tipo, pessoa: ehForn ? anot.pessoa.trim() || null : (() => { const ns = [...new Set([...pessoasDaAnotacao(anot.pessoa), ...pessoasDaAnotacao(anot.digitando)].map(primeiroNome).filter(Boolean))]; return ns.includes("TODOS") ? "TODOS" : ns.join(", ") || null; })(), texto,
       fornecedor_id: ehForn ? (fornPorNome(anot.pessoa)?.id || null) : null,
       servico: ehForn ? (anot.servico || "").trim() || null : null,
     };
@@ -9753,8 +9755,28 @@ function AgendaLogistica({ session, setErro, lista, nomesEquipe, onAbrirOS }) {
                 </>
               ) : (
                 <>
-                  <input list="ag-anot-pessoas" value={x.pessoa} onChange={(e) => setX("pessoa", e.target.value)} placeholder="Funcionário ou Todos" style={{ ...inputStyle, width: 170 }} />
-                  <button type="button" onClick={() => setX("pessoa", "TODOS")} title="Anotação vale para a equipe inteira" style={{ ...btnGhostSmall, fontWeight: 700, background: primeiroNome(x.pessoa) === "TODOS" ? NAVY : "#fff", color: primeiroNome(x.pessoa) === "TODOS" ? "#fff" : TEXT }}>Todos</button>
+                  {(() => {
+                    const sel = pessoasDaAnotacao(x.pessoa).map(primeiroNome);
+                    const conhecidos = new Set(["TODOS", ...nomesEquipe.map(primeiroNome)]);
+                    const nomeDe = (v) => { const t = v.trim(); if (!t) return ""; const cheio = nomesEquipe.find((n) => n.toUpperCase() === t.toUpperCase()); return primeiroNome(cheio || t); };
+                    const adicionar = (v) => { const n = nomeDe(v); if (!n) return; const novos = n === "TODOS" ? ["TODOS"] : [...sel.filter((s) => s !== "TODOS" && s !== n), n]; setAnot({ ...x, pessoa: novos.join(", "), digitando: "" }); };
+                    const tirar = (n) => setAnot({ ...x, pessoa: sel.filter((s) => s !== n).join(", ") });
+                    return (
+                      <div style={{ display: "flex", alignItems: "center", gap: 4, flexWrap: "wrap", border: `1px solid ${BORDER}`, borderRadius: 8, padding: "3px 6px", background: "#fff", minWidth: 220 }}>
+                        {sel.map((n) => (
+                          <span key={n} style={{ display: "inline-flex", alignItems: "center", gap: 4, background: n === "TODOS" ? NAVY : "#E8EEF8", color: n === "TODOS" ? "#fff" : NAVY, borderRadius: 999, padding: "2px 8px", fontSize: 12, fontWeight: 700 }}>
+                            {n}<span onClick={() => tirar(n)} title="Tirar" style={{ cursor: "pointer", opacity: 0.7 }}>×</span>
+                          </span>
+                        ))}
+                        <input list="ag-anot-pessoas" value={x.digitando || ""} placeholder={sel.length ? "+ outra pessoa" : "Funcionário(s) ou Todos"}
+                          onChange={(e) => { const v = e.target.value; if (conhecidos.has(nomeDe(v)) && nomesEquipe.concat("TODOS").some((n) => n.toUpperCase() === v.trim().toUpperCase())) adicionar(v); else setX("digitando", v); }}
+                          onKeyDown={(e) => { if ((e.key === "Enter" || e.key === ",") && (x.digitando || "").trim()) { e.preventDefault(); adicionar(x.digitando); } else if (e.key === "Backspace" && !x.digitando && sel.length) tirar(sel[sel.length - 1]); }}
+                          onBlur={() => { if ((x.digitando || "").trim()) adicionar(x.digitando); }}
+                          style={{ border: "none", outline: "none", fontSize: 13, padding: "5px 2px", minWidth: 110, flex: 1, background: "transparent" }} />
+                      </div>
+                    );
+                  })()}
+                  <button type="button" onClick={() => setAnot({ ...x, pessoa: "TODOS", digitando: "" })} title="Anotação vale para a equipe inteira" style={{ ...btnGhostSmall, fontWeight: 700, background: primeiroNome(x.pessoa) === "TODOS" ? NAVY : "#fff", color: primeiroNome(x.pessoa) === "TODOS" ? "#fff" : TEXT }}>Todos</button>
                   <datalist id="ag-anot-pessoas"><option value="TODOS">equipe inteira</option><OpcoesNomes nomes={nomesEquipe} /></datalist>
                 </>
               )}
