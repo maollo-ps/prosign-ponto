@@ -5673,6 +5673,16 @@ function somarMeses(iso, n) {
   const ult = new Date(base.getFullYear(), base.getMonth() + 1, 0).getDate();
   return `${base.getFullYear()}-${String(base.getMonth() + 1).padStart(2, "0")}-${String(Math.min(d, ult)).padStart(2, "0")}`;
 }
+function somarDiasFin(iso, n) {
+  const [a, m, d] = iso.split("-").map(Number);
+  const x = new Date(a, m - 1, d + n);
+  return `${x.getFullYear()}-${String(x.getMonth() + 1).padStart(2, "0")}-${String(x.getDate()).padStart(2, "0")}`;
+}
+// vencimentos de uma série (parcelas/repetições): mensal ou quinzenal (a cada 15 dias),
+// com as datas que o usuário trocou à mão por cima
+function datasDaSerie(f, n) {
+  return Array.from({ length: n }, (_, i) => (f.datasEditadas && f.datasEditadas[i]) || (f.intervalo === "quinzenal" ? somarDiasFin(f.vencimento, 15 * i) : somarMeses(f.vencimento, i)));
+}
 const fimMesISO = (iso) => { const d = new Date(Number(iso.slice(0, 4)), Number(iso.slice(5, 7)), 0); return `${iso.slice(0, 8)}${String(d.getDate()).padStart(2, "0")}`; };
 const fmtNumBR = (v) => (v === null || v === undefined || v === "" ? "" : Number(v).toLocaleString("pt-BR", { minimumFractionDigits: 2, maximumFractionDigits: 2 }));
 
@@ -5720,11 +5730,15 @@ function FormLancamento({ session, setErro, centros, valorInicial, ehNovo, onSal
 
   // prévia das parcelas / repetições
   let previa = null;
+  let datasSerie = [];
   if (ehNovo && f.repeticao !== "unica" && n > 1 && f.vencimento && valorNum > 0) {
     const vParc = f.repeticao === "parcelado" ? r2(valorNum / n) : valorNum;
-    const datas = Array.from({ length: Math.min(n, 4) }, (_, i) => fmtDataBR(somarMeses(f.vencimento, i))).join(", ");
-    previa = `${n} × ${brl(vParc)} — vencimentos ${datas}${n > 4 ? ` … até ${fmtDataBR(somarMeses(f.vencimento, n - 1))}` : ""}`;
+    datasSerie = datasDaSerie(f, n);
+    previa = `${n} × ${brl(vParc)}${f.intervalo === "quinzenal" ? " — a cada 15 dias" : " — todo mês"}. Confira e ajuste os vencimentos:`;
   }
+  // trocou o 1º vencimento, a quantidade ou o intervalo: volta as datas para o cálculo automático
+  useEffect(() => { if (f.datasEditadas && Object.keys(f.datasEditadas).length) set("datasEditadas", {}); }, [f.vencimento, f.qtdVezes, f.intervalo, f.repeticao]); // eslint-disable-line
+  const editarDataParcela = (i, v) => setF((x) => ({ ...x, datasEditadas: { ...(x.datasEditadas || {}), [i]: v } }));
 
   return (
     <div style={{ display: "grid", gap: 12 }}>
@@ -5775,11 +5789,19 @@ function FormLancamento({ session, setErro, centros, valorInicial, ehNovo, onSal
             <select value={f.repeticao} onChange={(e) => set("repeticao", e.target.value)} style={selStyle}>
               <option value="unica">Lançamento único</option>
               <option value="parcelado">Parcelado (divide o valor)</option>
-              <option value="mensal">Repetir todo mês (mesmo valor)</option>
+              <option value="mensal">Repetir (mesmo valor)</option>
             </select>
           </Field>
           {f.repeticao !== "unica" && (
-            <Field label={f.repeticao === "parcelado" ? "Nº de parcelas" : "Quantos meses"}>
+            <Field label="Intervalo">
+              <select value={f.intervalo || "mensal"} onChange={(e) => set("intervalo", e.target.value)} style={selStyle}>
+                <option value="mensal">Mensal</option>
+                <option value="quinzenal">Quinzenal (a cada 15 dias)</option>
+              </select>
+            </Field>
+          )}
+          {f.repeticao !== "unica" && (
+            <Field label={f.repeticao === "parcelado" ? "Nº de parcelas" : "Quantas vezes"}>
               <input type="number" min={2} max={120} value={f.qtdVezes} onChange={(e) => set("qtdVezes", e.target.value)} style={{ ...inputStyle, width: 90 }} />
             </Field>
           )}
@@ -5789,7 +5811,20 @@ function FormLancamento({ session, setErro, centros, valorInicial, ehNovo, onSal
             </label>
           )}
           {f.repeticao === "unica" && f.jaPago && <Field label="Data do pagamento"><input type="date" value={f.pagamento} onChange={(e) => set("pagamento", e.target.value)} style={inputStyle} /></Field>}
-          {previa && <div style={{ fontSize: 12, color: NAVY, paddingBottom: 8 }}>{previa}</div>}
+          {previa && (
+            <div style={{ flexBasis: "100%" }}>
+              <div style={{ fontSize: 12, color: NAVY, marginBottom: 6 }}>{previa}</div>
+              <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                {datasSerie.map((d, i) => (
+                  <label key={i} style={{ display: "flex", flexDirection: "column", fontSize: 11, color: MUTED, gap: 2 }}>
+                    {i + 1}/{datasSerie.length}{f.datasEditadas?.[i] ? " ✎" : ""}
+                    <input type="date" value={d} onChange={(e) => e.target.value && editarDataParcela(i, e.target.value)}
+                      style={{ ...inputStyle, padding: "5px 6px", fontSize: 12, width: 140, borderColor: f.datasEditadas?.[i] ? GOLD : undefined }} />
+                  </label>
+                ))}
+              </div>
+            </div>
+          )}
           {f.repeticao === "mensal" && <div style={{ fontSize: 11, color: MUTED, paddingBottom: 8, flexBasis: "100%" }}>Use para despesas fixas (aluguel, internet, contador...). A competência acompanha o mês de cada vencimento.</div>}
         </div>
       )}
@@ -6019,7 +6054,7 @@ function LancamentosFinView({ session, setErro, centros }) {
   const novoInicial = {
     empresa: "prosign", tipo: "pagar", fornecedorCliente: "", pessoaId: null, cnpj: "", historico: "", valorTxt: "", vencimento: "",
     competencia: modo === "competencia" ? mes : hoje.slice(0, 7), competenciaMexida: false, centroCustoId: null, notaFiscal: "", formaPagamento: "", banco: "", obs: "",
-    orcamentoId: null, orcamentoRotulo: "", repeticao: "unica", qtdVezes: 2, jaPago: false, pagamento: hoje,
+    orcamentoId: null, orcamentoRotulo: "", repeticao: "unica", intervalo: "mensal", datasEditadas: {}, qtdVezes: 2, jaPago: false, pagamento: hoje,
   };
 
   function validar(f) {
@@ -6063,10 +6098,11 @@ function LancamentosFinView({ session, setErro, centros }) {
       const grupo = n > 1 ? crypto.randomUUID() : null;
       const base = camposComuns(f);
       const vParc = f.repeticao === "parcelado" ? r2(v / n) : r2(v);
+      const datas = datasDaSerie(f, n);
       const rows = Array.from({ length: n }, (_, i) => {
-        const venc = somarMeses(f.vencimento, i);
+        const venc = datas[i];
         const valor = f.repeticao === "parcelado" && i === n - 1 ? r2(v - vParc * (n - 1)) : vParc;
-        const comp = f.repeticao === "mensal" && !f.competenciaMexida ? venc.slice(0, 7) : f.repeticao === "mensal" ? somarMeses(`${f.competencia}-01`, i).slice(0, 7) : f.competencia;
+        const comp = f.repeticao === "mensal" && !f.competenciaMexida ? venc.slice(0, 7) : f.repeticao === "mensal" && f.intervalo !== "quinzenal" ? somarMeses(`${f.competencia}-01`, i).slice(0, 7) : f.competencia;
         const pagoAgora = n === 1 && f.jaPago;
         return {
           ...base, numero_conta: null, origem: "manual", valor, vencimento: venc, competencia: `${comp}-01`,
