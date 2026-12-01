@@ -9684,7 +9684,7 @@ function ProducaoView({ session, setErro }) {
   async function carregar(silencioso = false) {
     if (!silencioso) setCarregando(true);
     try {
-      const rows = (await sbRequest("os_itens?select=*,os:ordens_servico!inner(id,numero,evento,cliente_nome,local,montagem_inicio,status,orcamento_id,orcamentos(numero_or))&setor=not.is.null&os.status=not.in.(concluida,cancelada)&limit=2000", session)) || [];
+      const rows = (await sbRequest("os_itens?select=*,os:ordens_servico!inner(id,numero,evento,cliente_nome,local,montagem_inicio,status,orcamento_id,orcamentos(numero_or,responsavel))&setor=not.is.null&os.status=not.in.(concluida,cancelada)&limit=2000", session)) || [];
       setItens(rows);
     } catch (e) {
       setErro(/os_itens|ordens_servico/.test(e.message) ? "A área de Produção ainda não foi ativada no banco (falta rodar o SQL migracao_producao_logistica.sql)." : msgSupabase(e));
@@ -9713,7 +9713,7 @@ function ProducaoView({ session, setErro }) {
   }
 
   const t = busca.trim().toLowerCase();
-  const base = itens.filter((x) => (!t || `${x.descricao} ${x.os?.evento} ${x.os?.cliente_nome} ${x.os?.orcamentos?.numero_or || ""}`.toLowerCase().includes(t)));
+  const base = itens.filter((x) => (!t || `${x.descricao} ${x.os?.evento} ${x.os?.cliente_nome} ${x.os?.orcamentos?.numero_or || ""} ${x.os?.orcamentos?.responsavel || ""}`.toLowerCase().includes(t)));
   const conta = (sid) => base.filter((x) => (sid === "todos" || x.setor === sid) && !itemResolvido(x)).length;
   const lista = base
     .filter((x) => setor === "todos" || x.setor === setor)
@@ -9738,6 +9738,7 @@ function ProducaoView({ session, setErro }) {
                   <div style={{ fontWeight: 700, color: NAVY, fontSize: 15 }}>{Number(x.qtd) !== 1 ? `${String(x.qtd).replace(".", ",")} × ` : ""}{x.descricao}</div>
                   {(Number(x.largura) > 0 || x.obs) && <div style={{ fontSize: 12, color: TEXT }}>{Number(x.largura) > 0 && Number(x.altura) > 0 ? `${String(x.largura).replace(".", ",")} x ${String(x.altura).replace(".", ",")} m · ${fmtM2(m2)}` : ""}{x.obs ? ` · ${x.obs}` : ""}</div>}
                   {!dentroDoGrupo && <div style={{ fontSize: 12, color: MUTED, marginTop: 2 }}>{x.os?.orcamentos?.numero_or ? `PR ${x.os.orcamentos.numero_or} · ` : ""}{x.os?.evento} · {x.os?.cliente_nome || "—"} · {numOS(x.os?.numero)}</div>}
+                  {!dentroDoGrupo && <div style={{ fontSize: 12, color: TEXT, marginTop: 2 }}>👤 Responsável: <b>{x.os?.orcamentos?.responsavel || "não definido"}</b></div>}
                   {x.status_producao === "pronto" && x.produzido_por && <div style={{ fontSize: 11, color: OK, marginTop: 2 }}>✔ {x.setor === "terceiro" ? "recebido" : "pronto"} por {x.produzido_por}{x.produzido_em ? ` em ${fmtDH(x.produzido_em)}` : ""}</div>}
                 </div>
                 <div style={{ display: "flex", flexDirection: "column", gap: 6, alignItems: "flex-end" }}>
@@ -9807,7 +9808,7 @@ function ProducaoView({ session, setErro }) {
       </div>
       <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center", marginBottom: 14 }}>
         <select value={filtro} onChange={(e) => setFiltro(e.target.value)} style={selStyle}><option value="pendentes">A fazer</option><option value="prontos">Prontos</option><option value="todos">Todos</option></select>
-        <input value={busca} onChange={(e) => setBusca(e.target.value)} placeholder="Buscar peça, evento, cliente ou PR" style={{ ...inputStyle, flex: 1, minWidth: 200 }} />
+        <input value={busca} onChange={(e) => setBusca(e.target.value)} placeholder="Buscar peça, evento, cliente, PR ou responsável" style={{ ...inputStyle, flex: 1, minWidth: 200 }} />
         <div style={{ display: "flex", border: `1px solid ${BORDER}`, borderRadius: 8, overflow: "hidden" }}>
           {[[true, "Por PR"], [false, "Por item"]].map(([v, lb]) => (
             <button key={lb} type="button" onClick={() => setAgrupar(v)} style={{ border: "none", padding: "7px 12px", fontSize: 12, fontWeight: 700, cursor: "pointer", background: agrupar === v ? NAVY : "#fff", color: agrupar === v ? "#fff" : TEXT }}>{lb}</button>
@@ -9864,6 +9865,7 @@ function ProducaoView({ session, setErro }) {
                     </div>
                     <div style={{ fontWeight: 700, color: TEXT }}>{g.os?.evento || "—"}</div>
                     <div style={{ fontSize: 12, color: MUTED }}>{g.os?.cliente_nome || "—"}{g.os?.montagem_inicio ? ` · montagem ${fmtDH(g.os.montagem_inicio)}` : ""}</div>
+                    <div style={{ fontSize: 12, color: TEXT, marginTop: 2 }}>👤 Responsável: <b style={{ color: g.os?.orcamentos?.responsavel ? NAVY : MUTED }}>{g.os?.orcamentos?.responsavel || "não definido"}</b></div>
                     {g.fotos.length > 0 && (
                       <div style={{ display: "flex", gap: 6, marginTop: 8, alignItems: "center" }} onClick={(e) => e.stopPropagation()}>
                         {g.fotos.slice(0, 5).map((x) => (
