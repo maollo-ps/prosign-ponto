@@ -9637,6 +9637,8 @@ function LogisticaView({ session, setErro }) {
   );
 }
 
+// quem pode ser responsável pela produção de uma peça
+const RESPONSAVEIS_PRODUCAO = ["Luiz", "Nicolas"];
 // ---------------------------------------------------------
 // PRODUÇÃO: fila por setor
 // ---------------------------------------------------------
@@ -9650,13 +9652,8 @@ function ProducaoView({ session, setErro }) {
   const [agrupar, setAgrupar] = useState(true);
   const [abertos, setAbertos] = useState({}); // { os_id: true }
   const meuNome = useMeuNome(session);
-  // nomes para escolher o responsável pela produção de cada peça
-  const [nomesEquipe, setNomesEquipe] = useState([]);
-  useEffect(() => {
-    sbRequest("funcionarios?select=nome&order=nome.asc", session)
-      .then((rows) => setNomesEquipe([...new Set((rows || []).map((r) => primeiroNome(r.nome)).filter(Boolean))]))
-      .catch(() => {});
-  }, []); // eslint-disable-line
+  // responsáveis pela produção de cada peça
+  const nomesEquipe = RESPONSAVEIS_PRODUCAO;
   // vindo do sininho: abre o PR e mostra também os prontos (para tirar a foto)
   useEffect(() => {
     const focar = () => {
@@ -9709,7 +9706,8 @@ function ProducaoView({ session, setErro }) {
   function marcar(x, status) {
     const extra = status === "pronto" ? { produzido_por: meuNome || null, produzido_em: new Date().toISOString() } : {};
     // quem coloca a peça em produção fica como responsável, se ninguém foi escolhido antes
-    if (status === "em_producao" && !x.responsavel_producao && meuNome) extra.responsavel_producao = meuNome;
+    const eu = RESPONSAVEIS_PRODUCAO.find((n) => n.toUpperCase() === primeiroNome(meuNome || ""));
+    if (status === "em_producao" && !x.responsavel_producao && eu) extra.responsavel_producao = eu;
     mudar(x, { status_producao: status, ...extra });
   }
   async function foto(x, f) {
