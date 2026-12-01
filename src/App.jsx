@@ -4480,6 +4480,16 @@ function ComposicaoOrcamentoView({ orcamentoId, session, setErro, onVoltar }) {
         </table>
       </div>
 
+      {/* salvar também aqui embaixo, para não precisar subir a tela */}
+      {!travado && (
+        <div style={{ display: "flex", justifyContent: "flex-end", alignItems: "center", gap: 10, marginTop: 14 }}>
+          {salvo && !salvando && <span style={{ fontSize: 12, color: OK }}>Composição salva</span>}
+          <button type="button" onClick={handleSalvar} disabled={salvando} style={btnPrimary}>
+            <Save size={15} /> {salvando ? "Salvando..." : salvo ? "Salvo ✓" : "Salvar composição"}
+          </button>
+        </div>
+      )}
+
       <div style={{ border: `1px solid ${BORDER}`, borderRadius: 8, overflow: "hidden", background: "#fff", marginTop: 18 }}>
         <Faixa cor="#152A4A">ORÇAMENTO PARA O CLIENTE</Faixa>
         <div style={{ padding: "10px 12px 0", fontSize: 13, display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
