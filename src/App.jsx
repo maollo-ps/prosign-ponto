@@ -3920,7 +3920,7 @@ const RODAPE_EMPRESA = {
 };
 
 // Orçamento para o cliente: um item por centro de resultado, com descrição e valor (sem custos nem margem).
-function gerarOrcamentoCliente({ orc, numeroOr, grupos, total, desconto = 0, observacao = "" }) {
+function gerarOrcamentoCliente({ orc, numeroOr, grupos, total, desconto = 0, observacao = "", observacoesPadrao = [] }) {
   const esc = (v) => String(v ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
   const dataBR = (d) => (d ? `${String(d).slice(8, 10)}/${String(d).slice(5, 7)}/${String(d).slice(0, 4)}` : "");
   const agora = new Date();
@@ -3961,6 +3961,7 @@ function gerarOrcamentoCliente({ orc, numeroOr, grupos, total, desconto = 0, obs
     .obs { margin-top: 10px; border: 1px solid #222; }
     .obs .t { background: #BDBDBD; color: #A6192E; font-weight: 700; text-align: center; font-size: 12px; padding: 3px; }
     .obs .x { white-space: pre-wrap; padding: 6px 8px; font-size: 10.5px; }
+    .obs .x + .x { padding-top: 0; }
     .tot td { background: #BDBDBD; font-weight: 700; }
     .tot .vm { color: #A6192E; }
     .rodape { margin-top: 26px; border-top: 1px solid #222; padding-top: 4px; text-align: center; font-size: 9px; }
@@ -3995,7 +3996,10 @@ function gerarOrcamentoCliente({ orc, numeroOr, grupos, total, desconto = 0, obs
         <tr class="tot"><td colspan="5" style="border:none;background:none"></td><td class="n">VALOR FINAL (R$)</td><td class="n">${m(total - desconto)}</td></tr>
       </tbody>
     </table>
-    ${String(observacao || "").trim() ? `<div class="obs"><div class="t">OBSERVAÇÕES</div><div class="x">${esc(String(observacao).trim())}</div></div>` : ""}
+    ${(() => {
+      const blocos = [...(observacoesPadrao || []).map((o) => String(o.texto || "").trim()), String(observacao || "").trim()].filter(Boolean);
+      return blocos.length ? `<div class="obs"><div class="t">OBSERVAÇÕES</div>${blocos.map((b) => `<div class="x">${esc(b)}</div>`).join("")}</div>` : "";
+    })()}
     <div class="rodape">${RODAPE_EMPRESA[emp].map((l, i) => (i === 0 ? `<b>${esc(l)}</b>` : esc(l))).join("<br>")}</div>
     <script>window.onload = function () { setTimeout(function () { window.print(); }, 300); };<\/script>
   </body></html>`;
@@ -4031,6 +4035,9 @@ function ComposicaoOrcamentoView({ orcamentoId, session, setErro, onVoltar }) {
   const [itemUnico, setItemUnico] = useState({ titulo: "", descricao: "" });
   const [itensCli, setItensCli] = useState([]); // [{ id, titulo, descricao, qtd, diarias, unitario, itemId, unidade }]
   const [obsCliente, setObsCliente] = useState("");
+  const [obsCatalogo, setObsCatalogo] = useState([]); // cadastro de observações
+  const [obsPadrao, setObsPadrao] = useState([]); // observações do cadastro marcadas neste orçamento: [{id, titulo, texto}]
+  const [obsPadraoSalva, setObsPadraoSalva] = useState(true); // false = orçamento nunca gravou a escolha (pré-marca as "padrão")
   const [empresaFat, setEmpresaFat] = useState("prosign");
   const [atendimento, setAtendimento] = useState("");
   const [usuariosNomes, setUsuariosNomes] = useState([]);
@@ -4057,7 +4064,13 @@ function ComposicaoOrcamentoView({ orcamentoId, session, setErro, onVoltar }) {
     sbRequest("itens?select=*&ativo=eq.true&order=nome.asc&limit=1000", session).then((r) => setCatalogo(r || [])).catch(() => {});
     sbRequest("pessoas?select=nome&fornecedor=eq.true&ativo=eq.true&order=nome.asc&limit=1000", session).then((r) => setFornecedores((r || []).map((x) => x.nome))).catch(() => {});
     sbRequest("centros_resultado?select=*&order=nome.asc", session).then((r) => setCentros(r || [])).catch(() => {});
+    sbRequest("observacoes_padrao?select=*&order=ordem.asc,titulo.asc", session).then((r) => setObsCatalogo(r || [])).catch(() => setObsCatalogo([]));
   }, []); // eslint-disable-line
+  // orçamento que nunca gravou as observações do cadastro: já vem com as marcadas como "padrão"
+  useEffect(() => {
+    if (obsPadraoSalva || !obsCatalogo.length) return;
+    setObsPadrao(obsCatalogo.filter((o) => o.ativo && o.padrao).map((o) => ({ id: o.id, titulo: o.titulo, texto: o.texto })));
+  }, [obsPadraoSalva, obsCatalogo]); // eslint-disable-line
 
   useEffect(() => {
     setCarregando(true);
@@ -4076,6 +4089,8 @@ function ComposicaoOrcamentoView({ orcamentoId, session, setErro, onVoltar }) {
           setNumeroOr(row.numero_or || "");
           setClienteModo(row.cliente_modo === "itens" ? "itens" : "texto");
           setObsCliente(row.obs_cliente || "");
+          setObsPadrao(Array.isArray(row.obs_padrao) ? row.obs_padrao : []);
+          setObsPadraoSalva(Array.isArray(row.obs_padrao) || !("obs_padrao" in row));
           setEmpresaFat(row.empresa === "vs" ? "vs" : "prosign");
           setAtendimento(row.responsavel || "");
           const pct = (f) => String(Math.round(Number(f || 0) * 10000) / 100).replace(".", ",");
@@ -4210,13 +4225,16 @@ function ComposicaoOrcamentoView({ orcamentoId, session, setErro, onVoltar }) {
   const travado = orc?.status === "faturado";
   async function gravarTextosCliente() {
     const body = { obs_cliente: obsCliente.trim() || null, responsavel: atendimento.trim() || null };
+    if (obsCatalogo.length || obsPadrao.length) body.obs_padrao = obsPadrao;
     try { await sbRequest(`orcamentos?id=eq.${orcamentoId}`, session, { method: "PATCH", body }); }
     catch (e1) {
+      if (/obs_padrao/.test(e1.message)) throw new Error("Para gravar as observações do cadastro, rode antes o SQL migracao_observacoes_padrao.sql no Supabase.");
       if (/obs_cliente|responsavel/.test(e1.message)) throw new Error("Para gravar atendimento e observação, rode antes o SQL migracao_orcamento_venda.sql no Supabase.");
       if (/faturado/i.test(e1.message)) throw new Error("O banco ainda trava alterações em orçamento faturado: rode o SQL migracao_orcamento_obs_faturado.sql no Supabase.");
       throw e1;
     }
     setOrc((o) => (o ? { ...o, ...body } : o));
+    if ("obs_padrao" in body) setObsPadraoSalva(true);
     setSalvoTextos(true);
   }
   async function salvarTextosCliente() {
@@ -4261,7 +4279,7 @@ function ComposicaoOrcamentoView({ orcamentoId, session, setErro, onVoltar }) {
       gs = itensCli.map((i) => ({ titulo: (i.titulo || "").trim() || "Item", descricao: i.descricao || "", qtd: numBR(i.qtd), diarias: numBR(i.diarias), unitario: numBR(i.unitario), valor: totalCli(i) / 100, unidade: i.unidade || "", imagem: i.itemId ? fotoDoItem(i.itemId) : null }));
       total = distribuidoCentavos / 100;
     }
-    const ok = gerarOrcamentoCliente({ orc: { ...orc, empresa: empresaFat, responsavel: atendimento.trim() || orc.responsavel }, numeroOr, grupos: gs, total, desconto: usaDesc ? descontoR : 0, observacao: obsCliente });
+    const ok = gerarOrcamentoCliente({ orc: { ...orc, empresa: empresaFat, responsavel: atendimento.trim() || orc.responsavel }, numeroOr, grupos: gs, total, desconto: usaDesc ? descontoR : 0, observacao: obsCliente, observacoesPadrao: obsPadrao });
     if (!ok) setErro("O navegador bloqueou a janela do orçamento. Libere pop-ups para este site e tente de novo.");
   }
 
@@ -4615,7 +4633,34 @@ function ComposicaoOrcamentoView({ orcamentoId, session, setErro, onVoltar }) {
               <datalist id="dl-atendimento">{usuariosNomes.map((n) => <option key={n} value={n} />)}</datalist>
             </Field>
           </div>
-          <Field label="Observação para o cliente (sai no fim do orçamento)">
+          {(() => {
+            const marcada = (id) => obsPadrao.some((o) => o.id === id);
+            // ativas do cadastro + as que já estão no orçamento mesmo que tenham sido desativadas/excluídas
+            const lista = [...obsCatalogo.filter((o) => o.ativo || marcada(o.id)), ...obsPadrao.filter((o) => !obsCatalogo.some((c) => c.id === o.id))];
+            const alternar = (o) => { setSalvo(false); setSalvoTextos(false); setObsPadrao((l) => (l.some((x) => x.id === o.id) ? l.filter((x) => x.id !== o.id) : [...l, { id: o.id, titulo: o.titulo, texto: o.texto }])); };
+            return (
+              <div style={{ marginBottom: 10 }}>
+                <div style={{ fontSize: 12, fontWeight: 600, color: TEXT, marginBottom: 4 }}>Observações do cadastro (marque as que entram neste orçamento)</div>
+                {lista.length === 0
+                  ? <div style={{ fontSize: 12, color: MUTED }}>Nenhuma observação cadastrada. Cadastre em Cadastros → Observações.</div>
+                  : <div style={{ border: `1px solid ${BORDER}`, borderRadius: 6, maxHeight: 220, overflowY: "auto" }}>
+                      {lista.map((o) => {
+                        const sel = obsPadrao.find((x) => x.id === o.id);
+                        return (
+                          <label key={o.id} style={{ display: "flex", gap: 8, alignItems: "flex-start", padding: "6px 10px", borderBottom: `1px solid ${BORDER}`, cursor: "pointer", background: sel ? "#FFFBEF" : "#fff" }}>
+                            <input type="checkbox" checked={!!sel} onChange={() => alternar(o)} style={{ marginTop: 3 }} />
+                            <span style={{ fontSize: 12 }}>
+                              <b>{o.titulo}</b>
+                              <span style={{ display: "block", color: MUTED, whiteSpace: "pre-wrap" }}>{(sel || o).texto}</span>
+                            </span>
+                          </label>
+                        );
+                      })}
+                    </div>}
+              </div>
+            );
+          })()}
+          <Field label="Observação livre deste orçamento (sai depois das marcadas acima)">
             <textarea style={{ ...CELULA_DIGITAVEL, minHeight: 80, resize: "vertical" }} value={obsCliente}
               placeholder="Ex.: condições de pagamento, prazo de montagem, o que não está incluso..."
               onChange={(e) => { setSalvo(false); setSalvoTextos(false); setObsCliente(e.target.value); }} />
@@ -8713,7 +8758,7 @@ const HIST_CAMPOS = {
   cliente_id: "Cliente", empresa: "Empresa", data_faturamento: "Data faturamento", nota_fiscal: "Nota fiscal",
   data_recebimento: "Recebimento", previsao_recebimento: "Previsão receb.", tem_composicao: "Tem composição",
   valor_custo: "Custo", descricao: "Descrição", qtd: "Qtd", vencimento: "Vencimento", pagamento: "Pagamento",
-  situacao: "Situação", centro_custo_id: "Conta", valor_pago: "Valor pago", responsavel: "Atendimento", obs_cliente: "Obs. cliente",
+  situacao: "Situação", centro_custo_id: "Conta", valor_pago: "Valor pago", responsavel: "Atendimento", obs_cliente: "Obs. cliente", obs_padrao: "Obs. do cadastro",
 };
 
 function fmtValorHist(k, v) {
@@ -8721,6 +8766,7 @@ function fmtValorHist(k, v) {
   if (typeof v === "number" && /valor|custo|ajuste|pago/.test(k)) return brl(v);
   if (typeof v === "string" && /^\d{4}-\d{2}-\d{2}/.test(v)) return v.length > 10 ? new Date(v).toLocaleString("pt-BR") : fmtDataBR(v);
   if (typeof v === "boolean") return v ? "sim" : "não";
+  if (Array.isArray(v) && v.every((x) => x && typeof x === "object" && "titulo" in x)) return v.length ? v.map((x) => x.titulo).join("; ") : "nenhuma";
   if (typeof v === "object") return JSON.stringify(v);
   const s = String(v);
   return s.length > 80 ? s.slice(0, 80) + "…" : s;
@@ -11020,6 +11066,108 @@ function ItensCadView({ session, setErro }) {
   );
 }
 
+// Cadastro de observações que podem entrar (ou não) no orçamento do cliente
+function ObservacoesCadView({ session, setErro }) {
+  const [rows, setRows] = useState([]);
+  const [carregando, setCarregando] = useState(true);
+  const [editando, setEditando] = useState(null);
+  const [salvando, setSalvando] = useState(false);
+  const [busca, setBusca] = useState("");
+  const msgSql = (er) => (/observacoes_padrao/.test(er.message) ? "Para usar o cadastro de observações, rode antes o SQL migracao_observacoes_padrao.sql no Supabase." : msgSupabase(er));
+
+  function carregar() {
+    setCarregando(true);
+    sbRequest("observacoes_padrao?select=*&order=ordem.asc,titulo.asc", session)
+      .then((r) => setRows(r || []))
+      .catch((e) => setErro(msgSql(e)))
+      .finally(() => setCarregando(false));
+  }
+  useEffect(() => { carregar(); }, []); // eslint-disable-line
+
+  async function salvar() {
+    const e = editando;
+    if (!String(e.titulo || "").trim()) { setErro("Informe o título da observação."); return; }
+    if (!String(e.texto || "").trim()) { setErro("Informe o texto da observação."); return; }
+    setSalvando(true); setErro("");
+    const body = { titulo: String(e.titulo).trim(), texto: String(e.texto).trim(), padrao: !!e.padrao, ativo: !!e.ativo, ordem: parseInt(e.ordem, 10) || 0 };
+    try {
+      if (e.id) await sbRequest(`observacoes_padrao?id=eq.${e.id}`, session, { method: "PATCH", body });
+      else await sbRequest("observacoes_padrao", session, { method: "POST", body });
+      setEditando(null); carregar();
+    } catch (er) { setErro(msgSql(er)); }
+    finally { setSalvando(false); }
+  }
+  async function excluir(id) {
+    if (!window.confirm("Excluir esta observação do cadastro? Os orçamentos que já usaram a observação não mudam.")) return;
+    try { await sbRequest(`observacoes_padrao?id=eq.${id}`, session, { method: "DELETE" }); carregar(); }
+    catch (er) { setErro(msgSql(er)); }
+  }
+
+  const q = busca.trim().toUpperCase();
+  const lista = rows.filter((r) => !q || `${r.titulo} ${r.texto}`.toUpperCase().includes(q));
+  return (
+    <div>
+      <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "flex-end", marginBottom: 14 }}>
+        <Field label="Buscar observação"><input style={{ ...inputStyle, minWidth: 240 }} value={busca} onChange={(e) => setBusca(e.target.value)} /></Field>
+        <button onClick={() => setEditando({ titulo: "", texto: "", padrao: false, ativo: true, ordem: "" })} style={btnPrimary}><Plus size={16} /> Nova observação</button>
+        {carregando && <span style={{ color: MUTED, fontSize: 13 }}>Carregando...</span>}
+      </div>
+      <div style={{ fontSize: 12, color: MUTED, marginBottom: 12 }}>
+        Textos prontos para o orçamento do cliente (condições de pagamento, prazo, o que não está incluso...). Na composição do orçamento você marca quais entram; o campo de observação livre continua lá.
+      </div>
+
+      {editando && (
+        <Card style={{ marginBottom: 16 }}>
+          <h4 style={{ margin: "0 0 12px", fontSize: 14 }}>{editando.id ? "Editar observação" : "Nova observação"}</h4>
+          <GradeCad cols="3fr 1fr">
+            <CampoTxt label="Título (para achar na lista) *" valor={editando.titulo} onChange={(v) => setEditando({ ...editando, titulo: v })} placeholder="Ex.: Pagamento 50/50" />
+            <CampoTxt label="Ordem no orçamento" valor={editando.ordem} onChange={(v) => setEditando({ ...editando, ordem: v.replace(/\D/g, "") })} placeholder="1, 2, 3..." />
+          </GradeCad>
+          <Field label="Texto que sai no orçamento *">
+            <textarea rows={4} style={{ ...inputStyle, width: "100%", boxSizing: "border-box", resize: "vertical" }} value={editando.texto} onChange={(e) => setEditando({ ...editando, texto: e.target.value })}
+              placeholder="Ex.: Pagamento: 50% na aprovação e 50% na entrega." />
+          </Field>
+          <div style={{ display: "flex", gap: 18, flexWrap: "wrap", marginTop: 10 }}>
+            <label style={{ fontSize: 13, display: "inline-flex", gap: 6, alignItems: "center" }}>
+              <input type="checkbox" checked={!!editando.padrao} onChange={(e) => setEditando({ ...editando, padrao: e.target.checked })} /> Já vem marcada nos orçamentos novos
+            </label>
+            <label style={{ fontSize: 13, display: "inline-flex", gap: 6, alignItems: "center" }}>
+              <input type="checkbox" checked={!!editando.ativo} onChange={(e) => setEditando({ ...editando, ativo: e.target.checked })} /> Ativa (aparece na composição do orçamento)
+            </label>
+          </div>
+          <div style={{ display: "flex", gap: 10, justifyContent: "flex-end", marginTop: 12 }}>
+            <button onClick={() => setEditando(null)} style={btnGhostSmall}>Cancelar</button>
+            <button onClick={salvar} disabled={salvando} style={btnPrimary}>{salvando ? "Salvando..." : "Salvar"}</button>
+          </div>
+        </Card>
+      )}
+
+      <Card style={{ padding: 0, overflowX: "auto" }}>
+        <table style={{ width: "100%", borderCollapse: "collapse", minWidth: 560 }}>
+          <thead><tr style={{ background: BG }}>
+            <th style={{ ...thS, width: 50 }}>Ordem</th><th style={thS}>Título</th><th style={thS}>Texto</th><th style={thS}>Padrão</th><th style={thS}></th>
+          </tr></thead>
+          <tbody>
+            {lista.length === 0 && !carregando && <tr><td colSpan={5} style={{ ...tdS, color: MUTED }}>Nenhuma observação cadastrada.</td></tr>}
+            {lista.map((r) => (
+              <tr key={r.id} style={{ borderTop: `1px solid ${BORDER}`, opacity: r.ativo ? 1 : 0.5 }}>
+                <td style={tdS}>{r.ordem || "—"}</td>
+                <td style={{ ...tdS, fontWeight: 600 }}>{r.titulo}{!r.ativo && <span style={{ fontWeight: 400, color: MUTED }}> (inativa)</span>}</td>
+                <td style={{ ...tdS, whiteSpace: "pre-wrap", color: MUTED, maxWidth: 480 }}>{r.texto}</td>
+                <td style={tdS}>{r.padrao ? "Sim" : "—"}</td>
+                <td style={{ ...tdS, textAlign: "right", whiteSpace: "nowrap" }}>
+                  <button onClick={() => setEditando({ ...r, ordem: r.ordem ? String(r.ordem) : "" })} style={btnGhostSmall}>Editar</button>{" "}
+                  <button onClick={() => excluir(r.id)} style={btnDangerSmall}><Trash2 size={13} /></button>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </Card>
+    </div>
+  );
+}
+
 function CentrosResultadoCadView({ session, setErro }) {
   const [rows, setRows] = useState([]);
   const [carregando, setCarregando] = useState(true);
@@ -11286,7 +11434,7 @@ function ImportarCadastrosView({ session, setErro }) {
 
 function CadastrosView({ session, setErro }) {
   const [subtab, setSubtab] = useState("pessoas");
-  const SUBABAS = [{ id: "pessoas", label: "Clientes / Fornecedores" }, { id: "itens", label: "Itens" }, { id: "centros", label: "Centros de resultado" }, { id: "importar", label: "Importar planilhas" }];
+  const SUBABAS = [{ id: "pessoas", label: "Clientes / Fornecedores" }, { id: "itens", label: "Itens" }, { id: "centros", label: "Centros de resultado" }, { id: "observacoes", label: "Observações" }, { id: "importar", label: "Importar planilhas" }];
   return (
     <div>
       <h2 style={{ margin: "0 0 18px", fontSize: 18, fontWeight: 700 }}>Cadastros</h2>
@@ -11301,6 +11449,7 @@ function CadastrosView({ session, setErro }) {
       {subtab === "pessoas" && <PessoasCadView session={session} setErro={setErro} />}
       {subtab === "itens" && <ItensCadView session={session} setErro={setErro} />}
       {subtab === "centros" && <CentrosResultadoCadView session={session} setErro={setErro} />}
+      {subtab === "observacoes" && <ObservacoesCadView session={session} setErro={setErro} />}
       {subtab === "importar" && <ImportarCadastrosView session={session} setErro={setErro} />}
     </div>
   );
