@@ -6042,9 +6042,12 @@ function BaixaLancamento({ l, onConfirmar, onCancelar, salvando, ajuste = false 
 // ---------------------------------------------------------
 function LancamentosFinView({ session, setErro, centros }) {
   const hoje = hojeISO();
-  const [modo, setModo] = useState("competencia"); // competencia | vencimento | pagamento | vencidas
+  // padrão: por VENCIMENTO (o que tem para pagar/receber), lembrando a última escolha neste navegador.
+  // Competência é para análise de resultado; um boleto de janeiro de um evento de novembro só aparece em novembro nela.
+  const [modo, setModoBruto] = useState(() => { try { return localStorage.getItem("psv_lanc_modo") || "vencimento"; } catch { return "vencimento"; } }); // competencia | vencimento | pagamento | vencidas
+  const setModo = (m) => { setModoBruto(m); try { localStorage.setItem("psv_lanc_modo", m); } catch { /* sem storage */ } };
   const [mes, setMes] = useState(mesAtualFin());
-  const [de, setDe] = useState(hoje);
+  const [de, setDe] = useState(hoje.slice(0, 8) + "01");
   const [ate, setAte] = useState(fimMesISO(hoje));
   const [empresa, setEmpresa] = useState("todas");
   const [tipo, setTipo] = useState("todos");
@@ -6301,7 +6304,7 @@ function LancamentosFinView({ session, setErro, centros }) {
     <div>
       <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center", marginBottom: 10 }}>
         <span style={{ fontSize: 13, color: MUTED }}>Ver por:</span>
-        {[["competencia", "Competência"], ["vencimento", "Vencimento"], ["pagamento", "Data de pagamento"], ["vencidas", "Vencidas"]].map(([id, lb]) => (
+        {[["vencimento", "Vencimento"], ["vencidas", "Vencidas"], ["pagamento", "Data de pagamento"], ["competencia", "Competência (resultado)"]].map(([id, lb]) => (
           <button key={id} onClick={() => setModo(id)} style={{ ...btnGhostSmall, fontWeight: 600, background: modo === id ? NAVY : "#fff", color: modo === id ? "#fff" : TEXT, borderColor: modo === id ? NAVY : BORDER }}>{lb}</button>
         ))}
         <span style={{ width: 10 }} />
