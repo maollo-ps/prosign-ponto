@@ -3847,7 +3847,7 @@ function gerarPdfComposicao({ orc, itens, calc, params, ajuste, numeroOr, modo, 
       ${linhaR(`BV (${num(params.bv * 100)}%)`, brlR(calc.bvR))}
       ${linhaR(`Simples (${num(params.simples * 100)}%)`, brlR(calc.simplesR))}
       ${linhaR(`Comissão (${num(params.comissao * 100)}%)`, brlR(calc.comissaoR))}
-      ${linhaR(params.modo === "custo" ? `Lucro — markup ${num((params.markup || 0) * 100)}% sobre custo + impostos` : `Margem (${num(params.margem * 100)}% da venda)`, brlR(calc.margemR))}
+      ${linhaR(params.modo === "custo" ? `Margem de contribuição — markup ${num((params.markup || 0) * 100)}% sobre custo + impostos` : `Margem de contribuição (${num(params.margem * 100)}% da venda)`, brlR(calc.margemR))}
     </tbody></table>
     <div class="faixa" style="background:#ED1C24">VALOR FINAL</div>
     <table class="resumo"><tbody>
@@ -3855,8 +3855,8 @@ function gerarPdfComposicao({ orc, itens, calc, params, ajuste, numeroOr, modo, 
       ${linhaR("Arredondamento", brlR(numBR(ajuste)))}
       ${descontoFinal > 0 ? linhaR("Desconto final ao cliente", "− " + brlR(descontoFinal)) : ""}
       ${linhaR("PREÇO DE VENDA FINAL", brlR(calc.precoFinal), true)}
-      ${linhaR("% LUCRO TOTAL (sobre a venda)", `${(calc.lucroPct * 100).toFixed(2).replace(".", ",")}%`, true)}
-      ${linhaR("% LUCRO SOBRE CUSTO + IMPOSTOS", `${(calc.lucroSobreCusto * 100).toFixed(2).replace(".", ",")}%`, true)}
+      ${linhaR("MARGEM DE CONTRIBUIÇÃO (% da venda)", `${(calc.lucroPct * 100).toFixed(2).replace(".", ",")}%`, true)}
+      ${linhaR("MARKUP REALIZADO (sobre custo + impostos)", `${(calc.lucroSobreCusto * 100).toFixed(2).replace(".", ",")}%`, true)}
     </tbody></table>`;
 
   const totalCliente = `<div class="total-cliente"><span>VALOR TOTAL</span><b>${esc(brlR(calc.precoFinal))}</b></div>`;
@@ -4473,8 +4473,8 @@ function ComposicaoOrcamentoView({ orcamentoId, session, setErro, onVoltar }) {
               <LinhaPct rotulo="Comissão" valor={comissao} setValor={setComissao} valorR={calc.comissaoR} onEdit={() => setSalvo(false)} />
               <tr>
                 <td colSpan={3} style={{ padding: "8px 12px 2px", fontSize: 12 }}>
-                  <span style={{ color: MUTED, marginRight: 8 }}>Lucro calculado:</span>
-                  {[["custo", "em cima do custo (markup)"], ["venda", "% do preço de venda"]].map(([k, rot]) => (
+                  <span style={{ color: MUTED, marginRight: 8 }}>Formar o preço por:</span>
+                  {[["custo", "markup sobre o custo"], ["venda", "margem de contribuição (% da venda)"]].map(([k, rot]) => (
                     <label key={k} style={{ marginRight: 12, cursor: "pointer", fontWeight: modoMargem === k ? 700 : 400 }}>
                       <input type="radio" name="modoMargem" checked={modoMargem === k} onChange={() => trocarModoMargem(k)} /> {rot}
                     </label>
@@ -4482,15 +4482,15 @@ function ComposicaoOrcamentoView({ orcamentoId, session, setErro, onVoltar }) {
                 </td>
               </tr>
               {modoMargem === "custo" ? (
-                <LinhaPct rotulo="Markup s/ custo + impostos" valor={markup} setValor={setMarkup} valorR={calc.margemR} verde onEdit={() => setSalvo(false)} />
+                <LinhaPct rotulo="Markup (sobre custo + impostos)" valor={markup} setValor={setMarkup} valorR={calc.margemR} verde onEdit={() => setSalvo(false)} />
               ) : (
-                <LinhaPct rotulo="Margem (% da venda)" valor={margem} setValor={setMargem} valorR={calc.margemR} verde onEdit={() => setSalvo(false)} />
+                <LinhaPct rotulo="Margem de contribuição (% da venda)" valor={margem} setValor={setMargem} valorR={calc.margemR} verde onEdit={() => setSalvo(false)} />
               )}
               <tr>
                 <td colSpan={3} style={{ padding: "2px 12px 8px", fontSize: 11, color: MUTED, textAlign: "right" }}>
                   {modoMargem === "custo"
-                    ? `Lucro = ${markup || 0}% em cima de custos + BV + Simples + comissão (equivale a ${fmtPct(params.margem)}% do preço de venda)`
-                    : `Equivale a ${fmtPct(params.margem < 1 ? params.margem / (1 - params.margem) : 0)}% em cima de custos + impostos`}
+                    ? `Margem de contribuição = ${markup || 0}% em cima de custos + BV + Simples + comissão (equivale a ${fmtPct(params.margem)}% do preço de venda). Ainda não desconta o custo fixo.`
+                    : `Equivale a markup de ${fmtPct(params.margem < 1 ? params.margem / (1 - params.margem) : 0)}% sobre custos + impostos. Ainda não desconta o custo fixo.`}
                 </td>
               </tr>
             </tbody>
@@ -4535,11 +4535,11 @@ function ComposicaoOrcamentoView({ orcamentoId, session, setErro, onVoltar }) {
               <td style={{ ...CELULA_CALCULADA, width: 220, fontSize: 22, fontWeight: 700 }}>{brl(calc.precoFinal)}</td>
             </tr>
             <tr>
-              <td style={{ padding: "8px 12px", textAlign: "right", fontWeight: 700 }}>% LUCRO TOTAL<div style={{ fontSize: 11, fontWeight: 400, color: MUTED }}>sobre o preço de venda</div></td>
+              <td style={{ padding: "8px 12px", textAlign: "right", fontWeight: 700 }}>% MARGEM DE CONTRIBUIÇÃO<div style={{ fontSize: 11, fontWeight: 400, color: MUTED }}>sobre o preço de venda</div></td>
               <td style={{ ...CELULA_CALCULADA, width: 220, background: "#DD0806", color: "#fff", fontWeight: 700 }}>{(calc.lucroPct * 100).toFixed(2).replace(".", ",")}%</td>
             </tr>
             <tr>
-              <td style={{ padding: "8px 12px", textAlign: "right", fontWeight: 700 }}>% LUCRO SOBRE CUSTO<div style={{ fontSize: 11, fontWeight: 400, color: MUTED }}>em cima de custos + BV + Simples + comissão · {brl(calc.lucroR)}</div></td>
+              <td style={{ padding: "8px 12px", textAlign: "right", fontWeight: 700 }}>% MARKUP REALIZADO<div style={{ fontSize: 11, fontWeight: 400, color: MUTED }}>em cima de custos + BV + Simples + comissão · {brl(calc.lucroR)}</div></td>
               <td style={{ ...CELULA_CALCULADA, width: 220, background: "#2E7D5B", color: "#fff", fontWeight: 700 }}>{(calc.lucroSobreCusto * 100).toFixed(2).replace(".", ",")}%</td>
             </tr>
           </tbody>
