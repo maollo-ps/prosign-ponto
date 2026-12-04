@@ -3124,7 +3124,12 @@ function OrcamentosComercialView({ session, setErro, clientes }) {
     const ids = registros.filter((r) => ehVenda(r.status)).map((r) => r.id);
     if (!ids.length) { setOsPorOrc({}); return; }
     sbRequest(`ordens_servico?select=id,numero,orcamento_id,status,montagem_inicio&orcamento_id=in.(${ids.join(",")})&status=neq.cancelada`, session)
-      .then((rows) => setOsPorOrc(Object.fromEntries((rows || []).map((o) => [o.orcamento_id, o]))))
+      .then((rows) => {
+        // um orçamento pode ter várias OS (ações em dias diferentes)
+        const m = {};
+        (rows || []).sort((a, b) => (a.numero || 0) - (b.numero || 0)).forEach((o) => { (m[o.orcamento_id] = m[o.orcamento_id] || []).push(o); });
+        setOsPorOrc(m);
+      })
       .catch(() => setOsPorOrc({}));
     sbRequest(`orcamento_anexos?select=orcamento_id,tipo&orcamento_id=in.(${ids.join(",")})`, session)
       .then((rows) => {
@@ -3395,7 +3400,7 @@ function OrcamentosComercialView({ session, setErro, clientes }) {
   }
 
   if (osDe) {
-    return <FormOS session={session} setErro={setErro} osId={osDe.osId || null} orcamentoInicial={osDe.osId ? null : osDe.orcamento} doComercial
+    return <FormOS session={session} setErro={setErro} osId={osDe.osId || null} orcamentoInicial={osDe.osId ? null : osDe.orcamento} copiarDeOsId={osDe.copiarDe || null} acaoNum={osDe.acaoNum || null} doComercial
       onFechar={() => { setOsDe(null); carregar(); }} onSalvo={() => {}} />;
   }
 
@@ -3629,9 +3634,10 @@ function OrcamentosComercialView({ session, setErro, clientes }) {
                       {r.status === "aprovado" && (
                         <><button onClick={() => handleAutorizarFaturamento(r)} style={{ ...btnGhostSmall, borderColor: "#1D6FA5", color: "#1D6FA5", fontWeight: 600 }}>Autorizar faturamento</button>{" "}</>
                       )}
-                      {ehVenda(r.status) && (osPorOrc[r.id]
-                        ? <><button onClick={() => setOsDe({ osId: osPorOrc[r.id].id })} style={{ ...btnGhostSmall, borderColor: NAVY, color: NAVY, fontWeight: 600 }} title={osPorOrc[r.id].montagem_inicio ? "OS com data de montagem" : "OS aberta — logística ainda não definiu a montagem"}>{numOS(osPorOrc[r.id].numero)}{osPorOrc[r.id].montagem_inicio ? " ✓" : ""}</button>{" "}</>
-                        : <><button onClick={() => setOsDe({ orcamento: { id: r.id } })} style={{ ...btnGhostSmall, borderColor: NAVY, background: NAVY, color: "#fff", fontWeight: 600 }}>Gerar OS</button>{" "}</>
+                      {ehVenda(r.status) && (
+                        <><BotoesOSOrcamento lista={osPorOrc[r.id] || []}
+                          onAbrir={(id) => setOsDe({ osId: id })}
+                          onNova={(copiarDe) => setOsDe({ orcamento: { id: r.id }, copiarDe, acaoNum: (osPorOrc[r.id] || []).length + 1 })} />{" "}</>
                       )}
                       {ehVenda(r.status) && (() => {
                         const ax = anexosPorOrc[r.id];
@@ -9268,7 +9274,51 @@ function imprimirOS(os, itens, pr, catItens = null) {
 // ---------------------------------------------------------
 // Formulário da OS
 // ---------------------------------------------------------
-function FormOS({ session, setErro, osId, orcamentoInicial, onFechar, onSalvo, doComercial }) {
+// Botões de OS na lista de orçamentos: um orçamento pode gerar várias OS (ex.: 15 ações em dias diferentes)
+function BotoesOSOrcamento({ lista, onAbrir, onNova }) {
+  const [aberto, setAberto] = useState(false);
+  const [pos, setPos] = useState(null);
+  const ref = useRef(null);
+  useEffect(() => {
+    if (!aberto) return;
+    const fechar = (e) => { if (ref.current && !ref.current.contains(e.target)) setAberto(false); };
+    const fecharScroll = () => setAberto(false);
+    document.addEventListener("mousedown", fechar);
+    window.addEventListener("scroll", fecharScroll, true);
+    return () => { document.removeEventListener("mousedown", fechar); window.removeEventListener("scroll", fecharScroll, true); };
+  }, [aberto]);
+  const btn = { ...btnGhostSmall, borderColor: NAVY, color: NAVY, fontWeight: 600 };
+  if (!lista.length) return <button onClick={() => onNova(null)} style={{ ...btn, background: NAVY, color: "#fff" }}>Gerar OS</button>;
+  const ultima = lista[lista.length - 1];
+  const abrirMenu = (e) => { const r = e.currentTarget.getBoundingClientRect(); setPos({ top: r.bottom + 4, right: window.innerWidth - r.right }); setAberto((a) => !a); };
+  return (
+    <span ref={ref} style={{ display: "inline-flex", gap: 4 }}>
+      {lista.length === 1 ? (
+        <button onClick={() => onAbrir(lista[0].id)} style={btn} title={lista[0].montagem_inicio ? "OS com data de montagem" : "OS aberta — logística ainda não definiu a montagem"}>{numOS(lista[0].numero)}{lista[0].montagem_inicio ? " ✓" : ""}</button>
+      ) : (
+        <button onClick={abrirMenu} style={btn} title="Este orçamento tem várias OS">{lista.length} OS ▾</button>
+      )}
+      <button onClick={abrirMenu} style={{ ...btn, padding: "5px 8px" }} title="Gerar mais uma OS para este orçamento">+</button>
+      {aberto && pos && (
+        <div style={{ position: "fixed", top: pos.top, right: pos.right, zIndex: 50, background: "#fff", border: `1px solid ${BORDER}`, borderRadius: 8, boxShadow: "0 6px 20px rgba(0,0,0,0.15)", minWidth: 240, textAlign: "left", whiteSpace: "normal" }}>
+          <div style={{ padding: "8px 12px", fontSize: 11, color: MUTED, borderBottom: `1px solid ${BORDER}` }}>OS deste orçamento</div>
+          {lista.map((o, i) => (
+            <button key={o.id} onClick={() => { setAberto(false); onAbrir(o.id); }}
+              style={{ display: "block", width: "100%", textAlign: "left", padding: "7px 12px", border: "none", background: "transparent", cursor: "pointer", fontSize: 13 }}>
+              <b style={{ color: NAVY }}>{numOS(o.numero)}</b> <span style={{ color: MUTED }}>· ação {i + 1} · {o.montagem_inicio ? fmtDH(o.montagem_inicio) : "sem data"}{o.status === "concluida" ? " · concluída" : ""}</span>
+            </button>
+          ))}
+          <div style={{ borderTop: `1px solid ${BORDER}`, padding: 8, display: "flex", flexDirection: "column", gap: 6 }}>
+            <button onClick={() => { setAberto(false); onNova(ultima.id); }} style={{ ...btnPrimary, padding: "6px 10px", fontSize: 12 }}>+ Nova OS copiando a {numOS(ultima.numero)}</button>
+            <button onClick={() => { setAberto(false); onNova(null); }} style={{ ...btnGhostSmall, fontSize: 12 }}>+ Nova OS em branco (itens do orçamento)</button>
+          </div>
+        </div>
+      )}
+    </span>
+  );
+}
+
+function FormOS({ session, setErro, osId, orcamentoInicial, copiarDeOsId, acaoNum, onFechar, onSalvo, doComercial }) {
   const [os, setOs] = useState(osVazia());
   const [itens, setItens] = useState([]);
   const [removidos, setRemovidos] = useState([]);
@@ -9306,8 +9356,29 @@ function FormOS({ session, setErro, osId, orcamentoInicial, onFechar, onSalvo, d
             setPr(o.orcamentos?.numero_or || "");
           }
           setItens(its.map((x) => ({ ...x, _k: x.id, setor: x.setor || "", largura: x.largura ?? "", altura: x.altura ?? "", obs: x.obs || "", volta_obs: x.volta_obs || "" })));
+        } else if (copiarDeOsId) {
+          // nova ação do mesmo orçamento: copia local, equipes, veículos e itens da OS anterior; datas ficam em branco
+          const [o] = (await sbRequest(`ordens_servico?select=*,orcamentos(numero_or)&id=eq.${copiarDeOsId}`, session)) || [];
+          const its = (await sbRequest(`os_itens?select=*&os_id=eq.${copiarDeOsId}&order=ordem.asc`, session)) || [];
+          if (o) {
+            const base = osVazia();
+            const copia = {};
+            Object.keys(base).forEach((k) => { if (o[k] !== undefined && o[k] !== null) copia[k] = o[k]; });
+            ["id", "status", "montagem_inicio", "montagem_fim", "evento_inicio", "evento_fim", "desmontagem_inicio", "desmontagem_fim", "relatorio_instalacao"].forEach((k) => { copia[k] = base[k]; });
+            const nomeBase = String(o.evento || "").replace(/\s*[—-]\s*a[çc][ãa]o\s*\d+\s*$/i, "").trim();
+            setOs({
+              ...base, ...copia,
+              evento: acaoNum ? `${nomeBase} — Ação ${acaoNum}` : nomeBase,
+              veiculos: veiculosDaOS(o).map((v) => ({ ...v, km_ida: "", km_volta: "", data_abastecimento: "", combustivel_saida: null, combustivel_volta: null })),
+              padrao: (o.padrao || base.padrao).map((p) => ({ ...p, ida: false, volta: false })),
+            });
+            setPr(o.orcamentos?.numero_or || "");
+          }
+          // itens copiados não voltam para a fila da produção (material reaproveitado); escolha o setor se precisar produzir de novo
+          setItens(its.length ? its.map((x) => ({ ...itemVazio(), qtd: x.qtd, descricao: x.descricao || "", largura: x.largura ?? "", altura: x.altura ?? "", item_id: x.item_id || null, obs: x.obs || "", setor: "" })) : [itemVazio()]);
         } else if (orcamentoInicial) {
           await preencherDoOrcamento(orcamentoInicial);
+          if (acaoNum > 1) setOs((x) => ({ ...x, evento: `${x.evento.trim()} — Ação ${acaoNum}` }));
         } else {
           setItens([itemVazio()]);
         }
