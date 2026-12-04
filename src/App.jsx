@@ -5824,13 +5824,23 @@ function FormLancamento({ session, setErro, centros, valorInicial, ehNovo, onSal
   const natureza = f.tipo === "receber" ? "receita" : "despesa";
   // despesa variável deve apontar o evento (PR) — senão o botão Custos do orçamento fica zerado
   const contaSel = centros.find((c) => String(c.id) === String(f.centroCustoId));
-  const pedeEvento = f.tipo === "pagar" && contaSel?.classificacao === "variavel" && !f.orcamentoId;
+  const pedeEvento = !f.rateio && f.tipo === "pagar" && contaSel?.classificacao === "variavel" && !f.orcamentoId;
   const [confirmaSemEvento, setConfirmaSemEvento] = useState(false);
   useEffect(() => { setConfirmaSemEvento(false); }, [pedeEvento]);
   const listaId = `pessoas-${f.tipo}`;
   const candidatos = pessoas.filter((p) => (f.tipo === "receber" ? p.cliente !== false : p.fornecedor !== false));
   const valorNum = numDigitado(f.valorTxt);
   const n = Math.max(1, Math.min(120, parseInt(f.qtdVezes, 10) || 1));
+  // ---- rateio: um boleto dividido em partes, cada uma com sua conta e seu PR (ex.: 10 metalons p/ o evento, 20 p/ estoque)
+  const parteVazia = () => ({ _k: Math.random().toString(36).slice(2), valorTxt: "", centroCustoId: null, orcamentoId: null, orcamentoRotulo: "", orcMes: null });
+  const ativarRateio = () => setF((x) => ({ ...x, rateio: [
+    { ...parteVazia(), valorTxt: x.valorTxt, centroCustoId: x.centroCustoId, orcamentoId: x.orcamentoId, orcamentoRotulo: x.orcamentoRotulo },
+    parteVazia(),
+  ] }));
+  const setParte = (k, campos) => setF((x) => ({ ...x, rateio: x.rateio.map((pt) => (pt._k === k ? { ...pt, ...campos } : pt)) }));
+  const somaRateio = (f.rateio || []).reduce((a, pt) => a + (numDigitado(pt.valorTxt) || 0), 0);
+  const restanteRateio = r2(valorNum - somaRateio);
+  const rateioOk = !f.rateio || (Math.abs(restanteRateio) < 0.01 && f.rateio.every((pt) => numDigitado(pt.valorTxt) > 0 && pt.centroCustoId));
 
   function escolherPessoa(nome) {
     const p = pessoas.find((x) => x.nome.trim().toUpperCase() === nome.trim().toUpperCase());
@@ -5877,7 +5887,9 @@ function FormLancamento({ session, setErro, centros, valorInicial, ehNovo, onSal
           <input type="date" value={f.vencimento} onChange={(e) => { const v = e.target.value; setF((x) => ({ ...x, vencimento: v, competencia: !x.competenciaMexida && v ? v.slice(0, 7) : x.competencia })); }} style={inputStyle} />
         </Field>
         <Field label="Competência (mês)"><input type="month" value={f.competencia} onChange={(e) => { set("competencia", e.target.value); set("competenciaMexida", true); }} style={inputStyle} /></Field>
-        <Field label="Conta (plano de contas)"><SelectConta centros={centros} value={f.centroCustoId} onChange={(v) => set("centroCustoId", v)} natureza={natureza} /></Field>
+        <Field label="Conta (plano de contas)">{f.rateio
+          ? <div style={{ ...inputStyle, background: BG, color: MUTED, fontSize: 12 }}>definida em cada parte do rateio</div>
+          : <SelectConta centros={centros} value={f.centroCustoId} onChange={(v) => set("centroCustoId", v)} natureza={natureza} />}</Field>
         <Field label="Nota fiscal / documento"><input value={f.notaFiscal} onChange={(e) => set("notaFiscal", e.target.value)} style={inputStyle} /></Field>
         <Field label="Forma de pagamento">
           <select value={f.formaPagamento} onChange={(e) => set("formaPagamento", e.target.value)} style={selStyle}>
@@ -5944,6 +5956,48 @@ function FormLancamento({ session, setErro, centros, valorInicial, ehNovo, onSal
         </label>
       )}
 
+      {f.rateio ? (
+        <div style={{ background: "#F3F6FB", border: `1px solid ${BORDER}`, borderRadius: 8, padding: 12 }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
+            <b style={{ fontSize: 13, color: NAVY }}>Rateio — {brl(valorNum)} dividido em {f.rateio.length} partes</b>
+            <button onClick={() => set("rateio", null)} style={{ ...btnGhostSmall, padding: "3px 10px" }}>Desfazer rateio</button>
+          </div>
+          {f.rateio.map((pt, i) => {
+            const vp = numDigitado(pt.valorTxt) || 0;
+            const contaPt = centros.find((c) => String(c.id) === String(pt.centroCustoId));
+            const semPR = f.tipo === "pagar" && contaPt?.classificacao === "variavel" && !pt.orcamentoId;
+            return (
+              <div key={pt._k} style={{ background: "#fff", border: `1px solid ${semPR ? GOLD : BORDER}`, borderRadius: 8, padding: 10, marginBottom: 8 }}>
+                <div style={{ display: "flex", gap: 8, alignItems: "flex-end", flexWrap: "wrap" }}>
+                  <b style={{ fontSize: 12, color: MUTED, paddingBottom: 9 }}>Parte {i + 1}</b>
+                  <Field label="Valor (R$)"><input value={pt.valorTxt} inputMode="decimal" onChange={(e) => setParte(pt._k, { valorTxt: e.target.value })} style={{ ...inputStyle, width: 120 }} placeholder="0,00" /></Field>
+                  <span style={{ fontSize: 12, color: MUTED, paddingBottom: 10, width: 48 }}>{valorNum > 0 ? `${Math.round((vp / valorNum) * 1000) / 10}%` : ""}</span>
+                  <div style={{ flex: 1, minWidth: 240 }}><Field label="Conta"><SelectConta centros={centros} value={pt.centroCustoId} onChange={(v) => setParte(pt._k, { centroCustoId: v })} natureza={natureza} /></Field></div>
+                  {f.rateio.length > 2 && <button onClick={() => set("rateio", f.rateio.filter((x) => x._k !== pt._k))} style={{ ...btnGhostSmall, padding: "6px 10px", marginBottom: 2 }} title="Tirar esta parte">✕</button>}
+                </div>
+                <div style={{ fontSize: 12, color: MUTED, margin: "6px 0 4px" }}>
+                  PR / evento: {pt.orcamentoId ? <b style={{ color: TEXT }}>{pt.orcamentoRotulo || "vinculado"}</b> : <span style={{ color: semPR ? "#8A6A00" : MUTED }}>{semPR ? "⚠ nenhum — despesa variável, informe o PR" : "nenhum (ex.: estoque)"}</span>}
+                  {pt.orcamentoId && <button onClick={() => setParte(pt._k, { orcamentoId: null, orcamentoRotulo: "", orcMes: null })} style={{ ...btnGhostSmall, marginLeft: 8, padding: "2px 8px" }}>Remover</button>}
+                </div>
+                <BuscaOrcamento session={session} setErro={setErro} onEscolher={(o) => setParte(pt._k, {
+                  orcamentoId: o.id, orcamentoRotulo: `${o.evento} · ${o.clientes?.nome || ""} · ${fmtDataBR(o.data_evento)}`, orcMes: o.mes_ref ? o.mes_ref.slice(0, 7) : null,
+                })} />
+              </div>
+            );
+          })}
+          <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
+            <button onClick={() => set("rateio", [...f.rateio, parteVazia()])} style={btnGhostSmall}>+ Adicionar parte</button>
+            {Math.abs(restanteRateio) >= 0.01 && (
+              <>
+                <span style={{ fontSize: 13, fontWeight: 600, color: restanteRateio > 0 ? "#8A6A00" : DANGER }}>{restanteRateio > 0 ? `Falta distribuir ${brl(restanteRateio)}` : `Passou ${brl(-restanteRateio)} do total`}</span>
+                <button onClick={() => { const ult = f.rateio[f.rateio.length - 1]; setParte(ult._k, { valorTxt: fmtNumBR(r2((numDigitado(ult.valorTxt) || 0) + restanteRateio)) }); }} style={btnGhostSmall}>Jogar a diferença na última parte</button>
+              </>
+            )}
+            {Math.abs(restanteRateio) < 0.01 && <span style={{ fontSize: 13, color: OK, fontWeight: 600 }}>✓ Partes somam o total</span>}
+          </div>
+          <div style={{ fontSize: 11, color: MUTED, marginTop: 8 }}>Cada parte vira um lançamento com o mesmo fornecedor, nota e vencimento. Parte com PR entra na competência do evento. Para pagar, marque as partes e dê baixa juntas. Estoque: conta 02.08.01 Compras para Estoque.</div>
+        </div>
+      ) : (
       <div style={pedeEvento ? { background: "#FFF8E6", border: `1px solid ${GOLD}`, borderRadius: 8, padding: 10 } : undefined}>
         {pedeEvento && <div style={{ fontSize: 13, fontWeight: 700, color: "#8A6A00", marginBottom: 6 }}>⚠ Despesa variável sem evento. Qual o PR? Busque abaixo — assim o custo entra no botão Custos do orçamento.</div>}
         <div style={{ fontSize: 12, color: MUTED, marginBottom: 6 }}>
@@ -5955,7 +6009,11 @@ function FormLancamento({ session, setErro, centros, valorInicial, ehNovo, onSal
           set("orcamentoRotulo", `${o.evento} · ${o.clientes?.nome || ""} · ${fmtDataBR(o.data_evento)}`);
           if (o.mes_ref) { set("competencia", o.mes_ref.slice(0, 7)); set("competenciaMexida", true); }
         }} />
+        {ehNovo && f.repeticao === "unica" && valorNum > 0 && (
+          <button onClick={ativarRateio} style={{ ...btnGhostSmall, marginTop: 8 }} title="Dividir o valor entre eventos (PR) e/ou estoque">÷ Dividir em partes (rateio)</button>
+        )}
       </div>
+      )}
       <div style={{ display: "flex", gap: 10 }}>
         {confirmaSemEvento && pedeEvento ? (
           <>
@@ -5965,7 +6023,8 @@ function FormLancamento({ session, setErro, centros, valorInicial, ehNovo, onSal
           </>
         ) : (
           <>
-            <button onClick={() => (pedeEvento ? setConfirmaSemEvento(true) : onSalvar(f))} disabled={salvando} style={btnPrimary}><Save size={15} /> {salvando ? "Salvando..." : ehNovo && n > 1 && f.repeticao !== "unica" ? `Salvar ${n} lançamentos` : "Salvar"}</button>
+            {!rateioOk && <span style={{ fontSize: 12, color: DANGER, alignSelf: "center" }}>Rateio: cada parte precisa de valor e conta, e a soma tem que dar o total.</span>}
+            <button onClick={() => (pedeEvento ? setConfirmaSemEvento(true) : onSalvar(f))} disabled={salvando || !rateioOk} style={btnPrimary}><Save size={15} /> {salvando ? "Salvando..." : ehNovo && n > 1 && f.repeticao !== "unica" ? `Salvar ${n} lançamentos` : "Salvar"}</button>
             <button onClick={onCancelar} style={btnGhostSmall}>Cancelar</button>
           </>
         )}
@@ -6207,6 +6266,28 @@ function LancamentosFinView({ session, setErro, centros }) {
     const n = f.repeticao === "unica" ? 1 : Math.max(2, Math.min(120, parseInt(f.qtdVezes, 10) || 2));
     setSalvando(true); setErro("");
     try {
+      if (f.rateio && n === 1) {
+        const partes = f.rateio.map((pt) => ({ ...pt, v: r2(numDigitado(pt.valorTxt) || 0) }));
+        if (partes.some((pt) => !(pt.v > 0) || !pt.centroCustoId) || Math.abs(r2(partes.reduce((a, pt) => a + pt.v, 0)) - r2(v)) >= 0.01) {
+          setErro("Rateio: cada parte precisa de valor e conta, e a soma tem que dar o total."); setSalvando(false); return;
+        }
+        const rateioId = crypto.randomUUID();
+        const base = camposComuns(f);
+        const pagoAgora = !!f.jaPago;
+        const rows = partes.map((pt, i) => ({
+          ...base, centro_custo_id: pt.centroCustoId, orcamento_id: pt.orcamentoId || null,
+          numero_conta: null, origem: "manual", valor: pt.v, vencimento: f.vencimento,
+          competencia: `${pt.orcamentoId && pt.orcMes ? pt.orcMes : f.competencia}-01`,
+          historico: `${f.historico.trim()} (rateio ${i + 1}/${partes.length})`.trim(),
+          situacao: pagoAgora ? "quitada" : f.vencimento < hoje ? "vencida" : "aberta",
+          pagamento: pagoAgora ? (f.pagamento || hoje) : null, valor_pago: pagoAgora ? pt.v : null,
+          rateio_id: rateioId,
+        }));
+        await sbRequest("lancamentos_fin", session, { method: "POST", body: rows });
+        setNovo(false);
+        carregar();
+        return;
+      }
       const grupo = n > 1 ? crypto.randomUUID() : null;
       const base = camposComuns(f);
       const vParc = f.repeticao === "parcelado" ? r2(v / n) : r2(v);
