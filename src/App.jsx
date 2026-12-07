@@ -5792,6 +5792,7 @@ function somarDiasFin(iso, n) {
 function datasDaSerie(f, n) {
   return Array.from({ length: n }, (_, i) => (f.datasEditadas && f.datasEditadas[i]) || (f.intervalo === "quinzenal" ? somarDiasFin(f.vencimento, 15 * i) : somarMeses(f.vencimento, i)));
 }
+const COR_AGUARDA_DESM = "#F1ECFA"; // lilás claro: OS já montada, aguardando desmontagem
 // "PR1020/26" já vem com o prefixo; números antigos ("839/26") ganham "PR "
 const fmtPR = (n) => { const t = String(n || "").trim(); return !t ? "" : /^PR/i.test(t) ? t : `PR ${t}`; };
 const fimMesISO = (iso) => { const d = new Date(Number(iso.slice(0, 4)), Number(iso.slice(5, 7)), 0); return `${iso.slice(0, 8)}${String(d.getDate()).padStart(2, "0")}`; };
@@ -9893,19 +9894,19 @@ function LogisticaView({ session, setErro }) {
   const aCompletar = (o) => o.status === "aberta" && !o.montagem_inicio;
   const pendentes = lista.filter(aCompletar);
   const concluidas = lista.filter((o) => o.status === "concluida");
-  // já montada/executada e com data de desmontagem marcada: só falta desmontar → vai para a aba "Aguardando desmontagem"
+  // toda OS já montada (status Evento/Desmontagem ou montagem já começou): fica na lista com cor diferente, aguardando desmontagem
   const agoraISO = new Date().toISOString().slice(0, 16);
-  const aguardaDesmontagem = (o) => o.status !== "concluida" && o.status !== "cancelada" && !!o.desmontagem_inicio
-    && (["evento", "desmontagem"].includes(o.status) || String(o.evento_fim || o.evento_inicio || o.montagem_fim || o.montagem_inicio || "9999").slice(0, 16) <= agoraISO);
+  const aguardaDesmontagem = (o) => o.status !== "concluida" && o.status !== "cancelada"
+    && (["evento", "desmontagem"].includes(o.status) || (!!o.montagem_inicio && String(o.montagem_inicio).slice(0, 16) <= agoraISO));
   const desmontagens = lista.filter(aguardaDesmontagem);
-  const naAba = (o) => (sub === "concluidas" ? o.status === "concluida" : sub === "desmontagem" ? aguardaDesmontagem(o) : o.status !== "concluida" && !aguardaDesmontagem(o));
+  const naAba = (o) => (sub === "concluidas" ? o.status === "concluida" : o.status !== "concluida");
   const filtradas = lista.filter((o) => o.status !== "cancelada" && naAba(o) && (sub !== "lista" || !soPendentes || aCompletar(o)) && (origem === "todas" || (origem === "sem" ? !o.orcamento_id : !!o.orcamento_id)) && (!t || `${o.evento} ${o.cliente_nome || ""} ${o.local || ""} ${o.orcamentos?.numero_or || ""} ${numOS(o.numero)}`.toLowerCase().includes(t)));
 
   return (
     <div>
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, flexWrap: "wrap", marginBottom: 16 }}>
         <div style={{ display: "flex", gap: 6 }}>
-          {[["agenda", "Agenda"], ["lista", "Ordens de serviço"], ["desmontagem", `Aguardando desmontagem (${desmontagens.length})`], ["concluidas", `OS concluídas (${concluidas.length})`]].map(([id, lb]) => (
+          {[["agenda", "Agenda"], ["lista", "Ordens de serviço"], ["concluidas", `OS concluídas (${concluidas.length})`]].map(([id, lb]) => (
             <button key={id} onClick={() => setSub(id)} style={{ ...btnGhostSmall, fontWeight: 700, background: sub === id ? NAVY : "#fff", color: sub === id ? "#fff" : TEXT, borderColor: sub === id ? NAVY : BORDER }}>{lb}</button>
           ))}
         </div>
@@ -9937,27 +9938,31 @@ function LogisticaView({ session, setErro }) {
       {!carregando && sub === "concluidas" && (
         <div style={{ fontSize: 13, color: MUTED, marginBottom: 8 }}>OS com status <b>Concluída</b>, da mais recente para a mais antiga. Para reabrir, abra a OS e mude o status.</div>
       )}
-      {!carregando && sub === "desmontagem" && (
-        <div style={{ fontSize: 13, color: MUTED, marginBottom: 8 }}>OS já montadas (evento em andamento ou encerrado) com <b>data de desmontagem</b> marcada, pela data da desmontagem. Ao concluir a OS ela vai para "OS concluídas".</div>
+      {!carregando && sub === "lista" && desmontagens.length > 0 && (
+        <div style={{ fontSize: 13, color: MUTED, marginBottom: 8, display: "flex", alignItems: "center", gap: 8 }}>
+          <span style={{ display: "inline-block", width: 14, height: 14, borderRadius: 3, background: COR_AGUARDA_DESM, border: "1px solid #C9B8E8" }} />
+          Linha lilás = <b style={{ color: "#5B4B8A" }}>já montada, aguardando desmontagem</b> ({desmontagens.length})
+        </div>
       )}
-      {!carregando && (sub === "lista" || sub === "concluidas" || sub === "desmontagem") && (
+      {!carregando && (sub === "lista" || sub === "concluidas") && (
         <Card style={{ padding: 0, overflowX: "auto" }}>
           <table style={{ width: "100%", borderCollapse: "collapse", minWidth: 860 }}>
             <thead><tr style={{ background: BG }}><th style={thS}>OS</th><th style={thS}>Evento</th><th style={thS}>Cliente</th><th style={thS}>Montagem</th><th style={thS}>Desmontagem</th><th style={thS}>Produção</th><th style={thS}>Separação</th><th style={thS}>Situação</th></tr></thead>
             <tbody>
               {filtradas.length === 0 && <tr><td colSpan={8} style={{ ...tdS, color: MUTED }}>Nenhuma OS.</td></tr>}
-              {(sub === "desmontagem" ? [...filtradas].sort((a, b) => String(a.desmontagem_inicio || "").localeCompare(String(b.desmontagem_inicio || ""))) : sub === "concluidas" ? [...filtradas].sort((a, b) => String(b.desmontagem_inicio || b.montagem_inicio || "").localeCompare(String(a.desmontagem_inicio || a.montagem_inicio || ""))) : filtradas).map((o) => { const r = resumo(o); return (
-                <tr key={o.id} onClick={() => setAberta({ id: o.id })} style={{ borderTop: `1px solid ${BORDER}`, cursor: "pointer" }}>
+              {(sub === "concluidas" ? [...filtradas].sort((a, b) => String(b.desmontagem_inicio || b.montagem_inicio || "").localeCompare(String(a.desmontagem_inicio || a.montagem_inicio || ""))) : filtradas).map((o) => { const r = resumo(o); return (
+                <tr key={o.id} onClick={() => setAberta({ id: o.id })} style={{ borderTop: `1px solid ${BORDER}`, cursor: "pointer", ...(sub === "lista" && aguardaDesmontagem(o) ? { background: COR_AGUARDA_DESM, boxShadow: "inset 4px 0 0 #7B61B8" } : {}) }}>
                   <td style={{ ...tdS, fontFamily: FONT_MONO }}>{numOS(o.numero)}{o.orcamento_id
                     ? (o.orcamentos?.numero_or && <div style={{ fontSize: 11, color: MUTED }}>{fmtPR(o.orcamentos.numero_or)}</div>)
                     : <div><span style={{ fontFamily: FONT_BODY, fontSize: 10, fontWeight: 700, color: "#5B4B8A", background: "#EEEAF7", borderRadius: 999, padding: "1px 7px", whiteSpace: "nowrap" }}>sem orçamento</span></div>}</td>
                   <td style={{ ...tdS, fontWeight: 600 }}>{o.evento}<div style={{ fontSize: 11, color: MUTED, fontWeight: 400 }}>{o.local}</div></td>
                   <td style={tdS}>{o.cliente_nome || "—"}</td>
                   <td style={{ ...tdS, whiteSpace: "nowrap" }}>{fmtDH(o.montagem_inicio)}</td>
-                  <td style={{ ...tdS, whiteSpace: "nowrap" }}>{fmtDH(o.desmontagem_inicio)}</td>
+                  <td style={{ ...tdS, whiteSpace: "nowrap" }}>{o.desmontagem_inicio ? fmtDH(o.desmontagem_inicio) : sub === "lista" && aguardaDesmontagem(o) ? <span style={{ fontSize: 12, color: "#8A6A00", background: "#FFF8E6", borderRadius: 999, padding: "2px 8px" }}>marcar data</span> : fmtDH(o.desmontagem_inicio)}</td>
                   <td style={{ ...tdS, color: r.prod && r.prontos === r.prod ? OK : TEXT }}>{r.prod ? `${r.prontos}/${r.prod}` : "—"}</td>
                   <td style={tdS}>ida {r.ida}/{r.total} · volta {r.volta}/{r.total}</td>
-                  <td style={tdS}>{aCompletar(o) ? <span style={{ fontSize: 11, fontWeight: 700, color: "#8A6D1F", background: "#FFF4D6", borderRadius: 999, padding: "2px 8px" }}>Nova · falta completar</span> : nomeStatusOS(o.status)}</td>
+                  <td style={tdS}>{aCompletar(o) ? <span style={{ fontSize: 11, fontWeight: 700, color: "#8A6D1F", background: "#FFF4D6", borderRadius: 999, padding: "2px 8px" }}>Nova · falta completar</span> : nomeStatusOS(o.status)}
+                    {sub === "lista" && aguardaDesmontagem(o) && <div><span style={{ fontSize: 11, fontWeight: 700, color: "#5B4B8A", background: "#fff", border: "1px solid #C9B8E8", borderRadius: 999, padding: "1px 8px", whiteSpace: "nowrap" }}>Aguardando desmontagem</span></div>}</td>
                 </tr>
               ); })}
             </tbody>
