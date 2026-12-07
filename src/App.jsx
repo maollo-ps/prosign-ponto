@@ -990,7 +990,7 @@ function AvisosFoto({ session, perfil, areas, onIr }) {
           {grupos.map((g) => (
             <div key={g.os.id} style={{ padding: "10px 14px", borderBottom: `1px solid ${BORDER}` }}>
               <div style={{ display: "flex", justifyContent: "space-between", gap: 8, alignItems: "baseline" }}>
-                <div style={{ fontSize: 13, fontWeight: 700 }}>{g.os.orcamentos?.numero_or ? `PR ${g.os.orcamentos.numero_or} · ` : `${numOS(g.os.numero)} · `}{g.os.evento}</div>
+                <div style={{ fontSize: 13, fontWeight: 700 }}>{g.os.orcamentos?.numero_or ? `${fmtPR(g.os.orcamentos.numero_or)} · ` : `${numOS(g.os.numero)} · `}{g.os.evento}</div>
                 {g.os.montagem_inicio && <div style={{ fontSize: 11, color: MUTED, whiteSpace: "nowrap" }}>mont. {fmtDH(g.os.montagem_inicio)}</div>}
               </div>
               <div style={{ fontSize: 12, color: MUTED, margin: "4px 0 6px" }}>
@@ -3308,7 +3308,7 @@ function OrcamentosComercialView({ session, setErro, clientes }) {
       if (mudouChave) {
         const dups = await possiveisDuplicados().catch(() => []);
         if (dups.length && !window.confirm(
-          `ATENÇÃO: parece que esta venda já foi lançada:\n\n${dups.slice(0, 6).map((d) => `• ${d.numero_or ? `PR ${d.numero_or} · ` : ""}${d.evento} · ${brl(Number(d.valor))} · ${STATUS_ORCAMENTO.find((s) => s.id === d.status)?.label || d.status} · ${d.mes_ref ? d.mes_ref.slice(5, 7) + "/" + d.mes_ref.slice(0, 4) : ""}`).join("\n")}\n\nSalvar mesmo assim? (Cancelar = não salva)`
+          `ATENÇÃO: parece que esta venda já foi lançada:\n\n${dups.slice(0, 6).map((d) => `• ${d.numero_or ? `${fmtPR(d.numero_or)} · ` : ""}${d.evento} · ${brl(Number(d.valor))} · ${STATUS_ORCAMENTO.find((s) => s.id === d.status)?.label || d.status} · ${d.mes_ref ? d.mes_ref.slice(5, 7) + "/" + d.mes_ref.slice(0, 4) : ""}`).join("\n")}\n\nSalvar mesmo assim? (Cancelar = não salva)`
         )) { setSalvando(false); return; }
       }
       const mesRefCalc = form.dataEvento ? `${form.dataEvento.slice(0, 7)}-01` : `${mesRef}-01`;
@@ -3895,7 +3895,7 @@ function gerarPdfComposicao({ orc, itens, calc, params, ajuste, numeroOr, modo, 
   </style></head><body>
     <div class="topo">
       <div style="display:flex;align-items:center;gap:14px">${orc.empresa === "vs" || !LOGOS_EMPRESA.prosign ? "" : `<img src="${LOGOS_EMPRESA.prosign}" alt="Prosign">`}<img src="${LOGO_PSVIEW_ESCURA}" alt="PSView"></div>
-      <div class="titulo"><b>${interno ? "PREVISÃO DE CUSTO" : "ORÇAMENTO"}${numeroOr ? ` · PR ${esc(numeroOr)}` : ""}</b>
+      <div class="titulo"><b>${interno ? "PREVISÃO DE CUSTO" : "ORÇAMENTO"}${numeroOr ? ` · ${esc(fmtPR(numeroOr))}` : ""}</b>
         ${interno ? '<span class="interno-tag">USO INTERNO — NÃO ENVIAR AO CLIENTE</span>' : `<span>Emitido em ${hoje}</span>`}</div>
     </div>
     <div class="dados">
@@ -5252,7 +5252,7 @@ function FaturamentoFinanceiroView({ session, setErro }) {
       else if (unico && (unico.titulo || unico.descricao)) itensTxt = [unico.titulo, unico.descricao].filter((x) => (x || "").trim()).join(" - ");
     } catch { /* sem itens do orçamento do cliente */ }
     const o = f.orcamentos || {};
-    const cab = [o.numero_or ? `PR ${o.numero_or}` : "", o.evento, o.local, o.data_evento ? `em ${fmtData(o.data_evento)}` : ""].filter(Boolean).join(" - ");
+    const cab = [o.numero_or ? `${fmtPR(o.numero_or)}` : "", o.evento, o.local, o.data_evento ? `em ${fmtData(o.data_evento)}` : ""].filter(Boolean).join(" - ");
     let cfg = null;
     try { [cfg] = (await sbRequest(`nfse_config?select=ambiente,codigo_municipio,iss_retido_padrao&empresa=eq.${o.empresa === "vs" ? "vs" : "prosign"}`, session)) || []; } catch { /* */ }
     setEmitindo({ fat: f, descricao: `Prestação de serviços de comunicação visual: ${cab}${itensTxt ? "\n" + itensTxt : ""}`, retido: !!cfg?.iss_retido_padrao, municipio: cfg?.codigo_municipio || "3205309", ambiente: cfg?.ambiente || "homologacao" });
@@ -5756,7 +5756,7 @@ function BuscaOrcamento({ session, setErro, onEscolher }) {
         <div style={{ marginTop: 8, border: `1px solid ${BORDER}`, borderRadius: 8, maxHeight: 220, overflowY: "auto", background: "#fff" }}>
           {res.map((o) => (
             <div key={o.id} onClick={() => onEscolher(o)} style={{ padding: "8px 10px", cursor: "pointer", borderBottom: `1px solid ${BORDER}`, fontSize: 12 }}>
-              <b>{o.evento}</b> · {o.clientes?.nome || "sem cliente"} · {fmtDataBR(o.data_evento)} · {brl(o.valor)} {o.numero_or ? `· PR ${o.numero_or}` : ""} · {nomeEmpresa(o.empresa || "prosign")}
+              <b>{o.evento}</b> · {o.clientes?.nome || "sem cliente"} · {fmtDataBR(o.data_evento)} · {brl(o.valor)} {o.numero_or ? `· ${fmtPR(o.numero_or)}` : ""} · {nomeEmpresa(o.empresa || "prosign")}
             </div>
           ))}
         </div>
@@ -5792,6 +5792,8 @@ function somarDiasFin(iso, n) {
 function datasDaSerie(f, n) {
   return Array.from({ length: n }, (_, i) => (f.datasEditadas && f.datasEditadas[i]) || (f.intervalo === "quinzenal" ? somarDiasFin(f.vencimento, 15 * i) : somarMeses(f.vencimento, i)));
 }
+// "PR1020/26" já vem com o prefixo; números antigos ("839/26") ganham "PR "
+const fmtPR = (n) => { const t = String(n || "").trim(); return !t ? "" : /^PR/i.test(t) ? t : `PR ${t}`; };
 const fimMesISO = (iso) => { const d = new Date(Number(iso.slice(0, 4)), Number(iso.slice(5, 7)), 0); return `${iso.slice(0, 8)}${String(d.getDate()).padStart(2, "0")}`; };
 const fmtNumBR = (v) => (v === null || v === undefined || v === "" ? "" : Number(v).toLocaleString("pt-BR", { minimumFractionDigits: 2, maximumFractionDigits: 2 }));
 
@@ -6560,7 +6562,7 @@ function LancamentosFinView({ session, setErro, centros }) {
                       <div style={{ marginBottom: 3 }}><ChipClassif valor={c?.classificacao || "a_classificar"} /></div>
                       <SelectConta centros={centros} value={l.centro_custo_id} natureza={l.tipo === "receber" ? "receita" : "despesa"} onChange={(v) => trocarConta([l.id], v)} style={{ padding: "3px 6px", fontSize: 11, maxWidth: 220, opacity: trocando === l.id ? 0.5 : 1 }} />
                     </td>
-                    <td style={{ ...tdS, fontSize: 12 }}>{l.orcamentos ? `${l.orcamentos.numero_or ? `PR ${l.orcamentos.numero_or} · ` : ""}${l.orcamentos.evento}` : <span style={{ color: MUTED }}>—</span>}</td>
+                    <td style={{ ...tdS, fontSize: 12 }}>{l.orcamentos ? `${l.orcamentos.numero_or ? `${fmtPR(l.orcamentos.numero_or)} · ` : ""}${l.orcamentos.evento}` : <span style={{ color: MUTED }}>—</span>}</td>
                     <td style={{ ...tdS, textAlign: "right", fontFamily: FONT_MONO, color: l.tipo === "receber" ? "#2E7D5B" : TEXT, whiteSpace: "nowrap" }}>
                       {brl(l.valor)}
                       {l.valor_pago != null && Math.abs(Number(l.valor_pago) - Number(l.valor)) > 0.009 && <div style={{ fontSize: 11, color: MUTED }}>{l.tipo === "receber" ? "recebido" : "pago"} {brl(l.valor_pago)}{Number(l.antecipacao) ? <div>antecip. {brl(l.antecipacao)}</div> : null}</div>}
@@ -6727,7 +6729,7 @@ function ResultadoFinView({ session, setErro, centros, onAbrirEvento }) {
             {eventosVis.map((e) => (
               <tr key={e.id} style={{ borderTop: `1px solid ${BORDER}` }}>
                 <td style={tdS}><ChipEmpresa id={e.empresa} /></td>
-                <td style={{ ...tdS, fontWeight: 600 }}>{onAbrirEvento && e.receita > 0 ? <span onClick={() => onAbrirEvento(e.id)} style={{ cursor: "pointer", color: NAVY, textDecoration: "underline" }}>{e.evento}</span> : e.evento}{e.numeroOr ? <span style={{ color: MUTED, fontWeight: 400 }}> · PR {e.numeroOr}</span> : ""}{e.contrato && <span style={{ marginLeft: 6, fontSize: 10, fontWeight: 700, color: "#fff", background: "#1D6FA5", borderRadius: 4, padding: "1px 5px" }}>CONTRATO</span>}</td>
+                <td style={{ ...tdS, fontWeight: 600 }}>{onAbrirEvento && e.receita > 0 ? <span onClick={() => onAbrirEvento(e.id)} style={{ cursor: "pointer", color: NAVY, textDecoration: "underline" }}>{e.evento}</span> : e.evento}{e.numeroOr ? <span style={{ color: MUTED, fontWeight: 400 }}> · {fmtPR(e.numeroOr)}</span> : ""}{e.contrato && <span style={{ marginLeft: 6, fontSize: 10, fontWeight: 700, color: "#fff", background: "#1D6FA5", borderRadius: 4, padding: "1px 5px" }}>CONTRATO</span>}</td>
                 <td style={tdS}>{e.cliente || "—"}</td>
                 <td style={{ ...tdS, textAlign: "right", fontFamily: FONT_MONO }}>{brl(e.receita)}</td>
                 <td style={{ ...tdS, textAlign: "right", fontFamily: FONT_MONO }}>{brl(e.direto)}</td>
@@ -7027,7 +7029,7 @@ function CustosEventoView({ orcamentoId, session, setErro, onVoltar }) {
     <div>
       <button onClick={onVoltar} style={{ ...btnGhostSmall, marginBottom: 14 }}>← Voltar aos orçamentos</button>
       <div style={{ marginBottom: 16 }}>
-        <h3 style={{ margin: 0, color: NAVY }}>Custos do evento · {orc.evento} {orc.numero_or ? <span style={{ color: MUTED, fontWeight: 400, fontSize: 14 }}>· PR {orc.numero_or}</span> : null}</h3>
+        <h3 style={{ margin: 0, color: NAVY }}>Custos do evento · {orc.evento} {orc.numero_or ? <span style={{ color: MUTED, fontWeight: 400, fontSize: 14 }}>· {fmtPR(orc.numero_or)}</span> : null}</h3>
         <div style={{ fontSize: 13, color: MUTED, marginTop: 4, display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
           <ChipEmpresa id={empresa} />
           <span>{orc.clientes?.nome || "—"}</span>
@@ -7788,7 +7790,7 @@ function imprimirOrdemPagamento(op) {
     <table>
       ${linha("Situação", `<span class="status">${esc(OP_STATUS[situacaoOP(op)]?.label || op.status)}</span>`)}
       ${linha("Empresa pagadora", esc(DADOS_EMPRESA[emp].nome))}
-      ${linha("Projeto (PR)", esc([o.numero_or ? `PR ${o.numero_or}` : "", o.evento].filter(Boolean).join(" - ")))}
+      ${linha("Projeto (PR)", esc([o.numero_or ? `${fmtPR(o.numero_or)}` : "", o.evento].filter(Boolean).join(" - ")))}
       ${linha("Cliente", esc(o.clientes?.nome || "—"))}
       ${linha("Data do evento", esc(fmtDataBR(o.data_evento)))}
     </table>
@@ -7928,7 +7930,7 @@ function FormNovaOrdemPagamento({ session, setErro, orc = null, itens = [], porI
         .then((r) => setOrcsAprovados(r || [])).catch(() => {});
     }
   }, []); // eslint-disable-line
-  const rotuloOrc = (o) => `${o.numero_or ? `PR ${o.numero_or} · ` : ""}${o.evento}${o.data_evento ? ` (${fmtDataBR(o.data_evento)})` : ""}`;
+  const rotuloOrc = (o) => `${o.numero_or ? `${fmtPR(o.numero_or)} · ` : ""}${o.evento}${o.data_evento ? ` (${fmtDataBR(o.data_evento)})` : ""}`;
   const orcVinculado = modoFinanceiro ? orcsAprovados.find((o) => rotuloOrc(o) === orcTexto.trim()) || null : orc;
   // previsto (composição) x já em ordens: o que falta de cada item
   const saldoItem = (i) => Math.round((custoDoItem(i) - (porItem[i.id]?.gerado || 0)) * 100) / 100;
@@ -8242,7 +8244,7 @@ function OrdemPagamentoOrcamentoView({ orcamentoId, session, setErro, onVoltar }
     <div>
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, flexWrap: "wrap", marginBottom: 14 }}>
         <button onClick={onVoltar} style={btnGhostSmall}>← Voltar</button>
-        <div style={{ fontSize: 15, fontWeight: 700, color: NAVY }}>{orc.numero_or ? `PR ${orc.numero_or} · ` : ""}{orc.evento} <span style={{ fontWeight: 400, color: MUTED }}>· {orc.clientes?.nome || "—"} · {fmtDataBR(orc.data_evento)}</span></div>
+        <div style={{ fontSize: 15, fontWeight: 700, color: NAVY }}>{orc.numero_or ? `${fmtPR(orc.numero_or)} · ` : ""}{orc.evento} <span style={{ fontWeight: 400, color: MUTED }}>· {orc.clientes?.nome || "—"} · {fmtDataBR(orc.data_evento)}</span></div>
       </div>
 
       <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(170px, 1fr))", gap: 12, marginBottom: 16 }}>
@@ -8412,7 +8414,7 @@ function OrdensPagamentoFinanceiroView({ session, setErro }) {
                     </td>
                     <td data-label="Vencimento" style={{ ...td, color: venc ? DANGER : TEXT, fontWeight: venc ? 700 : 400, whiteSpace: "nowrap" }}>{fmtDataBR(p.vencimento)}{venc && <div style={{ fontSize: 10 }}>VENCIDA</div>}</td>
                     <td data-label="Favorecido" style={{ ...td, fontWeight: 600 }}>{o.fornecedor_nome}{o.funcionario_id && <span style={{ marginLeft: 6, fontSize: 10, fontWeight: 700, color: "#1D6FA5" }}>FUNCIONÁRIO</span>}{(p.descricao || o.descricao) && <div style={{ fontSize: 11, color: MUTED, fontWeight: 400 }}>{[p.descricao, o.descricao].filter(Boolean).join(" · ")}</div>}</td>
-                    <td data-label="Projeto" style={td}>{o.orcamentos?.numero_or ? `PR ${o.orcamentos.numero_or} · ` : ""}{o.orcamentos?.evento || "—"}<div style={{ fontSize: 11, color: MUTED }}>{o.orcamentos?.clientes?.nome || ""}</div></td>
+                    <td data-label="Projeto" style={td}>{o.orcamentos?.numero_or ? `${fmtPR(o.orcamentos.numero_or)} · ` : ""}{o.orcamentos?.evento || "—"}<div style={{ fontSize: 11, color: MUTED }}>{o.orcamentos?.clientes?.nome || ""}</div></td>
                     <td data-label="Valor" style={{ ...td, textAlign: "right", fontFamily: FONT_MONO, fontWeight: 700 }}>
                       {brl(Number(p.valor))}
                       {nParc > 1 && <div style={{ fontSize: 11, color: MUTED, fontWeight: 400 }}>de {brl(Number(o.valor))}</div>}
@@ -8566,13 +8568,13 @@ function FinanceiroInicioView({ session, setErro, irPara }) {
     return {
       id: p.id, venc: p.vencimento, valor: p.valor,
       titulo: `${o.fornecedor_nome || "—"}${n > 1 ? ` · parcela ${p.numero}/${n}` : ""}`,
-      sub: [numeroOP(o.numero), o.orcamentos?.numero_or ? `PR ${o.orcamentos.numero_or}` : "", o.orcamentos?.evento, p.descricao].filter(Boolean).join(" · "),
+      sub: [numeroOP(o.numero), o.orcamentos?.numero_or ? `${fmtPR(o.orcamentos.numero_or)}` : "", o.orcamentos?.evento, p.descricao].filter(Boolean).join(" · "),
     };
   });
   const lancItem = (l) => ({ id: l.id, venc: l.vencimento, valor: l.valor, titulo: l.fornecedor_cliente || l.historico || "—", sub: [l.empresa === "vs" ? "VS" : "Prosign", l.numero_conta, l.historico && l.fornecedor_cliente ? l.historico : ""].filter(Boolean).join(" · ") });
   const pagar = contas.filter((l) => l.tipo === "pagar").map(lancItem);
   const receber = contas.filter((l) => l.tipo === "receber").map(lancItem);
-  const itensFat = faturas.map((f) => ({ id: f.id, venc: f.previsao_recebimento, valor: f.valor, titulo: f.clientes?.nome || "—", sub: [f.orcamentos?.numero_or ? `PR ${f.orcamentos.numero_or}` : "", f.orcamentos?.evento, f.nota_fiscal ? `NF ${f.nota_fiscal}` : "", `faturado em ${fmtDataBR(f.data_faturamento)}`].filter(Boolean).join(" · ") }));
+  const itensFat = faturas.map((f) => ({ id: f.id, venc: f.previsao_recebimento, valor: f.valor, titulo: f.clientes?.nome || "—", sub: [f.orcamentos?.numero_or ? `${fmtPR(f.orcamentos.numero_or)}` : "", f.orcamentos?.evento, f.nota_fiscal ? `NF ${f.nota_fiscal}` : "", `faturado em ${fmtDataBR(f.data_faturamento)}`].filter(Boolean).join(" · ") }));
 
   const urgente = (l) => l.filter((i) => ["vencida", "hoje"].includes(faixaVencimento(i.venc, hoje)));
   const somaL = (l) => l.reduce((s, i) => s + Number(i.valor || 0), 0);
@@ -8716,7 +8718,7 @@ function RelatoriosFinView({ session, setErro, centros }) {
       case "dia": return l[f.campo] ? fmtDataBR(l[f.campo]) : "Sem data";
       case "empresa": return nomeEmpresa(l.empresa);
       case "tipo": return l.tipo === "pagar" ? "Contas a pagar" : "Contas a receber";
-      case "evento": return l.orcamentos ? `${l.orcamentos.numero_or ? `PR ${l.orcamentos.numero_or} · ` : ""}${l.orcamentos.evento}` : "Sem evento";
+      case "evento": return l.orcamentos ? `${l.orcamentos.numero_or ? `${fmtPR(l.orcamentos.numero_or)} · ` : ""}${l.orcamentos.evento}` : "Sem evento";
       case "situacao": return { quitada: "Quitadas", vencida: "Vencidas", aberta: "Em aberto" }[situacaoDe(l)];
       default: return "";
     }
@@ -8883,7 +8885,7 @@ function RelatoriosFinView({ session, setErro, centros }) {
                             <td style={td}><b>{l.fornecedor_cliente || "—"}</b>{l.historico && <div style={{ fontSize: 11, color: MUTED }}>{l.historico}</div>}</td>
                             <td style={{ ...td, fontSize: 12 }}>{c ? <>{c.codigo} {c.nome} <ChipClassif valor={c.classificacao} /></> : <ChipClassif valor="a_classificar" />}</td>
                             <td style={{ ...td, fontSize: 12, whiteSpace: "nowrap" }}>{l.tipo === "pagar" ? "Pagar" : "Receber"} <ChipEmpresa id={l.empresa} /></td>
-                            <td style={{ ...td, fontSize: 12 }}>{l.orcamentos ? `${l.orcamentos.numero_or ? `PR ${l.orcamentos.numero_or} · ` : ""}${l.orcamentos.evento}` : "—"}</td>
+                            <td style={{ ...td, fontSize: 12 }}>{l.orcamentos ? `${l.orcamentos.numero_or ? `${fmtPR(l.orcamentos.numero_or)} · ` : ""}${l.orcamentos.evento}` : "—"}</td>
                             <td style={{ ...td, fontSize: 12, fontWeight: 700, color: corSit[sit] }}>{{ quitada: "Quitada", vencida: "Vencida", aberta: "Em aberto" }[sit]}{sit === "quitada" && l.pagamento && <div style={{ fontWeight: 400, color: MUTED }}>{fmtDataBR(l.pagamento)}</div>}</td>
                             <td style={{ ...td, textAlign: "right", fontFamily: FONT_MONO, color: l.tipo === "pagar" ? DANGER : OK }}>{brl(Number(l.valor))}</td>
                           </tr>
@@ -9316,7 +9318,7 @@ function imprimirOS(os, itens, pr, catItens = null) {
   .ass { height: 26px; }
   #pg { width: 194mm; }
   </style></head><body><div id="pg">
-  <div class="topo"><img src="${LOGO_PROSIGN}" alt="Prosign"><div><h1>ORDEM DE SERVIÇO · ${e(numOS(os.numero))}</h1><div style="text-align:right">${pr ? `PR ${e(pr)} · ` : ""}emitida em ${e(new Date().toLocaleDateString("pt-BR"))}</div></div></div>
+  <div class="topo"><img src="${LOGO_PROSIGN}" alt="Prosign"><div><h1>ORDEM DE SERVIÇO · ${e(numOS(os.numero))}</h1><div style="text-align:right">${pr ? `${e(fmtPR(pr))} · ` : ""}emitida em ${e(new Date().toLocaleDateString("pt-BR"))}</div></div></div>
   <table class="big">
     <tr><td class="l" style="width:50%">EMPRESA CONTRATANTE</td><td class="l">CONTATO</td></tr>
     <tr><td class="v"><b>${e(os.cliente_nome)}</b></td><td class="v">${e(os.contato)}${os.telefone ? ` · ${e(os.telefone)}` : ""}</td></tr>
@@ -9602,7 +9604,7 @@ function FormOS({ session, setErro, osId, orcamentoInicial, copiarDeOsId, acaoNu
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
         <div>
           <div style={{ fontSize: 20, fontWeight: 700, color: NAVY }}>{os.id ? numOS(os.numero) : "Nova OS"} {os.evento && <span style={{ fontWeight: 400 }}>· {os.evento}</span>}</div>
-          <div style={{ fontSize: 12, color: MUTED }}>{pr ? `PR ${pr} · ` : ""}{os.cliente_nome || "sem cliente"}{os.criado_por_nome ? ` · criada por ${os.criado_por_nome}` : ""}</div>
+          <div style={{ fontSize: 12, color: MUTED }}>{pr ? `${fmtPR(pr)} · ` : ""}{os.cliente_nome || "sem cliente"}{os.criado_por_nome ? ` · criada por ${os.criado_por_nome}` : ""}</div>
         </div>
         <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
           <select value={os.status} onChange={(e) => set("status", e.target.value)} style={selStyle}>{STATUS_OS.map((s) => <option key={s.id} value={s.id}>{s.label}</option>)}</select>
@@ -9891,13 +9893,19 @@ function LogisticaView({ session, setErro }) {
   const aCompletar = (o) => o.status === "aberta" && !o.montagem_inicio;
   const pendentes = lista.filter(aCompletar);
   const concluidas = lista.filter((o) => o.status === "concluida");
-  const filtradas = lista.filter((o) => o.status !== "cancelada" && (sub === "concluidas" ? o.status === "concluida" : o.status !== "concluida") && (sub === "concluidas" || !soPendentes || aCompletar(o)) && (origem === "todas" || (origem === "sem" ? !o.orcamento_id : !!o.orcamento_id)) && (!t || `${o.evento} ${o.cliente_nome || ""} ${o.local || ""} ${o.orcamentos?.numero_or || ""} ${numOS(o.numero)}`.toLowerCase().includes(t)));
+  // já montada/executada e com data de desmontagem marcada: só falta desmontar → vai para a aba "Aguardando desmontagem"
+  const agoraISO = new Date().toISOString().slice(0, 16);
+  const aguardaDesmontagem = (o) => o.status !== "concluida" && o.status !== "cancelada" && !!o.desmontagem_inicio
+    && (["evento", "desmontagem"].includes(o.status) || String(o.evento_fim || o.evento_inicio || o.montagem_fim || o.montagem_inicio || "9999").slice(0, 16) <= agoraISO);
+  const desmontagens = lista.filter(aguardaDesmontagem);
+  const naAba = (o) => (sub === "concluidas" ? o.status === "concluida" : sub === "desmontagem" ? aguardaDesmontagem(o) : o.status !== "concluida" && !aguardaDesmontagem(o));
+  const filtradas = lista.filter((o) => o.status !== "cancelada" && naAba(o) && (sub !== "lista" || !soPendentes || aCompletar(o)) && (origem === "todas" || (origem === "sem" ? !o.orcamento_id : !!o.orcamento_id)) && (!t || `${o.evento} ${o.cliente_nome || ""} ${o.local || ""} ${o.orcamentos?.numero_or || ""} ${numOS(o.numero)}`.toLowerCase().includes(t)));
 
   return (
     <div>
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, flexWrap: "wrap", marginBottom: 16 }}>
         <div style={{ display: "flex", gap: 6 }}>
-          {[["agenda", "Agenda"], ["lista", "Ordens de serviço"], ["concluidas", `OS concluídas (${concluidas.length})`]].map(([id, lb]) => (
+          {[["agenda", "Agenda"], ["lista", "Ordens de serviço"], ["desmontagem", `Aguardando desmontagem (${desmontagens.length})`], ["concluidas", `OS concluídas (${concluidas.length})`]].map(([id, lb]) => (
             <button key={id} onClick={() => setSub(id)} style={{ ...btnGhostSmall, fontWeight: 700, background: sub === id ? NAVY : "#fff", color: sub === id ? "#fff" : TEXT, borderColor: sub === id ? NAVY : BORDER }}>{lb}</button>
           ))}
         </div>
@@ -9929,16 +9937,19 @@ function LogisticaView({ session, setErro }) {
       {!carregando && sub === "concluidas" && (
         <div style={{ fontSize: 13, color: MUTED, marginBottom: 8 }}>OS com status <b>Concluída</b>, da mais recente para a mais antiga. Para reabrir, abra a OS e mude o status.</div>
       )}
-      {!carregando && (sub === "lista" || sub === "concluidas") && (
+      {!carregando && sub === "desmontagem" && (
+        <div style={{ fontSize: 13, color: MUTED, marginBottom: 8 }}>OS já montadas (evento em andamento ou encerrado) com <b>data de desmontagem</b> marcada, pela data da desmontagem. Ao concluir a OS ela vai para "OS concluídas".</div>
+      )}
+      {!carregando && (sub === "lista" || sub === "concluidas" || sub === "desmontagem") && (
         <Card style={{ padding: 0, overflowX: "auto" }}>
           <table style={{ width: "100%", borderCollapse: "collapse", minWidth: 860 }}>
             <thead><tr style={{ background: BG }}><th style={thS}>OS</th><th style={thS}>Evento</th><th style={thS}>Cliente</th><th style={thS}>Montagem</th><th style={thS}>Desmontagem</th><th style={thS}>Produção</th><th style={thS}>Separação</th><th style={thS}>Situação</th></tr></thead>
             <tbody>
               {filtradas.length === 0 && <tr><td colSpan={8} style={{ ...tdS, color: MUTED }}>Nenhuma OS.</td></tr>}
-              {(sub === "concluidas" ? [...filtradas].sort((a, b) => String(b.desmontagem_inicio || b.montagem_inicio || "").localeCompare(String(a.desmontagem_inicio || a.montagem_inicio || ""))) : filtradas).map((o) => { const r = resumo(o); return (
+              {(sub === "desmontagem" ? [...filtradas].sort((a, b) => String(a.desmontagem_inicio || "").localeCompare(String(b.desmontagem_inicio || ""))) : sub === "concluidas" ? [...filtradas].sort((a, b) => String(b.desmontagem_inicio || b.montagem_inicio || "").localeCompare(String(a.desmontagem_inicio || a.montagem_inicio || ""))) : filtradas).map((o) => { const r = resumo(o); return (
                 <tr key={o.id} onClick={() => setAberta({ id: o.id })} style={{ borderTop: `1px solid ${BORDER}`, cursor: "pointer" }}>
                   <td style={{ ...tdS, fontFamily: FONT_MONO }}>{numOS(o.numero)}{o.orcamento_id
-                    ? (o.orcamentos?.numero_or && <div style={{ fontSize: 11, color: MUTED }}>PR {o.orcamentos.numero_or}</div>)
+                    ? (o.orcamentos?.numero_or && <div style={{ fontSize: 11, color: MUTED }}>{fmtPR(o.orcamentos.numero_or)}</div>)
                     : <div><span style={{ fontFamily: FONT_BODY, fontSize: 10, fontWeight: 700, color: "#5B4B8A", background: "#EEEAF7", borderRadius: 999, padding: "1px 7px", whiteSpace: "nowrap" }}>sem orçamento</span></div>}</td>
                   <td style={{ ...tdS, fontWeight: 600 }}>{o.evento}<div style={{ fontSize: 11, color: MUTED, fontWeight: 400 }}>{o.local}</div></td>
                   <td style={tdS}>{o.cliente_nome || "—"}</td>
@@ -10064,7 +10075,7 @@ function ProducaoView({ session, setErro }) {
                   </div>
                   <div style={{ fontWeight: 700, color: NAVY, fontSize: 15 }}>{Number(x.qtd) !== 1 ? `${String(x.qtd).replace(".", ",")} × ` : ""}{x.descricao}</div>
                   {(Number(x.largura) > 0 || x.obs) && <div style={{ fontSize: 12, color: TEXT }}>{Number(x.largura) > 0 && Number(x.altura) > 0 ? `${String(x.largura).replace(".", ",")} x ${String(x.altura).replace(".", ",")} m · ${fmtM2(m2)}` : ""}{x.obs ? ` · ${x.obs}` : ""}</div>}
-                  {!dentroDoGrupo && <div style={{ fontSize: 12, color: MUTED, marginTop: 2 }}>{x.os?.orcamentos?.numero_or ? `PR ${x.os.orcamentos.numero_or} · ` : ""}{x.os?.evento} · {x.os?.cliente_nome || "—"} · {numOS(x.os?.numero)}</div>}
+                  {!dentroDoGrupo && <div style={{ fontSize: 12, color: MUTED, marginTop: 2 }}>{x.os?.orcamentos?.numero_or ? `${fmtPR(x.os.orcamentos.numero_or)} · ` : ""}{x.os?.evento} · {x.os?.cliente_nome || "—"} · {numOS(x.os?.numero)}</div>}
                   {!dentroDoGrupo && <div style={{ fontSize: 12, color: TEXT, marginTop: 2 }}>👤 Comercial: <b>{x.os?.orcamentos?.responsavel || "não definido"}</b></div>}
                   <div style={{ fontSize: 12, color: TEXT, marginTop: 4, display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                     🛠 Produção:
@@ -10195,7 +10206,7 @@ function ProducaoView({ session, setErro }) {
                   <span style={{ fontSize: 16, color: MUTED, width: 14 }}>{aberto ? "▾" : "▸"}</span>
                   <div style={{ flex: 1, minWidth: 240 }}>
                     <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", marginBottom: 3 }}>
-                      <span style={{ fontFamily: FONT_MONO, fontWeight: 700, color: NAVY, fontSize: 15 }}>{g.pr ? `PR ${g.pr}` : numOS(g.os?.numero)}</span>
+                      <span style={{ fontFamily: FONT_MONO, fontWeight: 700, color: NAVY, fontSize: 15 }}>{g.pr ? fmtPR(g.pr) : numOS(g.os?.numero)}</span>
                       {g.pr && <span style={{ fontSize: 11, color: MUTED }}>{numOS(g.os?.numero)}</span>}
                       {!g.pr && !g.os?.orcamento_id && <span style={{ fontSize: 10, fontWeight: 700, color: "#5B4B8A", background: "#EEEAF7", borderRadius: 999, padding: "1px 7px" }}>sem orçamento</span>}
                       {!g.pr && g.os?.orcamento_id && <span title="O orçamento existe, mas está sem número de PR" style={{ fontSize: 10, fontWeight: 700, color: "#8A5A00", background: "#FFF3D6", borderRadius: 999, padding: "1px 7px" }}>orçamento sem nº de PR</span>}
@@ -10458,7 +10469,7 @@ function AgendaLogistica({ session, setErro, lista, nomesEquipe, onAbrirOS }) {
                 <div style={{ flex: 1 }}>
                   <div style={{ fontSize: compacto ? 12 : 14, textDecoration: i.feito ? "line-through" : "none" }}>
                     <span style={{ fontSize: 11, fontWeight: 700, color: tp.cor }}>{tp.label.toUpperCase()}</span> · <b>{i.descricao}</b>
-                    {i.os && <span onClick={() => onAbrirOS(i.os.id)} style={{ fontSize: 11, color: NAVY, background: "#EEF2F8", borderRadius: 4, padding: "1px 6px", marginLeft: 6, cursor: "pointer" }}>{numOS(i.os.numero)}{i.os.orcamentos?.numero_or ? ` · PR ${i.os.orcamentos.numero_or}` : ""}</span>}
+                    {i.os && <span onClick={() => onAbrirOS(i.os.id)} style={{ fontSize: 11, color: NAVY, background: "#EEF2F8", borderRadius: 4, padding: "1px 6px", marginLeft: 6, cursor: "pointer" }}>{numOS(i.os.numero)}{i.os.orcamentos?.numero_or ? ` · ${fmtPR(i.os.orcamentos.numero_or)}` : ""}</span>}
                   </div>
                   {(i.equipe.length > 0 || i.freelas > 0 || i.veiculo) && (
                     <div style={{ fontSize: 12, color: TEXT, marginTop: 2 }}>
@@ -10606,7 +10617,7 @@ function AgendaLogistica({ session, setErro, lista, nomesEquipe, onAbrirOS }) {
       const blocoAnot = anots.length ? `<table class="tanot"><thead><tr><th colspan="6" class="tit">ANOTAÇÕES DO DIA (${anots.length})</th></tr><tr><th class="c">OK</th><th style="width:80px">Horário</th><th style="width:120px">Tipo</th><th style="width:22%">Funcionário / fornecedor</th><th>Anotação</th><th style="width:90px">Anotado por</th></tr></thead><tbody>${anots.map((a) => { const tp = tipoAnotacao(a.tipo); return `<tr><td class="c"><span class="cx">${a.concluida ? "✔" : ""}</span></td><td class="h1">${e(faixaHora(a) || "—")}</td><td><b style="color:${tp.cor}">${e(tp.curto || tp.label)}</b></td><td><b>${e(a.pessoa || "")}</b>${a.tipo === "fornecedor" && a.servico ? `<div class="s">${e(a.servico)}</div>` : ""}</td><td>${a.texto && a.texto !== tp.label && a.texto !== a.servico ? e(a.texto) : ""}</td><td class="s">${e(a.criado_por_nome || "")}</td></tr>`; }).join("")}</tbody></table>` : "";
       const linhas = itens.length ? itens.map((i) => {
         const tp = tipoTarefa(i.tipo);
-        const os = i.os ? `${numOS(i.os.numero)}${i.os.orcamentos?.numero_or ? `<div class="s">PR ${e(i.os.orcamentos.numero_or)}</div>` : ""}` : "";
+        const os = i.os ? `${numOS(i.os.numero)}${i.os.orcamentos?.numero_or ? `<div class="s">${e(fmtPR(i.os.orcamentos.numero_or))}</div>` : ""}` : "";
         const eq = (i.equipe || []).map((n) => folga.includes(n) ? `<b style="color:#B00">${e(n)} (folga!)</b>` : e(n)).join(" / ");
         return `<tr><td class="c"><span class="cx">${i.feito ? "✔" : ""}</span></td><td class="h1">${e(i.hora || "—")}</td><td><span class="tp" style="border-color:${tp.cor};color:${tp.cor}">${e(tp.label)}</span></td><td><b>${e(i.descricao)}</b>${i.tarefa?.obs ? `<div class="s">${e(i.tarefa.obs)}</div>` : ""}</td><td>${os}</td><td>${eq}${i.freelas > 0 ? ` + ${e(i.freelasTxt || i.freelas + " freela(s)")}` : ""}</td><td>${e(i.veiculo || "")}</td></tr>`;
       }).join("") : `<tr><td colspan="7" class="vazio">Nenhum compromisso de OS ou tarefa.</td></tr>`;
@@ -11902,7 +11913,7 @@ function ApresentacaoResultados({ session, setErro, centros, onAbrirEvento, onFe
               <div key={e.id} style={{ display: "flex", justifyContent: "space-between", gap: 10, padding: "6px 0", borderTop: `1px solid ${BORDER}`, fontSize: 13 }}>
                 <span>
                   {onAbrirEvento ? <span className="nao-imprimir-link" onClick={() => onAbrirEvento(e.id)} style={{ cursor: "pointer", textDecoration: "underline", color: NAVY }}>{e.evento}</span> : e.evento}
-                  {e.numeroOr ? <span style={{ color: MUTED }}> · PR {e.numeroOr}</span> : null}
+                  {e.numeroOr ? <span style={{ color: MUTED }}> · {fmtPR(e.numeroOr)}</span> : null}
                 </span>
                 <b style={{ fontFamily: FONT_MONO, color: e.pctMargem >= 0.5 ? "#2E7D5B" : e.pctMargem >= 0.3 ? "#B8860B" : DANGER, whiteSpace: "nowrap" }}>margem {pctFmt(e.pctMargem)}{emReais ? <span style={{ color: MUTED, fontWeight: 400 }}> · {brlR(e.receita)}</span> : null}</b>
               </div>
