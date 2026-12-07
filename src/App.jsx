@@ -3553,7 +3553,7 @@ function OrcamentosComercialView({ session, setErro, clientes }) {
             </Field>
             <Field label="Local"><input style={inputStyle} value={form.local} onChange={(e) => setForm({ ...form, local: e.target.value })} /></Field>
             <Field label="Data do evento"><input type="date" style={inputStyle} value={form.dataEvento} onChange={(e) => setForm({ ...form, dataEvento: e.target.value })} /></Field>
-            <Field label="PR (nº)"><input style={inputStyle} value={form.numeroOr} onChange={(e) => setForm({ ...form, numeroOr: e.target.value })} placeholder="839/26" /></Field>
+            <Field label="PR (nº)"><input style={inputStyle} value={form.numeroOr} onChange={(e) => setForm({ ...form, numeroOr: e.target.value })} placeholder="automático ao salvar" title="Deixe em branco: o sistema gera o próximo número (PR1020/26…)" /></Field>
             <Field label={editing?.temComposicao ? "Valor (R$) — vem da composição" : "Valor (R$) — opcional, a composição calcula"}><input type="number" step="0.01" style={inputStyle} disabled={!!editing?.temComposicao} value={form.valor} onChange={(e) => setForm({ ...form, valor: parseFloat(e.target.value) || 0 })} /></Field>
             <Field label="Empresa">
               <select style={inputStyle} value={form.empresa} onChange={(e) => setForm({ ...form, empresa: e.target.value })}>
@@ -4422,7 +4422,7 @@ function ComposicaoOrcamentoView({ orcamentoId, session, setErro, onVoltar }) {
         <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 160px", gap: 12, fontSize: 14 }}>
           <div><span style={{ color: MUTED }}>Cliente: </span><b>{orc.clientes?.nome || "-"}</b></div>
           <div><span style={{ color: MUTED }}>Evento: </span><b>{orc.evento}</b></div>
-          <Field label="PR (nº)"><input style={{ ...CELULA_DIGITAVEL, fontSize: 14 }} value={numeroOr} onChange={(e) => { setSalvo(false); setNumeroOr(e.target.value); }} placeholder="839/26" /></Field>
+          <Field label="PR (nº)"><input style={{ ...CELULA_DIGITAVEL, fontSize: 14 }} value={numeroOr} onChange={(e) => { setSalvo(false); setNumeroOr(e.target.value); }} placeholder="automático" title="Gerado pelo sistema ao criar o orçamento" /></Field>
         </div>
       </Card>
 
@@ -5679,7 +5679,7 @@ function SelectConta({ centros, value, onChange, natureza, style }) {
   function escolher(o) { setAberto(false); setQ(""); inpRef.current?.blur(); if (String(o.id || "") !== String(value || "")) onChange(o.id || null); }
   useEffect(() => {
     if (!aberto) return;
-    const fechar = (e) => { if (listaRef.current && listaRef.current.contains(e.target)) return; setAberto(false); };
+    const fechar = (e) => { if (listaRef.current && e.target instanceof Node && listaRef.current.contains(e.target)) return; setAberto(false); };
     window.addEventListener("scroll", fechar, true); window.addEventListener("resize", fechar);
     return () => { window.removeEventListener("scroll", fechar, true); window.removeEventListener("resize", fechar); };
   }, [aberto]);
@@ -5931,6 +5931,10 @@ function FormLancamento({ session, setErro, centros, valorInicial, ehNovo, onSal
               <input type="checkbox" checked={!!f.jaPago} onChange={(e) => set("jaPago", e.target.checked)} /> Já foi {f.tipo === "receber" ? "recebido" : "pago"}
             </label>
           )}
+          {f.repeticao === "unica" && !f.rateio && (
+            <button onClick={() => (valorNum > 0 ? ativarRateio() : setErro("Preencha o valor total antes de dividir."))}
+              style={{ ...btnGhostSmall, borderColor: NAVY, color: NAVY, fontWeight: 600, marginBottom: 8 }} title="Dividir o valor entre eventos (PR) e/ou estoque">÷ Dividir em partes (rateio)</button>
+          )}
           {f.repeticao === "unica" && f.jaPago && <Field label="Data do pagamento"><input type="date" value={f.pagamento} onChange={(e) => set("pagamento", e.target.value)} style={inputStyle} /></Field>}
           {previa && (
             <div style={{ flexBasis: "100%" }}>
@@ -6009,7 +6013,7 @@ function FormLancamento({ session, setErro, centros, valorInicial, ehNovo, onSal
           set("orcamentoRotulo", `${o.evento} · ${o.clientes?.nome || ""} · ${fmtDataBR(o.data_evento)}`);
           if (o.mes_ref) { set("competencia", o.mes_ref.slice(0, 7)); set("competenciaMexida", true); }
         }} />
-        {ehNovo && f.repeticao === "unica" && valorNum > 0 && (
+        {!ehNovo && !f.quitada && valorNum > 0 && (
           <button onClick={ativarRateio} style={{ ...btnGhostSmall, marginTop: 8 }} title="Dividir o valor entre eventos (PR) e/ou estoque">÷ Dividir em partes (rateio)</button>
         )}
       </div>
@@ -6216,7 +6220,7 @@ function LancamentosFinView({ session, setErro, centros }) {
   function valorInicialDe(l) {
     return {
       empresa: l.empresa, tipo: l.tipo, fornecedorCliente: l.fornecedor_cliente || "", pessoaId: l.pessoa_id || null, cnpj: l.cnpj || "",
-      historico: l.historico || "", valorTxt: fmtNumBR(l.valor), vencimento: l.vencimento || "", competencia: (l.competencia || "").slice(0, 7), competenciaMexida: true,
+      historico: l.historico || "", valorTxt: fmtNumBR(l.valor), vencimento: l.vencimento || "", competencia: (l.competencia || "").slice(0, 7), competenciaMexida: true, quitada: l.situacao === "quitada",
       centroCustoId: l.centro_custo_id, notaFiscal: l.nota_fiscal || "", formaPagamento: l.forma_pagamento || "", banco: l.banco || "", obs: l.obs || "",
       orcamentoId: l.orcamento_id, grupoId: l.grupo_id || null, aplicarGrupo: false,
       orcamentoRotulo: l.orcamentos ? `${l.orcamentos.evento} · ${l.orcamentos.clientes?.nome || ""} · ${fmtDataBR(l.orcamentos.data_evento)}` : "",
@@ -6245,6 +6249,27 @@ function LancamentosFinView({ session, setErro, centros }) {
     const v = validar(f); if (v === null) return;
     setSalvando(true); setErro("");
     try {
+      // rateio de um lançamento já existente: ele fica com a 1ª parte e as outras viram lançamentos novos
+      if (f.rateio) {
+        const partes = f.rateio.map((pt) => ({ ...pt, v: r2(numDigitado(pt.valorTxt) || 0) }));
+        if (partes.some((pt) => !(pt.v > 0) || !pt.centroCustoId) || Math.abs(r2(partes.reduce((a, pt) => a + pt.v, 0)) - r2(v)) >= 0.01) {
+          setErro("Rateio: cada parte precisa de valor e conta, e a soma tem que dar o total."); return;
+        }
+        const rateioId = l.rateio_id || crypto.randomUUID();
+        const base = camposComuns(f);
+        const hist = (f.historico.trim() || "").replace(/\s*\(rateio \d+\/\d+\)\s*$/, "");
+        const sit = f.vencimento < hoje ? "vencida" : "aberta";
+        const linha = (pt, i) => ({
+          ...base, centro_custo_id: pt.centroCustoId, orcamento_id: pt.orcamentoId || null, valor: pt.v, vencimento: f.vencimento,
+          competencia: `${pt.orcamentoId && pt.orcMes ? pt.orcMes : f.competencia}-01`,
+          historico: `${hist} (rateio ${i + 1}/${partes.length})`.trim(), situacao: sit, rateio_id: rateioId,
+        });
+        await sbRequest(`lancamentos_fin?id=eq.${l.id}`, session, { method: "PATCH", body: linha(partes[0], 0) });
+        await sbRequest("lancamentos_fin", session, { method: "POST", body: partes.slice(1).map((pt, i) => ({ ...linha(pt, i + 1), numero_conta: null, origem: "manual", grupo_id: l.grupo_id || null })) });
+        setEditId(null);
+        carregar();
+        return;
+      }
       const sit = l.situacao === "quitada" ? "quitada" : f.vencimento < hoje ? "vencida" : "aberta";
       await sbRequest(`lancamentos_fin?id=eq.${l.id}`, session, { method: "PATCH", body: {
         ...camposComuns(f), historico: f.historico.trim() || null, valor: r2(v), vencimento: f.vencimento, competencia: `${f.competencia}-01`, situacao: sit,
