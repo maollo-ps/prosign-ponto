@@ -9306,10 +9306,12 @@ function imprimirOS(os, itens, pr, catItens = null) {
   const html = `<!doctype html><html lang="pt-BR"><head><meta charset="utf-8"><title>${e(numOS(os.numero))} · ${e(os.evento)}</title><style>
   @page { size: A4; margin: 8mm; }
   * { box-sizing: border-box; }
-  body { margin: 0; font-family: Arial, sans-serif; font-size: 10.5px; color: #111; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
-  table { width: 100%; border-collapse: collapse; margin-bottom: 6px; } td, th { border: 1px solid #333; padding: 3px 5px; vertical-align: top; }
-  .h { background: #E6E6E6; font-weight: 700; text-align: center; font-size: 11px; } .l { font-weight: 700; font-size: 9.5px; color: #333; } .c { text-align: center; width: 32px; }
-  .cx { display: inline-block; width: 11px; height: 11px; border: 1px solid #333; line-height: 11px; font-size: 9px; } .s { color: #555; font-size: 9.5px; }
+  body { margin: 0; font-family: Arial, sans-serif; font-size: 13px; line-height: 1.3; color: #111; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+  table { width: 100%; border-collapse: collapse; margin-bottom: 8px; } td, th { border: 1px solid #333; padding: 4px 6px; vertical-align: top; }
+  .h { background: #E6E6E6; font-weight: 700; text-align: center; font-size: 13px; } .l { font-weight: 700; font-size: 11px; color: #333; } .c { text-align: center; width: 36px; }
+  .cx { display: inline-block; width: 13px; height: 13px; border: 1px solid #333; line-height: 13px; font-size: 11px; } .s { color: #555; font-size: 11.5px; }
+  /* pode ocupar mais de uma folha: não corta linha de tabela no meio */
+  tr { page-break-inside: avoid; break-inside: avoid; } .h { page-break-after: avoid; break-after: avoid; }
   .topo { display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px; } .topo img { height: 42px; }
   .topo h1 { font-size: 17px; margin: 0; text-align: right; }
   /* bloco principal: letras maiores */
@@ -9369,14 +9371,8 @@ function imprimirOS(os, itens, pr, catItens = null) {
   </table>
   </div>
   <script>
-    // cabe numa folha: se passar da altura útil do A4, reduz tudo na mesma proporção
-    window.onload = function () {
-      var pg = document.getElementById("pg");
-      var util = (297 - 16) * 96 / 25.4 - 4; // altura útil em px (A4 com margem de 8 mm)
-      var h = pg.scrollHeight;
-      if (h > util) pg.style.zoom = (util / h).toFixed(3);
-      setTimeout(function () { window.print(); }, 300);
-    };
+    // tamanho normal de letra; se não couber, continua na próxima folha (sem reduzir)
+    window.onload = function () { setTimeout(function () { window.print(); }, 300); };
   <\/script></body></html>`;
   const w = window.open("", "_blank");
   if (!w) { alert("O navegador bloqueou a janela de impressão. Libere pop-ups para este site."); return; }
