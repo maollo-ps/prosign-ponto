@@ -10711,6 +10711,134 @@ function AgendaLogistica({ session, setErro, lista, nomesEquipe, onAbrirOS }) {
 }
 
 
+// =========================================================
+// Financeiro › Vendido a faturar: orçamentos aprovados/autorizados ainda sem faturamento (ou com saldo)
+// =========================================================
+function VendidosAFaturarView({ session, setErro }) {
+  const [rows, setRows] = useState([]);
+  const [carregando, setCarregando] = useState(true);
+  const [empresa, setEmpresa] = useState("todas");
+  const [resp, setResp] = useState("todos");
+  const [busca, setBusca] = useState("");
+  const hoje = hojeISO();
+
+  useEffect(() => {
+    setCarregando(true);
+    sbRequest("orcamentos?select=id,numero_or,evento,empresa,status,data_evento,valor,responsavel,contrato,clientes:pessoas(nome),faturamento(valor)&status=in.(aprovado,autorizado_faturamento)&order=data_evento.asc.nullslast&limit=2000", session)
+      .then((r) => setRows(r || []))
+      .catch((e) => setErro(msgSupabase(e)))
+      .finally(() => setCarregando(false));
+  }, []); // eslint-disable-line
+
+  const base = rows
+    .filter((o) => !/^consolidado/i.test(String(o.evento || "").trim()))
+    .map((o) => {
+      const fat = (o.faturamento || []).reduce((a, f) => a + (Number(f.valor) || 0), 0);
+      const valor = Number(o.valor) || 0;
+      return { ...o, valor, fat, saldo: r2(valor - fat), cliente: o.clientes?.nome || "—" };
+    });
+  const responsaveis = [...new Set(base.map((o) => o.responsavel).filter(Boolean))].sort();
+  const t = busca.trim().toLowerCase();
+  const filtra = (o) => (empresa === "todas" || o.empresa === empresa) && (resp === "todos" || (o.responsavel || "") === (resp === "sem" ? "" : resp))
+    && (!t || `${o.evento} ${o.cliente} ${o.numero_or || ""}`.toLowerCase().includes(t));
+  const pendentes = base.filter((o) => o.valor > 0 && o.saldo > 0.009 && filtra(o));
+  const realizados = pendentes.filter((o) => !o.data_evento || o.data_evento <= hoje);
+  const futuros = pendentes.filter((o) => o.data_evento && o.data_evento > hoje);
+  const atencao = base.filter((o) => filtra(o) && (o.valor <= 0 || o.saldo <= 0.009));
+  const soma = (l) => l.reduce((a, o) => a + o.saldo, 0);
+  const diasDesde = (d) => (d ? Math.floor((new Date(hoje) - new Date(d)) / 86400000) : null);
+
+  function tabela(lista, titulo, nota) {
+    return (
+      <Card style={{ padding: 0, overflowX: "auto", marginBottom: 16 }}>
+        <div style={{ padding: "12px 14px", display: "flex", justifyContent: "space-between", alignItems: "baseline", gap: 10, flexWrap: "wrap" }}>
+          <div><b style={{ fontSize: 15, color: NAVY }}>{titulo}</b> <span style={{ fontSize: 12, color: MUTED }}>{nota}</span></div>
+          <b style={{ fontSize: 15 }}>{lista.length} · {brl(soma(lista))}</b>
+        </div>
+        <table style={{ width: "100%", borderCollapse: "collapse", minWidth: 860 }}>
+          <thead><tr style={{ background: BG }}>
+            <th style={thS}>Data</th><th style={thS}>PR</th><th style={thS}>Evento</th><th style={thS}>Cliente</th><th style={thS}>Resp.</th>
+            <th style={{ ...thS, textAlign: "right" }}>A faturar</th><th style={thS}>Situação</th>
+          </tr></thead>
+          <tbody>
+            {lista.length === 0 && <tr><td colSpan={7} style={{ ...tdS, color: MUTED }}>Nada aqui.</td></tr>}
+            {lista.map((o) => { const dd = diasDesde(o.data_evento); return (
+              <tr key={o.id} style={{ borderTop: `1px solid ${BORDER}` }}>
+                <td style={{ ...tdS, whiteSpace: "nowrap" }}>{o.data_evento ? fmtDataBR(o.data_evento) : "—"}{dd > 60 && <div style={{ fontSize: 11, color: DANGER }}>há {dd} dias</div>}</td>
+                <td style={{ ...tdS, fontFamily: FONT_MONO, whiteSpace: "nowrap" }}>{fmtPR(o.numero_or) || "—"}</td>
+                <td style={{ ...tdS, fontWeight: 600 }}>{o.evento}{o.contrato && <span style={{ marginLeft: 6, fontSize: 10, fontWeight: 700, color: NAVY, background: "#EEF2F8", borderRadius: 999, padding: "1px 7px" }}>contrato</span>}{o.empresa === "vs" && <span style={{ marginLeft: 6, fontSize: 10, fontWeight: 700, color: "#5B4B8A", background: "#EEEAF7", borderRadius: 999, padding: "1px 7px" }}>VS</span>}</td>
+                <td style={tdS}>{o.cliente}</td>
+                <td style={tdS}>{o.responsavel || "—"}</td>
+                <td style={{ ...tdS, textAlign: "right", whiteSpace: "nowrap", fontWeight: 700 }}>{brl(o.saldo)}{o.fat > 0 && <div style={{ fontSize: 11, color: MUTED, fontWeight: 400 }}>de {brl(o.valor)}</div>}</td>
+                <td style={tdS}>{o.status === "autorizado_faturamento" ? <span style={{ fontSize: 11, fontWeight: 700, color: OK, background: "#E8F4EE", borderRadius: 999, padding: "2px 8px", whiteSpace: "nowrap" }}>Autorizado p/ faturar</span> : "Aprovado"}</td>
+              </tr>
+            ); })}
+          </tbody>
+        </table>
+      </Card>
+    );
+  }
+
+  function imprimir() {
+    const e = (v) => String(v ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+    const tab = (lista, titulo) => `<h2>${e(titulo)} — ${lista.length} · ${e(brl(soma(lista)))}</h2><table><tr><th>Data</th><th>PR</th><th>Evento</th><th>Cliente</th><th>Resp.</th><th class="r">A faturar</th><th>Situação</th></tr>${lista.map((o) => `<tr><td>${o.data_evento ? e(fmtDataBR(o.data_evento)) : "—"}</td><td>${e(fmtPR(o.numero_or) || "—")}</td><td>${e(o.evento)}</td><td>${e(o.cliente)}</td><td>${e(o.responsavel || "—")}</td><td class="r">${e(brl(o.saldo))}</td><td>${o.status === "autorizado_faturamento" ? "Autorizado p/ faturar" : "Aprovado"}</td></tr>`).join("")}</table>`;
+    const html = `<!doctype html><html lang="pt-BR"><head><meta charset="utf-8"><title>Vendido a faturar</title><style>
+      @page { size: A4 landscape; margin: 10mm; } body { font-family: Arial, sans-serif; font-size: 12px; color: #111; }
+      h1 { font-size: 18px; margin: 0 0 4px; } h2 { font-size: 14px; margin: 16px 0 6px; } .sub { color: #555; }
+      table { width: 100%; border-collapse: collapse; } th, td { border: 1px solid #999; padding: 4px 6px; text-align: left; } th { background: #EEE; } .r { text-align: right; white-space: nowrap; }
+      tr { page-break-inside: avoid; }
+    </style></head><body><h1>Orçamentos vendidos e não faturados</h1><div class="sub">Posição em ${e(fmtDataBR(hoje))} · total ${e(brl(soma(pendentes)))}</div>
+    ${tab(realizados, "Eventos já realizados — prontos para faturar")}${tab(futuros, "Eventos futuros já vendidos")}
+    <script>window.onload=function(){setTimeout(function(){window.print();},300);};<\/script></body></html>`;
+    const w = window.open("", "_blank");
+    if (!w) { setErro("O navegador bloqueou a janela de impressão."); return; }
+    w.document.open(); w.document.write(html); w.document.close();
+  }
+
+  return (
+    <div>
+      <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap", marginBottom: 14 }}>
+        <input value={busca} onChange={(e) => setBusca(e.target.value)} placeholder="Buscar evento, cliente, PR" style={{ ...inputStyle, width: 240 }} />
+        <select value={empresa} onChange={(e) => setEmpresa(e.target.value)} style={{ ...selStyle, width: "auto" }}>
+          <option value="todas">Prosign + VS</option><option value="prosign">Prosign</option><option value="vs">VS</option>
+        </select>
+        <select value={resp} onChange={(e) => setResp(e.target.value)} style={{ ...selStyle, width: "auto" }}>
+          <option value="todos">Todos os responsáveis</option>
+          {responsaveis.map((r) => <option key={r} value={r}>{r}</option>)}
+          <option value="sem">Sem responsável</option>
+        </select>
+        <button onClick={imprimir} disabled={carregando} style={btnGhostSmall}>🖨 Imprimir</button>
+      </div>
+      {carregando ? <div style={{ color: MUTED }}>Carregando...</div> : (
+        <>
+          <div style={{ display: "flex", gap: 12, flexWrap: "wrap", marginBottom: 16 }}>
+            {[["Total vendido a faturar", pendentes], ["Já realizados (faturar agora)", realizados], ["Eventos futuros", futuros]].map(([rot, l], i) => (
+              <Card key={rot} style={{ flex: "1 1 200px", padding: "12px 16px", borderLeft: `4px solid ${i === 1 ? DANGER : i === 2 ? NAVY : GOLD}` }}>
+                <div style={{ fontSize: 12, color: MUTED }}>{rot}</div>
+                <div style={{ fontSize: 22, fontWeight: 700 }}>{brl(soma(l))}</div>
+                <div style={{ fontSize: 12, color: MUTED }}>{l.length} orçamento(s)</div>
+              </Card>
+            ))}
+          </div>
+          {tabela(realizados, "Eventos já realizados — prontos para faturar", "data do evento já passou")}
+          {tabela(futuros, "Eventos futuros já vendidos", "faturam depois do evento ou como combinado")}
+          {atencao.length > 0 && (
+            <Card style={{ background: "#FFF8E6", border: `1px solid ${GOLD}` }}>
+              <b style={{ fontSize: 13 }}>Cadastros para conferir</b>
+              {atencao.map((o) => (
+                <div key={o.id} style={{ fontSize: 13, marginTop: 6 }}>
+                  {fmtPR(o.numero_or) || "sem PR"} · {o.evento} ({o.cliente}) — {o.valor <= 0 ? "aprovado com valor zero" : `já faturado (${brl(o.fat)}), mas o status ainda está "${o.status === "aprovado" ? "Aprovado" : "Autorizado"}"`}
+                </div>
+              ))}
+            </Card>
+          )}
+          <div style={{ fontSize: 11, color: MUTED, marginTop: 10 }}>Considera orçamentos "Aprovado" e "Autorizado p/ faturar". Se o orçamento tem faturamento parcial, mostra só o saldo. Os lançamentos "Consolidado 2025" (histórico importado) ficam de fora.</div>
+        </>
+      )}
+    </div>
+  );
+}
+
 function FinanceiroView({ session, setErro }) {
   const [subtab, setSubtab] = useState("inicio");
   const [centros, setCentros] = useState([]);
@@ -10730,6 +10858,7 @@ function FinanceiroView({ session, setErro }) {
   const SUBABAS = [
     { id: "inicio", label: "Início (alertas)" },
     { id: "faturamento", label: "Faturamento" },
+    { id: "afaturar", label: "Vendido a faturar" },
     { id: "ordens", label: "Ordens de pagamento" },
     { id: "lancamentos", label: "Lançamentos" },
     { id: "caixa", label: "Fluxo de caixa" },
@@ -10749,6 +10878,7 @@ function FinanceiroView({ session, setErro }) {
         ))}
       </div>
       {subtab === "faturamento" && <FaturamentoFinanceiroView session={session} setErro={setErro} />}
+      {subtab === "afaturar" && <VendidosAFaturarView session={session} setErro={setErro} />}
       {subtab === "inicio" && <FinanceiroInicioView session={session} setErro={setErro} irPara={setSubtab} />}
       {subtab === "ordens" && <OrdensPagamentoFinanceiroView session={session} setErro={setErro} />}
       {!["faturamento", "ordens", "inicio"].includes(subtab) && carregandoCentros && <div style={{ color: MUTED, fontSize: 13 }}>Carregando...</div>}
