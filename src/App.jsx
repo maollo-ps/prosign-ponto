@@ -5836,13 +5836,16 @@ function FormLancamento({ session, setErro, centros, valorInicial, ehNovo, onSal
   const n = Math.max(1, Math.min(120, parseInt(f.qtdVezes, 10) || 1));
   // ---- rateio: um boleto dividido em partes, cada uma com sua conta e seu PR (ex.: 10 metalons p/ o evento, 20 p/ estoque)
   const parteVazia = () => ({ _k: Math.random().toString(36).slice(2), valorTxt: "", centroCustoId: null, orcamentoId: null, orcamentoRotulo: "", orcMes: null });
+  // total que o rateio divide = valor da NOTA: em "Repetir" são N boletos iguais (valor × N); em "Parcelado" o valor já é o total
+  const nSerie = f.repeticao === "unica" ? 1 : Math.max(2, n);
+  const totalRateio = f.repeticao === "mensal" ? r2(valorNum * nSerie) : valorNum;
   const ativarRateio = () => setF((x) => ({ ...x, rateio: [
-    { ...parteVazia(), valorTxt: x.valorTxt, centroCustoId: x.centroCustoId, orcamentoId: x.orcamentoId, orcamentoRotulo: x.orcamentoRotulo },
+    { ...parteVazia(), valorTxt: fmtNumBR(totalRateio), centroCustoId: x.centroCustoId, orcamentoId: x.orcamentoId, orcamentoRotulo: x.orcamentoRotulo },
     parteVazia(),
   ] }));
   const setParte = (k, campos) => setF((x) => ({ ...x, rateio: x.rateio.map((pt) => (pt._k === k ? { ...pt, ...campos } : pt)) }));
   const somaRateio = (f.rateio || []).reduce((a, pt) => a + (numDigitado(pt.valorTxt) || 0), 0);
-  const restanteRateio = r2(valorNum - somaRateio);
+  const restanteRateio = r2(totalRateio - somaRateio);
   const rateioOk = !f.rateio || (Math.abs(restanteRateio) < 0.01 && f.rateio.every((pt) => numDigitado(pt.valorTxt) > 0 && pt.centroCustoId));
 
   function escolherPessoa(nome) {
@@ -5934,7 +5937,7 @@ function FormLancamento({ session, setErro, centros, valorInicial, ehNovo, onSal
               <input type="checkbox" checked={!!f.jaPago} onChange={(e) => set("jaPago", e.target.checked)} /> Já foi {f.tipo === "receber" ? "recebido" : "pago"}
             </label>
           )}
-          {f.repeticao === "unica" && !f.rateio && (
+          {!f.rateio && (
             <button onClick={() => (valorNum > 0 ? ativarRateio() : setErro("Preencha o valor total antes de dividir."))}
               style={{ ...btnGhostSmall, borderColor: NAVY, color: NAVY, fontWeight: 600, marginBottom: 8 }} title="Dividir o valor entre eventos (PR) e/ou estoque">÷ Dividir em partes (rateio)</button>
           )}
@@ -5966,7 +5969,7 @@ function FormLancamento({ session, setErro, centros, valorInicial, ehNovo, onSal
       {f.rateio ? (
         <div style={{ background: "#F3F6FB", border: `1px solid ${BORDER}`, borderRadius: 8, padding: 12 }}>
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
-            <b style={{ fontSize: 13, color: NAVY }}>Rateio — {brl(valorNum)} dividido em {f.rateio.length} partes</b>
+            <b style={{ fontSize: 13, color: NAVY }}>Rateio — {brl(totalRateio)}{nSerie > 1 ? ` (total da nota: ${nSerie} boletos de ${brl(f.repeticao === "mensal" ? valorNum : r2(valorNum / nSerie))})` : ""} dividido em {f.rateio.length} partes</b>
             <button onClick={() => set("rateio", null)} style={{ ...btnGhostSmall, padding: "3px 10px" }}>Desfazer rateio</button>
           </div>
           {f.rateio.map((pt, i) => {
@@ -5978,7 +5981,7 @@ function FormLancamento({ session, setErro, centros, valorInicial, ehNovo, onSal
                 <div style={{ display: "flex", gap: 8, alignItems: "flex-end", flexWrap: "wrap" }}>
                   <b style={{ fontSize: 12, color: MUTED, paddingBottom: 9 }}>Parte {i + 1}</b>
                   <Field label="Valor (R$)"><input value={pt.valorTxt} inputMode="decimal" onChange={(e) => setParte(pt._k, { valorTxt: e.target.value })} style={{ ...inputStyle, width: 120 }} placeholder="0,00" /></Field>
-                  <span style={{ fontSize: 12, color: MUTED, paddingBottom: 10, width: 48 }}>{valorNum > 0 ? `${Math.round((vp / valorNum) * 1000) / 10}%` : ""}</span>
+                  <span style={{ fontSize: 12, color: MUTED, paddingBottom: 10, width: 48 }}>{totalRateio > 0 ? `${Math.round((vp / totalRateio) * 1000) / 10}%` : ""}</span>
                   <div style={{ flex: 1, minWidth: 240 }}><Field label="Conta"><SelectConta centros={centros} value={pt.centroCustoId} onChange={(v) => setParte(pt._k, { centroCustoId: v })} natureza={natureza} /></Field></div>
                   {f.rateio.length > 2 && <button onClick={() => set("rateio", f.rateio.filter((x) => x._k !== pt._k))} style={{ ...btnGhostSmall, padding: "6px 10px", marginBottom: 2 }} title="Tirar esta parte">✕</button>}
                 </div>
@@ -6002,7 +6005,7 @@ function FormLancamento({ session, setErro, centros, valorInicial, ehNovo, onSal
             )}
             {Math.abs(restanteRateio) < 0.01 && <span style={{ fontSize: 13, color: OK, fontWeight: 600 }}>✓ Partes somam o total</span>}
           </div>
-          <div style={{ fontSize: 11, color: MUTED, marginTop: 8 }}>Cada parte vira um lançamento com o mesmo fornecedor, nota e vencimento. Parte com PR entra na competência do evento. Para pagar, marque as partes e dê baixa juntas. Estoque: conta 02.08.01 Compras para Estoque.</div>
+          <div style={{ fontSize: 11, color: MUTED, marginTop: 8 }}>{nSerie > 1 ? `Informe o valor de cada parte no TOTAL da nota: cada um dos ${nSerie} boletos é dividido na mesma proporção. ` : ""}Cada parte vira um lançamento com o mesmo fornecedor, nota e vencimento. Parte com PR entra na competência do evento. Para pagar, marque as partes e dê baixa juntas. Estoque: conta 02.08.01 Compras para Estoque.</div>
         </div>
       ) : (
       <div style={pedeEvento ? { background: "#FFF8E6", border: `1px solid ${GOLD}`, borderRadius: 8, padding: 10 } : undefined}>
@@ -6031,7 +6034,7 @@ function FormLancamento({ session, setErro, centros, valorInicial, ehNovo, onSal
         ) : (
           <>
             {!rateioOk && <span style={{ fontSize: 12, color: DANGER, alignSelf: "center" }}>Rateio: cada parte precisa de valor e conta, e a soma tem que dar o total.</span>}
-            <button onClick={() => (pedeEvento ? setConfirmaSemEvento(true) : onSalvar(f))} disabled={salvando || !rateioOk} style={btnPrimary}><Save size={15} /> {salvando ? "Salvando..." : ehNovo && n > 1 && f.repeticao !== "unica" ? `Salvar ${n} lançamentos` : "Salvar"}</button>
+            <button onClick={() => (pedeEvento ? setConfirmaSemEvento(true) : onSalvar(f))} disabled={salvando || !rateioOk} style={btnPrimary}><Save size={15} /> {salvando ? "Salvando..." : ehNovo && f.rateio ? `Salvar ${nSerie * f.rateio.length} lançamentos` : ehNovo && n > 1 && f.repeticao !== "unica" ? `Salvar ${n} lançamentos` : "Salvar"}</button>
             <button onClick={onCancelar} style={btnGhostSmall}>Cancelar</button>
           </>
         )}
@@ -6294,23 +6297,51 @@ function LancamentosFinView({ session, setErro, centros }) {
     const n = f.repeticao === "unica" ? 1 : Math.max(2, Math.min(120, parseInt(f.qtdVezes, 10) || 2));
     setSalvando(true); setErro("");
     try {
-      if (f.rateio && n === 1) {
-        const partes = f.rateio.map((pt) => ({ ...pt, v: r2(numDigitado(pt.valorTxt) || 0) }));
-        if (partes.some((pt) => !(pt.v > 0) || !pt.centroCustoId) || Math.abs(r2(partes.reduce((a, pt) => a + pt.v, 0)) - r2(v)) >= 0.01) {
-          setErro("Rateio: cada parte precisa de valor e conta, e a soma tem que dar o total."); setSalvando(false); return;
-        }
-        const rateioId = crypto.randomUUID();
-        const base = camposComuns(f);
-        const pagoAgora = !!f.jaPago;
-        const rows = partes.map((pt, i) => ({
-          ...base, centro_custo_id: pt.centroCustoId, orcamento_id: pt.orcamentoId || null,
-          numero_conta: null, origem: "manual", valor: pt.v, vencimento: f.vencimento,
-          competencia: `${pt.orcamentoId && pt.orcMes ? pt.orcMes : f.competencia}-01`,
-          historico: `${f.historico.trim()} (rateio ${i + 1}/${partes.length})`.trim(),
-          situacao: pagoAgora ? "quitada" : f.vencimento < hoje ? "vencida" : "aberta",
-          pagamento: pagoAgora ? (f.pagamento || hoje) : null, valor_pago: pagoAgora ? pt.v : null,
-          rateio_id: rateioId,
+      if (f.rateio) {
+        // série de boletos (1 ou N) — mesmas datas/valores/competências do lançamento sem rateio
+        const vP = f.repeticao === "parcelado" ? r2(v / n) : r2(v);
+        const datasR = datasDaSerie(f, n);
+        const parcelas = Array.from({ length: n }, (_, i) => ({
+          venc: datasR[i],
+          valor: f.repeticao === "parcelado" && i === n - 1 ? r2(v - vP * (n - 1)) : vP,
+          comp: n === 1 ? f.competencia : f.repeticao === "mensal" && !f.competenciaMexida ? datasR[i].slice(0, 7) : f.repeticao === "mensal" && f.intervalo !== "quinzenal" ? somarMeses(`${f.competencia}-01`, i).slice(0, 7) : f.competencia,
         }));
+        const total = r2(parcelas.reduce((a2, pc) => a2 + pc.valor, 0));
+        const partes = f.rateio.map((pt) => ({ ...pt, v: r2(numDigitado(pt.valorTxt) || 0) }));
+        if (partes.some((pt) => !(pt.v > 0) || !pt.centroCustoId) || Math.abs(r2(partes.reduce((a2, pt) => a2 + pt.v, 0)) - total) >= 0.01) {
+          setErro(`Rateio: cada parte precisa de valor e conta, e a soma tem que dar o total da nota (${brl(total)}).`); setSalvando(false); return;
+        }
+        const base = camposComuns(f);
+        const pagoAgora = n === 1 && !!f.jaPago;
+        const gruposParte = partes.map(() => (n > 1 ? crypto.randomUUID() : null));
+        // valor de cada parte em cada boleto: proporcional; a última parcela de cada parte fecha o total da parte,
+        // e a última parte fecha o valor de cada boleto — assim os dois totais batem no centavo
+        const m = partes.length;
+        const aloc = parcelas.map(() => Array(m).fill(0));
+        for (let j = 0; j < m - 1; j++) {
+          let acum = 0;
+          parcelas.forEach((pc, i) => {
+            aloc[i][j] = i === n - 1 ? r2(partes[j].v - acum) : r2(pc.valor * (partes[j].v / total));
+            acum = r2(acum + aloc[i][j]);
+          });
+        }
+        parcelas.forEach((pc, i) => { aloc[i][m - 1] = r2(pc.valor - aloc[i].slice(0, m - 1).reduce((a2, x) => a2 + x, 0)); });
+        const rows = [];
+        parcelas.forEach((pc, i) => {
+          const rateioId = crypto.randomUUID(); // todas as partes do mesmo boleto
+          partes.forEach((pt, j) => {
+            const val = aloc[i][j];
+            rows.push({
+              ...base, centro_custo_id: pt.centroCustoId, orcamento_id: pt.orcamentoId || null,
+              numero_conta: null, origem: "manual", valor: val, vencimento: pc.venc,
+              competencia: `${pt.orcamentoId && pt.orcMes ? pt.orcMes : pc.comp}-01`,
+              historico: `${f.historico.trim()}${n > 1 ? ` (${i + 1}/${n})` : ""} (rateio ${j + 1}/${partes.length})`.trim(),
+              situacao: pagoAgora ? "quitada" : pc.venc < hoje ? "vencida" : "aberta",
+              pagamento: pagoAgora ? (f.pagamento || hoje) : null, valor_pago: pagoAgora ? val : null,
+              rateio_id: rateioId, grupo_id: gruposParte[j], parcela_num: n > 1 ? i + 1 : null, parcela_total: n > 1 ? n : null,
+            });
+          });
+        });
         await sbRequest("lancamentos_fin", session, { method: "POST", body: rows });
         setNovo(false);
         carregar();
