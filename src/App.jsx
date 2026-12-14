@@ -9390,7 +9390,7 @@ function BotoesOSOrcamento({ lista, onAbrir, onNova }) {
   useEffect(() => {
     if (!aberto) return;
     const fechar = (e) => { if (ref.current && !ref.current.contains(e.target)) setAberto(false); };
-    const fecharScroll = () => setAberto(false);
+    const fecharScroll = (e) => { if (ref.current && e.target instanceof Node && ref.current.contains(e.target)) return; setAberto(false); };
     document.addEventListener("mousedown", fechar);
     window.addEventListener("scroll", fecharScroll, true);
     return () => { document.removeEventListener("mousedown", fechar); window.removeEventListener("scroll", fecharScroll, true); };
@@ -9398,7 +9398,15 @@ function BotoesOSOrcamento({ lista, onAbrir, onNova }) {
   const btn = { ...btnGhostSmall, borderColor: NAVY, color: NAVY, fontWeight: 600 };
   if (!lista.length) return <button onClick={() => onNova(null)} style={{ ...btn, background: NAVY, color: "#fff" }}>Gerar OS</button>;
   const ultima = lista[lista.length - 1];
-  const abrirMenu = (e) => { const r = e.currentTarget.getBoundingClientRect(); setPos({ top: r.bottom + 4, right: window.innerWidth - r.right }); setAberto((a) => !a); };
+  // menu sempre dentro da tela: abre para cima se faltar espaço embaixo, com rolagem na lista de OS
+  const abrirMenu = (e) => {
+    const r = e.currentTarget.getBoundingClientRect();
+    const vh = window.innerHeight;
+    const embaixo = vh - r.bottom - 12, emcima = r.top - 12;
+    const paraCima = embaixo < 320 && emcima > embaixo;
+    setPos({ ...(paraCima ? { bottom: vh - r.top + 4 } : { top: r.bottom + 4 }), right: Math.max(8, window.innerWidth - r.right), maxH: Math.max(220, paraCima ? emcima : embaixo) });
+    setAberto((a) => !a);
+  };
   return (
     <span ref={ref} style={{ display: "inline-flex", gap: 4 }}>
       {lista.length === 1 ? (
@@ -9408,17 +9416,19 @@ function BotoesOSOrcamento({ lista, onAbrir, onNova }) {
       )}
       <button onClick={abrirMenu} style={{ ...btn, padding: "5px 8px" }} title="Gerar mais uma OS para este orçamento">+</button>
       {aberto && pos && (
-        <div style={{ position: "fixed", top: pos.top, right: pos.right, zIndex: 50, background: "#fff", border: `1px solid ${BORDER}`, borderRadius: 8, boxShadow: "0 6px 20px rgba(0,0,0,0.15)", minWidth: 240, textAlign: "left", whiteSpace: "normal" }}>
-          <div style={{ padding: "8px 12px", fontSize: 11, color: MUTED, borderBottom: `1px solid ${BORDER}` }}>OS deste orçamento</div>
+        <div style={{ position: "fixed", top: pos.top, bottom: pos.bottom, right: pos.right, zIndex: 50, background: "#fff", border: `1px solid ${BORDER}`, borderRadius: 8, boxShadow: "0 6px 20px rgba(0,0,0,0.15)", width: 300, maxHeight: pos.maxH, display: "flex", flexDirection: "column", textAlign: "left", whiteSpace: "normal" }}>
+          <div style={{ padding: 8, display: "flex", flexDirection: "column", gap: 6, borderBottom: `1px solid ${BORDER}`, flexShrink: 0 }}>
+            <button onClick={() => { setAberto(false); onNova(ultima.id); }} style={{ ...btnPrimary, padding: "7px 10px", fontSize: 12 }}>+ Nova OS copiando a {numOS(ultima.numero)}</button>
+            <button onClick={() => { setAberto(false); onNova(null); }} style={{ ...btnGhostSmall, fontSize: 12 }}>+ Nova OS em branco (itens do orçamento)</button>
+          </div>
+          <div style={{ padding: "8px 12px 4px", fontSize: 11, color: MUTED, flexShrink: 0 }}>{lista.length} OS deste orçamento</div>
+          <div style={{ overflowY: "auto", flex: 1, paddingBottom: 4 }}>
           {lista.map((o, i) => (
             <button key={o.id} onClick={() => { setAberto(false); onAbrir(o.id); }}
               style={{ display: "block", width: "100%", textAlign: "left", padding: "7px 12px", border: "none", background: "transparent", cursor: "pointer", fontSize: 13 }}>
               <b style={{ color: NAVY }}>{numOS(o.numero)}</b> <span style={{ color: MUTED }}>· ação {i + 1} · {o.montagem_inicio ? fmtDH(o.montagem_inicio) : "sem data"}{o.status === "concluida" ? " · concluída" : ""}</span>
             </button>
           ))}
-          <div style={{ borderTop: `1px solid ${BORDER}`, padding: 8, display: "flex", flexDirection: "column", gap: 6 }}>
-            <button onClick={() => { setAberto(false); onNova(ultima.id); }} style={{ ...btnPrimary, padding: "6px 10px", fontSize: 12 }}>+ Nova OS copiando a {numOS(ultima.numero)}</button>
-            <button onClick={() => { setAberto(false); onNova(null); }} style={{ ...btnGhostSmall, fontSize: 12 }}>+ Nova OS em branco (itens do orçamento)</button>
           </div>
         </div>
       )}
