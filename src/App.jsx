@@ -10755,6 +10755,268 @@ function AgendaLogistica({ session, setErro, lista, nomesEquipe, onAbrirOS }) {
 // =========================================================
 // Financeiro › Vendido a faturar: orçamentos aprovados/autorizados ainda sem faturamento (ou com saldo)
 // =========================================================
+// Conferência Faturamento × Contas a Receber — o que falta vincular, dar baixa ou conferir
+function ConferenciaReceberView({ session, setErro }) {
+  const [fats, setFats] = useState([]);
+  const [lancs, setLancs] = useState([]);
+  const [confs, setConfs] = useState([]);
+  const [carregando, setCarregando] = useState(true);
+  const [ocupado, setOcupado] = useState("");
+  const [obsAberta, setObsAberta] = useState(null); // id do faturamento com campo de observação aberto
+  const [obsTxt, setObsTxt] = useState("");
+  const [verConferidos, setVerConferidos] = useState(false);
+  const [verHistorico, setVerHistorico] = useState(false);
+  const [busca, setBusca] = useState("");
+  const hoje = hojeISO();
+
+  function carregar() {
+    setCarregando(true);
+    Promise.all([
+      sbRequest("faturamento?select=id,valor,data_faturamento,previsao_recebimento,data_recebimento,nota_fiscal,orcamento_id,clientes:pessoas(nome),orcamentos(numero_or,evento,empresa)&orcamento_id=not.is.null&order=data_faturamento.desc&limit=5000", session),
+      sbRequest("lancamentos_fin?select=id,numero_conta,valor,valor_pago,vencimento,pagamento,situacao,nota_fiscal,fornecedor_cliente,historico,faturamento_id,orcamento_id,origem&tipo=eq.receber&limit=10000", session),
+      sbRequest("conferencia_fin?select=*", session),
+    ])
+      .then(([f, l, c]) => { setFats(f || []); setLancs(l || []); setConfs(c || []); })
+      .catch((e) => setErro(msgSupabase(e)))
+      .finally(() => setCarregando(false));
+  }
+  useEffect(() => { carregar(); }, []); // eslint-disable-line
+
+  async function acao(chave, fn) {
+    setOcupado(chave);
+    try { await fn(); carregar(); } catch (e) { setErro(msgSupabase(e)); } finally { setOcupado(""); }
+  }
+  const vincular = (fid, lid) => acao("v" + fid + lid, () => sbRequest(`lancamentos_fin?id=eq.${lid}`, session, { method: "PATCH", body: { faturamento_id: fid } }));
+  const criarReceber = (fid) => acao("c" + fid, () => sbRequest("rpc/criar_receber_do_faturamento", session, { method: "POST", body: { fid } }));
+  const baixarNoReceber = (f, l) => acao("b" + f.id, () => sbRequest(`lancamentos_fin?id=eq.${l.id}`, session, { method: "PATCH", body: { situacao: "quitada", pagamento: f.data_recebimento, valor_pago: l.valor_pago || l.valor } }));
+  const baixarNoFaturamento = (f, l) => acao("b" + f.id, () => sbRequest(`faturamento?id=eq.${f.id}`, session, { method: "PATCH", body: { data_recebimento: l.pagamento } }));
+  const marcarConferido = (fid) => acao("k" + fid, async () => {
+    await sbRequest("conferencia_fin", session, { method: "POST", body: { faturamento_id: fid, obs: obsTxt.trim() || null, usuario: session?.user?.email || null } });
+    setObsAberta(null); setObsTxt("");
+  });
+  const desfazerConferido = (fid) => acao("d" + fid, () => sbRequest(`conferencia_fin?faturamento_id=eq.${fid}`, session, { method: "DELETE" }));
+
+  // ---- cruzamento
+  const nums = (t) => new Set((String(t || "").match(/\d+/g) || []).map((d) => d.replace(/^0+/, "")).filter((d) => d && d.length <= 4 && !/^2[5-7]$/.test(d)));
+  const confPor = Object.fromEntries(confs.map((c) => [c.faturamento_id, c]));
+  const lancPorFat = {};
+  lancs.forEach((l) => { if (l.faturamento_id) (lancPorFat[l.faturamento_id] = lancPorFat[l.faturamento_id] || []).push(l); });
+  const livres = lancs.filter((l) => !l.faturamento_id);
+  const fatPorId = Object.fromEntries(fats.map((f) => [f.id, f]));
+  const dias = (a, b) => Math.abs((new Date(a) - new Date(b)) / 86400000);
+  function candidatos(f) {
+    const nf = nums(f.nota_fiscal);
+    const ref = f.data_recebimento || f.previsao_recebimento || f.data_faturamento;
+    return livres.map((l) => {
+      let pts = 0;
+      if (l.orcamento_id && l.orcamento_id === f.orcamento_id) pts += 3;
+      if (nf.size && [...nums(l.nota_fiscal)].some((n) => nf.has(n))) pts += 2;
+      if (Math.abs((Number(l.valor) || 0) - (Number(f.valor) || 0)) < 0.01) pts += 2;
+      if (ref && dias(l.pagamento || l.vencimento, ref) <= 45) pts += 1;
+      return { l, pts };
+    }).filter((x) => x.pts >= 3).sort((a, b) => b.pts - a.pts).slice(0, 3).map((x) => x.l);
+  }
+  const t = busca.trim().toLowerCase();
+  const casa = (f) => !t || `${f.orcamentos?.numero_or || ""} ${f.orcamentos?.evento || ""} ${f.clientes?.nome || ""} ${f.nota_fiscal || ""}`.toLowerCase().includes(t);
+  const fs = fats.filter((f) => (Number(f.valor) || 0) > 0 && casa(f));
+
+  const semLancAberto = fs.filter((f) => !lancPorFat[f.id] && !f.data_recebimento && !confPor[f.id]);
+  const semLancRecebido = fs.filter((f) => !lancPorFat[f.id] && f.data_recebimento && !confPor[f.id]);
+  const divBaixa = [];
+  const divValor = [];
+  fs.forEach((f) => (lancPorFat[f.id] || []).forEach((l) => {
+    const recF = !!f.data_recebimento, recL = l.situacao === "quitada";
+    if (recF !== recL) divBaixa.push({ f, l, lado: recF ? "receber" : "faturamento" });
+    else if (Math.abs((Number(l.valor) || 0) - (Number(f.valor) || 0)) >= 0.01 && !confPor[f.id]) divValor.push({ f, l });
+  }));
+  const grupos = {};
+  fs.forEach((f) => { const k = `${String(f.orcamentos?.numero_or || "").replace(/\D/g, "").replace(/^0+/, "") || f.orcamento_id}|${r2(f.valor)}|${String(f.nota_fiscal || "").replace(/\s/g, "").toUpperCase()}`; (grupos[k] = grupos[k] || []).push(f); });
+  const duplicados = Object.values(grupos).filter((g) => g.length > 1 && g.some((f) => !confPor[f.id]));
+  const vencidosAbertos = fs.flatMap((f) => (lancPorFat[f.id] || []).filter((l) => l.situacao !== "quitada" && l.vencimento && l.vencimento < hoje).map((l) => ({ f, l })));
+  const conferidos = fs.filter((f) => confPor[f.id]);
+  const lancsCitados = new Set(confs.flatMap((c) => String(c.obs || "").match(/\b\d{5}\b/g) || []));
+  const receberSemFat = livres.filter((l) => (l.vencimento || "") >= "2025-12-01" && !lancsCitados.has(l.numero_conta)
+    && (!t || `${l.historico} ${l.fornecedor_cliente} ${l.nota_fiscal} ${l.numero_conta}`.toLowerCase().includes(t)));
+
+  const soma = (l) => l.reduce((a, x) => a + (Number((x.f || x).valor) || 0), 0);
+  const pill = (txt, cor, bg) => <span style={{ fontSize: 10, fontWeight: 700, color: cor, background: bg, borderRadius: 999, padding: "1px 7px", whiteSpace: "nowrap" }}>{txt}</span>;
+  const linhaFat = (f) => (
+    <>
+      <td style={{ ...tdS, whiteSpace: "nowrap" }}>{fmtDataBR(f.data_faturamento)}</td>
+      <td style={{ ...tdS, fontFamily: FONT_MONO, whiteSpace: "nowrap" }}>{fmtPR(f.orcamentos?.numero_or) || "—"}</td>
+      <td style={{ ...tdS, fontWeight: 600 }}>{f.orcamentos?.evento || "—"}{f.orcamentos?.empresa === "vs" && <> {pill("VS", "#5B4B8A", "#EEEAF7")}</>}<div style={{ fontSize: 11, color: MUTED, fontWeight: 400 }}>{f.clientes?.nome || "—"}{f.nota_fiscal ? ` · NF ${f.nota_fiscal}` : ""}</div></td>
+      <td style={{ ...tdS, textAlign: "right", whiteSpace: "nowrap", fontWeight: 700 }}>{brl(f.valor)}</td>
+    </>
+  );
+  const descLanc = (l) => `${l.numero_conta || "—"} · ${brl(l.valor)} · ${l.situacao === "quitada" ? "pago " + fmtDataBR(l.pagamento) : "venc. " + fmtDataBR(l.vencimento)}${l.nota_fiscal ? " · NF " + l.nota_fiscal : ""}`;
+  function blocoConferir(f) {
+    if (obsAberta !== f.id) return <button style={btnGhostSmall} onClick={() => { setObsAberta(f.id); setObsTxt(""); }}>✓ Conferido</button>;
+    return (
+      <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
+        <input autoFocus value={obsTxt} onChange={(e) => setObsTxt(e.target.value)} placeholder="Obs. (ex.: recebido junto com NF 30)" style={{ ...inputStyle, fontSize: 12, padding: "6px 8px", minWidth: 220 }} />
+        <button style={{ ...btnGhostSmall, background: OK, color: "#fff", border: "none" }} disabled={ocupado === "k" + f.id} onClick={() => marcarConferido(f.id)}>Salvar</button>
+        <button style={btnGhostSmall} onClick={() => setObsAberta(null)}>Cancelar</button>
+      </div>
+    );
+  }
+  function blocoCandidatos(f) {
+    const cs = candidatos(f);
+    if (!cs.length) return <div style={{ fontSize: 11, color: MUTED, marginBottom: 6 }}>Nenhum lançamento parecido no Contas a Receber.</div>;
+    return cs.map((l) => (
+      <div key={l.id} style={{ display: "flex", gap: 6, alignItems: "center", marginBottom: 5, fontSize: 12 }}>
+        <span style={{ color: MUTED }}>{descLanc(l)}</span>
+        <button style={{ ...btnGhostSmall, padding: "4px 9px" }} disabled={!!ocupado} onClick={() => vincular(f.id, l.id)}>{ocupado === "v" + f.id + l.id ? "..." : "Vincular"}</button>
+      </div>
+    ));
+  }
+  function secao(titulo, nota, qtd, total, cor, conteudo) {
+    return (
+      <Card style={{ padding: 0, overflowX: "auto", marginBottom: 16, borderLeft: `4px solid ${qtd ? cor : OK}` }}>
+        <div style={{ padding: "12px 14px", display: "flex", justifyContent: "space-between", alignItems: "baseline", gap: 10, flexWrap: "wrap" }}>
+          <div><b style={{ fontSize: 15, color: NAVY }}>{titulo}</b><div style={{ fontSize: 12, color: MUTED, marginTop: 2 }}>{nota}</div></div>
+          <b style={{ fontSize: 15, color: qtd ? cor : OK }}>{qtd ? `${qtd}${total != null ? " · " + brl(total) : ""}` : "✓ Tudo certo"}</b>
+        </div>
+        {qtd > 0 && conteudo}
+      </Card>
+    );
+  }
+  const cab = (extra) => <thead><tr style={{ background: BG }}><th style={thS}>Faturado</th><th style={thS}>PR</th><th style={thS}>Evento / cliente</th><th style={{ ...thS, textAlign: "right" }}>Valor</th>{extra}</tr></thead>;
+  const tabela = { width: "100%", borderCollapse: "collapse", minWidth: 900 };
+
+  if (carregando) return <div style={{ color: MUTED, fontSize: 13 }}>Carregando conferência...</div>;
+  const pendencias = semLancAberto.length + divBaixa.length + divValor.length + duplicados.length;
+  return (
+    <div>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, flexWrap: "wrap", marginBottom: 14 }}>
+        <div style={{ fontSize: 13, color: MUTED, maxWidth: 720 }}>
+          Cruza o <b>Faturamento</b> com o <b>Contas a Receber</b>. Faturamento novo já entra sozinho no Contas a Receber, e a baixa feita em um lado aparece no outro.
+          Aqui ficam só os casos que precisam de atenção.
+        </div>
+        <div style={{ display: "flex", gap: 8 }}>
+          <input value={busca} onChange={(e) => setBusca(e.target.value)} placeholder="Buscar PR, evento, cliente, NF" style={{ ...inputStyle, fontSize: 13, minWidth: 240 }} />
+          <button style={btnGhostSmall} onClick={carregar}>Atualizar</button>
+        </div>
+      </div>
+      <div style={{ fontSize: 14, fontWeight: 700, color: pendencias ? DANGER : OK, marginBottom: 12 }}>{pendencias ? `${pendencias} pendência(s) para conferir` : "Nenhuma pendência 🎉"}</div>
+
+      {secao("Divergência de baixa", "Recebido em um lado e em aberto no outro.", divBaixa.length, soma(divBaixa), DANGER,
+        <table style={tabela}>{cab(<><th style={thS}>Faturamento</th><th style={thS}>Contas a Receber</th><th style={thS}></th></>)}<tbody>
+          {divBaixa.map(({ f, l, lado }) => (
+            <tr key={f.id + l.id} style={{ borderTop: `1px solid ${BORDER}` }}>{linhaFat(f)}
+              <td style={tdS}>{f.data_recebimento ? pill("Recebido " + fmtDataBR(f.data_recebimento), OK, "#E8F4EE") : pill("Em aberto", DANGER, "#F8E9EC")}</td>
+              <td style={tdS}>{l.situacao === "quitada" ? pill("Quitado " + fmtDataBR(l.pagamento), OK, "#E8F4EE") : pill("Em aberto", DANGER, "#F8E9EC")}<div style={{ fontSize: 11, color: MUTED }}>{l.numero_conta}</div></td>
+              <td style={tdS}>
+                {lado === "receber"
+                  ? <button style={btnGhostSmall} disabled={!!ocupado} onClick={() => baixarNoReceber(f, l)}>Dar baixa no Contas a Receber</button>
+                  : <button style={btnGhostSmall} disabled={!!ocupado} onClick={() => baixarNoFaturamento(f, l)}>Dar baixa no Faturamento</button>}
+              </td>
+            </tr>
+          ))}
+        </tbody></table>)}
+
+      {secao("Faturado em aberto sem lançamento no Contas a Receber", "Não vai aparecer na previsão de recebimento. Crie o lançamento ou vincule a um existente.", semLancAberto.length, soma(semLancAberto), DANGER,
+        <table style={tabela}>{cab(<><th style={thS}>Previsão</th><th style={thS}>O que fazer</th></>)}<tbody>
+          {semLancAberto.map((f) => (
+            <tr key={f.id} style={{ borderTop: `1px solid ${BORDER}` }}>{linhaFat(f)}
+              <td style={{ ...tdS, whiteSpace: "nowrap" }}>{fmtDataBR(f.previsao_recebimento)}</td>
+              <td style={tdS}>
+                {blocoCandidatos(f)}
+                <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                  <button style={{ ...btnGhostSmall, background: NAVY, color: "#fff", border: "none" }} disabled={!!ocupado} onClick={() => criarReceber(f.id)}>{ocupado === "c" + f.id ? "Criando..." : "+ Criar no Contas a Receber"}</button>
+                  {blocoConferir(f)}
+                </div>
+              </td>
+            </tr>
+          ))}
+        </tbody></table>)}
+
+      {secao("Possíveis faturamentos duplicados", "Mesmo PR, mesmo valor e mesma NF lançados mais de uma vez.", duplicados.length, null, DANGER,
+        <table style={tabela}>{cab(<th style={thS}>O que fazer</th>)}<tbody>
+          {duplicados.flatMap((g) => g.map((f, i) => (
+            <tr key={f.id} style={{ borderTop: `1px solid ${i ? BG : BORDER}` }}>{linhaFat(f)}
+              <td style={tdS}>{confPor[f.id] ? pill("conferido", OK, "#E8F4EE") : <>{i === 0 && <div style={{ fontSize: 11, color: MUTED, marginBottom: 4 }}>Se estiver duplicado, exclua um no Faturamento. Se for correto, marque como conferido.</div>}{blocoConferir(f)}</>}</td>
+            </tr>
+          )))}
+        </tbody></table>)}
+
+      {secao("Valor diferente entre Faturamento e Contas a Receber", "Pode ser retenção de imposto, desconto ou erro de digitação.", divValor.length, null, GOLD,
+        <table style={tabela}>{cab(<><th style={{ ...thS, textAlign: "right" }}>No Receber</th><th style={{ ...thS, textAlign: "right" }}>Diferença</th><th style={thS}></th></>)}<tbody>
+          {divValor.map(({ f, l }) => (
+            <tr key={f.id + l.id} style={{ borderTop: `1px solid ${BORDER}` }}>{linhaFat(f)}
+              <td style={{ ...tdS, textAlign: "right", whiteSpace: "nowrap" }}>{brl(l.valor)}<div style={{ fontSize: 11, color: MUTED }}>{l.numero_conta}</div></td>
+              <td style={{ ...tdS, textAlign: "right", whiteSpace: "nowrap", color: DANGER, fontWeight: 700 }}>{brl(r2(l.valor - f.valor))}</td>
+              <td style={tdS}>{blocoConferir(f)}</td>
+            </tr>
+          ))}
+        </tbody></table>)}
+
+      {secao("Contas a receber vencidas (de faturamento)", "Já passou do vencimento e não teve baixa. Cobrar o cliente ou dar baixa se já entrou.", vencidosAbertos.length, soma(vencidosAbertos.map((x) => x.l)), GOLD,
+        <table style={tabela}>{cab(<><th style={thS}>Vencimento</th><th style={thS}>Lançamento</th></>)}<tbody>
+          {vencidosAbertos.map(({ f, l }) => (
+            <tr key={l.id} style={{ borderTop: `1px solid ${BORDER}` }}>{linhaFat(f)}
+              <td style={{ ...tdS, whiteSpace: "nowrap", color: DANGER, fontWeight: 700 }}>{fmtDataBR(l.vencimento)}<div style={{ fontSize: 11, fontWeight: 400 }}>há {Math.round(dias(hoje, l.vencimento))} dias</div></td>
+              <td style={{ ...tdS, fontFamily: FONT_MONO }}>{l.numero_conta}</td>
+            </tr>
+          ))}
+        </tbody></table>)}
+
+      <Card style={{ padding: 0, overflowX: "auto", marginBottom: 16 }}>
+        <div onClick={() => setVerHistorico(!verHistorico)} style={{ padding: "12px 14px", display: "flex", justifyContent: "space-between", alignItems: "baseline", gap: 10, cursor: "pointer" }}>
+          <div><b style={{ fontSize: 15, color: NAVY }}>{verHistorico ? "▾" : "▸"} Recebido no Faturamento, sem lançamento no Contas a Receber</b>
+            <div style={{ fontSize: 12, color: MUTED, marginTop: 2 }}>Em geral é histórico do sistema antigo com recebimento agrupado (várias NFs num depósito). Vincule se achar o lançamento, ou marque como conferido.</div></div>
+          <b style={{ fontSize: 15 }}>{semLancRecebido.length} · {brl(soma(semLancRecebido))}</b>
+        </div>
+        {verHistorico && semLancRecebido.length > 0 && (
+          <table style={tabela}>{cab(<><th style={thS}>Recebido</th><th style={thS}>O que fazer</th></>)}<tbody>
+            {semLancRecebido.map((f) => (
+              <tr key={f.id} style={{ borderTop: `1px solid ${BORDER}` }}>{linhaFat(f)}
+                <td style={{ ...tdS, whiteSpace: "nowrap" }}>{fmtDataBR(f.data_recebimento)}</td>
+                <td style={tdS}>{blocoCandidatos(f)}{blocoConferir(f)}</td>
+              </tr>
+            ))}
+          </tbody></table>
+        )}
+      </Card>
+
+      <Card style={{ padding: 0, overflowX: "auto", marginBottom: 16 }}>
+        <div style={{ padding: "12px 14px", display: "flex", justifyContent: "space-between", alignItems: "baseline", gap: 10 }}>
+          <div><b style={{ fontSize: 15, color: NAVY }}>Contas a Receber sem faturamento (desde dez/2025)</b>
+            <div style={{ fontSize: 12, color: MUTED, marginTop: 2 }}>Só para conhecimento: receitas que não vieram de um faturamento (ou cujo faturamento não foi lançado).</div></div>
+          <b style={{ fontSize: 15 }}>{receberSemFat.length} · {brl(soma(receberSemFat))}</b>
+        </div>
+        <table style={tabela}><thead><tr style={{ background: BG }}><th style={thS}>Nº</th><th style={thS}>Vencimento</th><th style={thS}>Cliente / histórico</th><th style={thS}>NF</th><th style={{ ...thS, textAlign: "right" }}>Valor</th><th style={thS}>Situação</th></tr></thead><tbody>
+          {receberSemFat.slice(0, 300).map((l) => (
+            <tr key={l.id} style={{ borderTop: `1px solid ${BORDER}` }}>
+              <td style={{ ...tdS, fontFamily: FONT_MONO }}>{l.numero_conta}</td>
+              <td style={{ ...tdS, whiteSpace: "nowrap" }}>{fmtDataBR(l.vencimento)}</td>
+              <td style={tdS}><b>{l.fornecedor_cliente || "—"}</b><div style={{ fontSize: 11, color: MUTED }}>{l.historico}</div></td>
+              <td style={tdS}>{l.nota_fiscal || "—"}</td>
+              <td style={{ ...tdS, textAlign: "right", whiteSpace: "nowrap" }}>{brl(l.valor)}</td>
+              <td style={tdS}>{l.situacao === "quitada" ? pill("Quitado " + fmtDataBR(l.pagamento), OK, "#E8F4EE") : pill(l.situacao, DANGER, "#F8E9EC")}</td>
+            </tr>
+          ))}
+        </tbody></table>
+      </Card>
+
+      <Card style={{ padding: 0, overflowX: "auto" }}>
+        <div onClick={() => setVerConferidos(!verConferidos)} style={{ padding: "12px 14px", display: "flex", justifyContent: "space-between", cursor: "pointer" }}>
+          <b style={{ fontSize: 15, color: NAVY }}>{verConferidos ? "▾" : "▸"} Já conferidos</b><b style={{ fontSize: 15, color: OK }}>{conferidos.length}</b>
+        </div>
+        {verConferidos && (
+          <table style={tabela}>{cab(<><th style={thS}>Observação</th><th style={thS}></th></>)}<tbody>
+            {conferidos.map((f) => (
+              <tr key={f.id} style={{ borderTop: `1px solid ${BORDER}` }}>{linhaFat(f)}
+                <td style={tdS}>{confPor[f.id].obs || "—"}<div style={{ fontSize: 11, color: MUTED }}>{confPor[f.id].usuario || ""} · {fmtDataBR(confPor[f.id].em)}</div></td>
+                <td style={tdS}><button style={btnGhostSmall} disabled={!!ocupado} onClick={() => desfazerConferido(f.id)}>Desfazer</button></td>
+              </tr>
+            ))}
+          </tbody></table>
+        )}
+      </Card>
+    </div>
+  );
+}
+
 function VendidosAFaturarView({ session, setErro }) {
   const [rows, setRows] = useState([]);
   const [carregando, setCarregando] = useState(true);
@@ -10900,6 +11162,7 @@ function FinanceiroView({ session, setErro }) {
     { id: "inicio", label: "Início (alertas)" },
     { id: "faturamento", label: "Faturamento" },
     { id: "afaturar", label: "Vendido a faturar" },
+    { id: "conferencia", label: "Conferência a receber" },
     { id: "ordens", label: "Ordens de pagamento" },
     { id: "lancamentos", label: "Lançamentos" },
     { id: "caixa", label: "Fluxo de caixa" },
@@ -10920,9 +11183,10 @@ function FinanceiroView({ session, setErro }) {
       </div>
       {subtab === "faturamento" && <FaturamentoFinanceiroView session={session} setErro={setErro} />}
       {subtab === "afaturar" && <VendidosAFaturarView session={session} setErro={setErro} />}
+      {subtab === "conferencia" && <ConferenciaReceberView session={session} setErro={setErro} />}
       {subtab === "inicio" && <FinanceiroInicioView session={session} setErro={setErro} irPara={setSubtab} />}
       {subtab === "ordens" && <OrdensPagamentoFinanceiroView session={session} setErro={setErro} />}
-      {!["faturamento", "ordens", "inicio"].includes(subtab) && carregandoCentros && <div style={{ color: MUTED, fontSize: 13 }}>Carregando...</div>}
+      {!["faturamento", "ordens", "inicio", "afaturar", "conferencia"].includes(subtab) && carregandoCentros && <div style={{ color: MUTED, fontSize: 13 }}>Carregando...</div>}
       {subtab === "lancamentos" && !carregandoCentros && <LancamentosFinView session={session} setErro={setErro} centros={centros} />}
       {subtab === "caixa" && <CaixaFinView session={session} setErro={setErro} />}
       {subtab === "relatorios" && !carregandoCentros && <RelatoriosFinView session={session} setErro={setErro} centros={centros} />}
