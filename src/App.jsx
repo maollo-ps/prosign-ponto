@@ -174,6 +174,9 @@ function classificarDia(registro) {
   if (regime5x2(registro?.data) && !registro.feriado) {
     const wd = new Date(registro.data + "T00:00:00").getDay();
     const fds = wd === 0 || wd === 6;
+    // sábado/domingo curto (menos de 8h24): vai para o banco de horas, não é pago no dia
+    const mb = minutosBanco5x2(registro);
+    if (mb > 0) return { ...diaVazio(), banco: mb / 60 };
     // sábado/domingo sem folga na semana (6º/7º dia): tudo em dobro, como domingo/feriado
     if (fds && registro.descansoTrabalhado !== false) return classificarDia({ ...registro, feriado: true });
     return classificarDia5x2(registro);
@@ -262,6 +265,7 @@ function analisarSemanas5x2(registros, faltas) {
   const porSemana = {};
   (registros || []).forEach((r) => {
     if (!r?.data || !r.entrada) return;
+    if (minutosBanco5x2(r) > 0) return; // fim de semana curto vai para o banco: não conta como dia trabalhado
     (porSemana[segundaDaSemana(r.data)] = porSemana[segundaDaSemana(r.data)] || []).push(r);
   });
   const dobro = new Set();
@@ -334,6 +338,47 @@ function minutosTrabalhados5x2(r) {
     out.push(...mins);
   });
   return out;
+}
+// Banco de horas (regra Prosign, compensação dentro do mês — CLT art. 59 §6):
+// sábado/domingo trabalhado por menos de 8h24 não é pago na hora; as horas vão para o banco.
+// No mês, o saldo é usado em folgas ou para cobrir saídas antecipadas; o que sobrar é pago a 100%.
+function minutosBanco5x2(r) {
+  if (!r?.data || !regime5x2(r.data) || r.feriado || !r.entrada) return 0;
+  const wd = new Date(r.data + "T00:00:00").getDay();
+  if (wd !== 0 && wd !== 6) return 0;
+  let m = minutosTrabalhados5x2(r).length;
+  // turno único de até 6h sem almoço informado: não desconta almoço automático (intervalo só é obrigatório acima de 6h)
+  if (!r.entrada2 && r.saida && !(r.almocoHoras > 0)) {
+    let span = toMin(r.saida) - toMin(r.entrada); if (span <= 0) span += 1440;
+    if (span <= 360) m = span;
+  }
+  return m > 0 && m < JORNADA_5X2_MIN ? m : 0;
+}
+const TIPOS_BANCO = {
+  folga: { label: "Folga (usa o banco)", sinal: -1 },
+  compensa: { label: "Cobre saída antecipada / atraso", sinal: -1 },
+  ajuste_credito: { label: "Ajuste: crédito", sinal: 1 },
+  ajuste_debito: { label: "Ajuste: débito", sinal: -1 },
+};
+// resumo do banco no mês (minutos). atrasosHoras = atrasos/saídas antecipadas do mês (limite do que dá para cobrir)
+function resumoBancoMes(registrosMes, movs, atrasosHoras) {
+  const dias = (registrosMes || []).map((r) => ({ r, min: minutosBanco5x2(r) })).filter((x) => x.min > 0);
+  const soma = (tipo) => (movs || []).filter((m) => m.tipo === tipo).reduce((a, m) => a + Math.abs(Number(m.minutos) || 0), 0);
+  const auto = dias.reduce((a, x) => a + x.min, 0);
+  const credManual = soma("ajuste_credito");
+  const folgas = soma("folga");
+  const compensa = soma("compensa");
+  const compUsado = Math.min(compensa, Math.round((atrasosHoras || 0) * 60));
+  const debAj = soma("ajuste_debito");
+  const credito = auto + credManual;
+  const usado = folgas + compUsado + debAj;
+  const saldo = credito - usado;
+  return { dias, auto, credManual, folgas, compensa, compUsado, debAj, credito, usado, saldo, pagarMin: Math.max(0, saldo) };
+}
+// aplica o banco no lançamento do mês: saldo que sobrou vira hora extra 100%; o que cobriu saída sai do desconto
+function aplicarBancoNoLanc(lanc, banco) {
+  if (!banco) return lanc;
+  return { ...lanc, he100: (lanc.he100 || 0) + banco.pagarMin / 60, faltasHoras: Math.max(0, (lanc.faltasHoras || 0) - banco.compUsado / 60) };
 }
 function classificarDia5x2(r) {
   const b = diaVazio();
@@ -1302,6 +1347,8 @@ function RecursosHumanosView({
     { id: "relatorios", label: "Relatórios" },
     { id: "consulta", label: "Consulta" },
     { id: "escala", label: "Escala 5x2" },
+    { id: "ferias", label: "Férias" },
+    { id: "banco", label: "Banco de horas" },
   ];
 
   return (
@@ -1343,8 +1390,313 @@ function RecursosHumanosView({
       {subtab === "consulta" && (
         <ConsultaView funcionarios={funcionarios} cargos={cargos} lancamentos={lancamentos} session={session} setErro={setErro} />
       )}
+      {subtab === "ferias" && <FeriasProgramadasView session={session} setErro={setErro} />}
+      {subtab === "banco" && <BancoHorasView funcionarios={funcionarios} cargos={cargos} lancamentos={lancamentos} mesRef={mesRef} setMesRef={setMesRef} session={session} setErro={setErro} />}
       {subtab === "escala" && (
         <EscalaRevezamentoView funcionarios={funcionarios} setFuncionarios={setFuncionarios} mesRef={mesRef} setMesRef={setMesRef} session={session} setErro={setErro} />
+      )}
+    </div>
+  );
+}
+
+// =========================================================
+// RH › Férias: programação de férias (aparece na agenda da Logística e vira lançamento no ponto)
+// =========================================================
+// movimentos do banco de horas no mês (funcId opcional)
+function useBancoMovs(session, mesRef, funcId, versao) {
+  const [movs, setMovs] = useState([]);
+  useEffect(() => {
+    const { inicio, fimExclusivo } = mesRange(mesRef);
+    sbRequest(`banco_horas?select=*&data=gte.${inicio}&data=lt.${fimExclusivo}${funcId ? `&funcionario_id=eq.${funcId}` : ""}&order=data.asc`, session)
+      .then((r) => setMovs(r || [])).catch(() => setMovs([]));
+  }, [mesRef, funcId, versao]); // eslint-disable-line
+  return movs;
+}
+const minHHMM = (m) => { const v = Math.round(Math.abs(m || 0)); return `${m < 0 ? "-" : ""}${Math.floor(v / 60)}:${String(v % 60).padStart(2, "0")}`; };
+
+// =========================================================
+// RH › Banco de horas (fim de semana curto → banco; compensa no mês; saldo pago a 100%)
+// =========================================================
+function BancoHorasView({ funcionarios, cargos, lancamentos, mesRef, setMesRef, session, setErro }) {
+  const [regs, setRegs] = useState([]);
+  const [versao, setVersao] = useState(0);
+  const movs = useBancoMovs(session, mesRef, null, versao);
+  const [aberto, setAberto] = useState(null);
+  const [mov, setMov] = useState({ tipo: "folga", data: "", horas: "8:24", obs: "" });
+  const [salvando, setSalvando] = useState(false);
+  const [excluir, setExcluir] = useState(null);
+  const meuNome = useMeuNome(session);
+
+  useEffect(() => {
+    const { inicio, fimExclusivo } = mesRange(mesRef);
+    const fx = faixaSemanasInteiras(inicio, somaDiasISO(fimExclusivo, -1));
+    sbRequest(`registros_ponto?select=*&data=gte.${fx.ini}&data=lte.${fx.fim}`, session)
+      .then((rows) => setRegs((rows || []).map(registroFromRow))).catch((e) => setErro(e.message));
+  }, [mesRef]); // eslint-disable-line
+
+  const linhas = funcionarios.map((f) => {
+    const rsMes = regs.filter((r) => r.funcionarioId === f.id && r.data.slice(0, 7) === mesRef);
+    const lancF = lancamentos.find((l) => String(l.funcionarioId) === String(f.id) && l.mes === mesRef) || {};
+    const afasts = afastamentosNoMes(lancamentos, f.id, mesRef, null);
+    const atrasos = lancF.atrasosManual ? (lancF.faltasHoras || 0) : calcularAtrasosMes(rsMes, diasSemAtraso(lancF, afasts)).horas;
+    const ms = movs.filter((m) => String(m.funcionario_id) === String(f.id));
+    const b = resumoBancoMes(rsMes, ms, atrasos);
+    const valorHora = salarioBase(f, cargos) / divisorDoMes(mesRef);
+    return { f, b, ms, atrasos, valorPagar: (b.pagarMin / 60) * valorHora * 2 };
+  });
+  const comMov = linhas.filter((l) => l.b.credito || l.b.usado || l.ms.length);
+  const total = comMov.reduce((a, l) => a + l.valorPagar, 0);
+  const fimMes = mesRef < diaISO(new Date()).slice(0, 7);
+
+  async function salvarMov(l) {
+    const min = Math.round(hhmmToDecimal(mov.horas) * 60);
+    if (!mov.data || mov.data.slice(0, 7) !== mesRef) { setErro(`Informe uma data de ${mesRefExtenso(mesRef)}.`); return; }
+    if (min <= 0) { setErro("Informe as horas (ex.: 8:24 ou 2:30)."); return; }
+    const sinal = TIPOS_BANCO[mov.tipo].sinal;
+    if (sinal < 0 && min > l.b.saldo) { setErro(`Saldo do banco de ${l.f.nome.split(" ")[0]} no mês é ${minHHMM(l.b.saldo)}. Não dá para usar ${minHHMM(min)}.`); return; }
+    if (mov.tipo === "compensa" && min > Math.round(l.atrasos * 60) - l.b.compensa) { setErro(`As saídas antecipadas/atrasos do mês somam ${minHHMM(Math.round(l.atrasos * 60))}; já foram cobertas ${minHHMM(l.b.compensa)}.`); return; }
+    setSalvando(true); setErro("");
+    try {
+      await sbRequest("banco_horas", session, { method: "POST", body: { funcionario_id: l.f.id, data: mov.data, tipo: mov.tipo, minutos: sinal * min, obs: mov.obs.trim() || null, criado_por_nome: meuNome || null } });
+      setMov({ tipo: "folga", data: "", horas: "8:24", obs: "" }); setVersao((v) => v + 1);
+    } catch (e) { setErro(/banco_horas/.test(e.message) ? "A tabela do banco de horas ainda não existe no banco de dados." : msgSupabase(e)); }
+    finally { setSalvando(false); }
+  }
+  async function apagar(m) {
+    try { await sbRequest(`banco_horas?id=eq.${m.id}`, session, { method: "DELETE" }); setExcluir(null); setVersao((v) => v + 1); }
+    catch (e) { setErro(msgSupabase(e)); }
+  }
+
+  const th = { ...thS, textAlign: "right" };
+  const td = { ...tdS, textAlign: "right", fontFamily: FONT_MONO, whiteSpace: "nowrap" };
+  return (
+    <div>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, flexWrap: "wrap", marginBottom: 12 }}>
+        <MesPicker mesRef={mesRef} setMesRef={setMesRef} />
+        <div style={{ fontSize: 13 }}>{fimMes ? "Pago a 100% neste mês" : "A pagar a 100% se não compensar até o fim do mês"}: <b style={{ fontFamily: FONT_MONO }}>{brl(total)}</b></div>
+      </div>
+      <Card style={{ padding: "10px 14px", marginBottom: 14, fontSize: 12, color: MUTED, background: "#FBFAF6" }}>
+        <b style={{ color: TEXT }}>Como funciona:</b> sábado ou domingo trabalhado por <b>menos de 8h24</b> não é pago no dia: as horas entram no banco (aparece no ponto como “→ banco de horas”).
+        Dentro do mês, o saldo pode virar <b>folga</b> ou cobrir <b>saídas antecipadas/atrasos</b> (deixa de descontar). O saldo que sobrar no fim do mês é pago como <b>hora extra 100%</b> no próprio mês — não passa para o mês seguinte.
+        Fim de semana com 8h24 ou mais segue a regra da escala (dia normal ou dobro). Feriado é sempre pago em dobro.
+      </Card>
+      <Card style={{ padding: 0, overflowX: "auto" }}>
+        <table style={{ width: "100%", borderCollapse: "collapse", minWidth: 900 }}>
+          <thead><tr style={{ background: BG }}>
+            <th style={thS}>Funcionário</th><th style={th}>Créditos (fds)</th><th style={th}>Folgas</th><th style={th}>Cobriu saídas</th><th style={th}>Saldo</th><th style={th}>A pagar 100%</th><th style={thS}></th>
+          </tr></thead>
+          <tbody>
+            {comMov.length === 0 && <tr><td colSpan={7} style={{ ...tdS, color: MUTED }}>Nenhuma hora no banco em {mesRefExtenso(mesRef)}. Para lançar uma folga ou ajuste, abra o funcionário abaixo.</td></tr>}
+            {[...comMov, ...linhas.filter((l) => !comMov.includes(l))].map((l) => {
+              const ab = aberto === l.f.id;
+              const vazio = !comMov.includes(l);
+              if (vazio && !ab && comMov.length) return null;
+              return (
+                <React.Fragment key={l.f.id}>
+                  <tr style={{ borderTop: `1px solid ${BORDER}`, background: ab ? "#F7F9FC" : "#fff" }}>
+                    <td style={{ ...tdS, fontWeight: 600 }}>{l.f.nome}</td>
+                    <td style={td}>{minHHMM(l.b.credito)}</td>
+                    <td style={td}>{l.b.folgas ? minHHMM(-l.b.folgas) : "—"}</td>
+                    <td style={td}>{l.b.compUsado ? minHHMM(-l.b.compUsado) : "—"}</td>
+                    <td style={{ ...td, fontWeight: 700, color: l.b.saldo > 0 ? NAVY : MUTED }}>{minHHMM(l.b.saldo)}</td>
+                    <td style={{ ...td, fontWeight: 700 }}>{l.b.pagarMin ? brl(l.valorPagar) : "—"}</td>
+                    <td style={{ ...tdS, textAlign: "right" }}><button onClick={() => setAberto(ab ? null : l.f.id)} style={btnGhostSmall}>{ab ? "Fechar" : "Abrir"}</button></td>
+                  </tr>
+                  {ab && (
+                    <tr><td colSpan={7} style={{ padding: "4px 14px 16px", background: "#F7F9FC" }}>
+                      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 16 }}>
+                        <div>
+                          <div style={{ fontSize: 12, fontWeight: 700, color: MUTED, textTransform: "uppercase", margin: "8px 0 6px" }}>Entradas no banco</div>
+                          {l.b.dias.length === 0 && l.ms.filter((m) => m.minutos > 0).length === 0 && <div style={{ fontSize: 12, color: MUTED }}>Nenhuma.</div>}
+                          {l.b.dias.map(({ r, min }) => (
+                            <div key={r.data} style={{ fontSize: 13, padding: "3px 0" }}>{fmtDataBR(r.data)} · {diaSemanaLabel(r.data)} · {r.entrada}–{r.saida2 || r.saida} <b style={{ fontFamily: FONT_MONO, color: OK }}>+{minHHMM(min)}</b></div>
+                          ))}
+                          <div style={{ fontSize: 12, fontWeight: 700, color: MUTED, textTransform: "uppercase", margin: "12px 0 6px" }}>Lançamentos do banco</div>
+                          {l.ms.length === 0 && <div style={{ fontSize: 12, color: MUTED }}>Nenhum.</div>}
+                          {l.ms.map((m) => (
+                            <div key={m.id} style={{ fontSize: 13, padding: "3px 0", display: "flex", gap: 8, alignItems: "center" }}>
+                              <span>{fmtDataBR(m.data)} · {TIPOS_BANCO[m.tipo]?.label || m.tipo}{m.obs ? ` · ${m.obs}` : ""}</span>
+                              <b style={{ fontFamily: FONT_MONO, color: m.minutos > 0 ? OK : DANGER }}>{m.minutos > 0 ? "+" : ""}{minHHMM(m.minutos)}</b>
+                              {excluir === m.id
+                                ? <span style={{ fontSize: 12 }}>Excluir? <button onClick={() => apagar(m)} style={{ ...btnDangerSmall, padding: "2px 7px" }}>Sim</button> <button onClick={() => setExcluir(null)} style={{ ...btnGhostSmall, padding: "2px 7px" }}>Não</button></span>
+                                : <button onClick={() => setExcluir(m.id)} style={{ ...btnDangerSmall, padding: "2px 7px" }}><Trash2 size={11} /></button>}
+                            </div>
+                          ))}
+                          {l.atrasos > 0 && <div style={{ fontSize: 12, color: MUTED, marginTop: 8 }}>Saídas antecipadas/atrasos no mês (pelo ponto): <b>{decimalToHHMM(l.atrasos)}</b>{l.b.compUsado ? ` · cobertos pelo banco: ${minHHMM(l.b.compUsado)}` : ""}</div>}
+                        </div>
+                        <div>
+                          <div style={{ fontSize: 12, fontWeight: 700, color: MUTED, textTransform: "uppercase", margin: "8px 0 6px" }}>Usar o banco / ajustar</div>
+                          <div style={{ display: "grid", gap: 8 }}>
+                            <select style={selStyle} value={mov.tipo} onChange={(e) => setMov({ ...mov, tipo: e.target.value, horas: e.target.value === "folga" ? "8:24" : mov.horas === "8:24" ? "" : mov.horas })}>
+                              {Object.entries(TIPOS_BANCO).map(([k, t]) => <option key={k} value={k}>{t.label}</option>)}
+                            </select>
+                            <div style={{ display: "flex", gap: 8 }}>
+                              <input type="date" style={{ ...inputStyle, flex: 1 }} value={mov.data} min={`${mesRef}-01`} onChange={(e) => setMov({ ...mov, data: e.target.value })} />
+                              <input style={{ ...inputStyle, width: 90, fontFamily: FONT_MONO }} value={mov.horas} placeholder="h:mm" onChange={(e) => setMov({ ...mov, horas: e.target.value })} title="Horas (ex.: 8:24 = um dia)" />
+                            </div>
+                            <input style={inputStyle} value={mov.obs} placeholder="Observação (opcional)" onChange={(e) => setMov({ ...mov, obs: e.target.value })} />
+                            <button onClick={() => salvarMov(l)} disabled={salvando} style={btnPrimary}>{salvando ? "Salvando..." : "Lançar"}</button>
+                            <div style={{ fontSize: 11, color: MUTED }}>Saldo disponível: <b>{minHHMM(l.b.saldo)}</b>. Folga de um dia inteiro = 8:24. “Cobre saída antecipada” tira o desconto do ponto nas horas informadas.</div>
+                          </div>
+                        </div>
+                      </div>
+                    </td></tr>
+                  )}
+                </React.Fragment>
+              );
+            })}
+          </tbody>
+        </table>
+        {comMov.length > 0 && (
+          <div style={{ padding: "10px 14px", display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", fontSize: 13 }}>
+            <span style={{ color: MUTED }}>Lançar para outro funcionário:</span>
+            <select style={{ ...selStyle, width: "auto" }} value="" onChange={(e) => e.target.value && setAberto(Number(e.target.value))}>
+              <option value="">— escolha —</option>
+              {linhas.filter((l) => !comMov.includes(l)).map((l) => <option key={l.f.id} value={l.f.id}>{l.f.nome}</option>)}
+            </select>
+          </div>
+        )}
+        {comMov.length === 0 && (
+          <div style={{ padding: "10px 14px", display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", fontSize: 13 }}>
+            <span style={{ color: MUTED }}>Funcionário:</span>
+            <select style={{ ...selStyle, width: "auto" }} value={aberto || ""} onChange={(e) => setAberto(e.target.value ? Number(e.target.value) : null)}>
+              <option value="">— escolha —</option>
+              {linhas.map((l) => <option key={l.f.id} value={l.f.id}>{l.f.nome}</option>)}
+            </select>
+          </div>
+        )}
+      </Card>
+    </div>
+  );
+}
+
+function FeriasProgramadasView({ session, setErro }) {
+  const [funcs, setFuncs] = useState([]);
+  const [lista, setLista] = useState([]);
+  const [lancadas, setLancadas] = useState(new Set()); // "funcId|inicio" já lançadas no ponto
+  const [carregando, setCarregando] = useState(true);
+  const vazio = { id: null, funcionario_id: "", inicio: "", dias: "30", obs: "" };
+  const [form, setForm] = useState(vazio);
+  const [salvando, setSalvando] = useState(false);
+  const [excluir, setExcluir] = useState(null);
+  const [verPassadas, setVerPassadas] = useState(false);
+  const meuNome = useMeuNome(session);
+  const hoje = diaISO(new Date());
+
+  async function carregar() {
+    setCarregando(true);
+    try {
+      const [fs, fp, ls] = await Promise.all([
+        sbRequest("funcionarios?select=id,nome,admissao,ativo&order=nome.asc", session),
+        sbRequest("ferias_programadas?select=*&order=inicio.asc", session),
+        sbRequest(`lancamentos?select=funcionario_id,afastamentos&mes_referencia=gte.${mesesAntes(hoje, 14)}`, session).catch(() => []),
+      ]);
+      setFuncs(fs || []); setLista(fp || []);
+      const s = new Set();
+      (ls || []).forEach((l) => (Array.isArray(l.afastamentos) ? l.afastamentos : []).forEach((a) => { if (a.tipo === "ferias") s.add(`${l.funcionario_id}|${a.inicio}`); }));
+      setLancadas(s);
+    } catch (e) { setErro(/ferias_programadas/.test(e.message) ? "A tabela de férias ainda não existe no banco." : msgSupabase(e)); }
+    finally { setCarregando(false); }
+  }
+  useEffect(() => { carregar(); }, []); // eslint-disable-line
+
+  const nomeDe = (id) => funcs.find((f) => String(f.id) === String(id))?.nome || "—";
+  const fimDe = (f) => somaDias(f.inicio, Number(f.dias) - 1);
+  async function salvar() {
+    const dias = Math.round(Number(String(form.dias).replace(",", ".")) || 0);
+    if (!form.funcionario_id) { setErro("Escolha o funcionário."); return; }
+    if (!form.inicio) { setErro("Informe o primeiro dia de férias."); return; }
+    if (dias < 1 || dias > 60) { setErro("Informe a quantidade de dias (1 a 60)."); return; }
+    // não deixa sobrepor férias do mesmo funcionário
+    const ini = form.inicio, fim = somaDias(ini, dias - 1);
+    const choque = lista.find((x) => x.id !== form.id && String(x.funcionario_id) === String(form.funcionario_id) && x.inicio <= fim && fimDe(x) >= ini);
+    if (choque) { setErro(`Já há férias programadas para ${nomeDe(form.funcionario_id)} de ${fmtDataBR(choque.inicio)} a ${fmtDataBR(fimDe(choque))}.`); return; }
+    setSalvando(true); setErro("");
+    try {
+      const body = { funcionario_id: Number(form.funcionario_id), inicio: ini, dias, obs: form.obs.trim() || null };
+      if (form.id) await sbRequest(`ferias_programadas?id=eq.${form.id}`, session, { method: "PATCH", body });
+      else await sbRequest("ferias_programadas", session, { method: "POST", body: { ...body, criado_por_nome: meuNome || null } });
+      setForm(vazio); await carregar();
+    } catch (e) { setErro(msgSupabase(e)); } finally { setSalvando(false); }
+  }
+  async function apagar(f) {
+    try { await sbRequest(`ferias_programadas?id=eq.${f.id}`, session, { method: "DELETE" }); setExcluir(null); await carregar(); }
+    catch (e) { setErro(msgSupabase(e)); }
+  }
+
+  const ativos = funcs.filter((f) => f.ativo !== false);
+  const proximas = lista.filter((f) => fimDe(f) >= hoje);
+  const passadas = lista.filter((f) => fimDe(f) < hoje).reverse();
+  const RED = "#C62828";
+
+  function linha(f) {
+    const fim = fimDe(f);
+    const agora = f.inicio <= hoje && fim >= hoje;
+    const falta = Math.round((new Date(`${f.inicio}T12:00:00`) - new Date(`${hoje}T12:00:00`)) / 86400000);
+    const noPonto = lancadas.has(`${f.funcionario_id}|${f.inicio}`);
+    const mesChegou = f.inicio.slice(0, 7) <= hoje.slice(0, 7);
+    return (
+      <tr key={f.id} style={{ borderTop: `1px solid ${BORDER}`, background: agora ? "#FDECEC" : "#fff" }}>
+        <td style={{ ...tdS, fontWeight: 700, color: agora ? RED : TEXT }}>{nomeDe(f.funcionario_id)}{f.obs && <div style={{ fontSize: 11, color: MUTED, fontWeight: 400 }}>{f.obs}</div>}</td>
+        <td style={tdS}>{fmtDataBR(f.inicio)}</td>
+        <td style={tdS}>{fmtDataBR(fim)}</td>
+        <td style={{ ...tdS, fontWeight: 600 }}>{fmtDataBR(somaDias(fim, 1))}</td>
+        <td style={tdS}>{f.dias}</td>
+        <td style={{ ...tdS, fontSize: 12 }}>
+          <div style={{ color: agora ? RED : fim < hoje ? MUTED : NAVY, fontWeight: 700 }}>{agora ? "De férias agora" : fim < hoje ? "Concluída" : falta === 1 ? "Sai amanhã" : `Sai em ${falta} dias`}</div>
+          <div style={{ color: noPonto ? OK : mesChegou ? DANGER : MUTED }}>{noPonto ? "✓ lançada no ponto" : mesChegou ? "⚠ falta lançar no ponto" : "lançar no ponto no mês"}</div>
+        </td>
+        <td style={{ ...tdS, whiteSpace: "nowrap" }}>
+          {excluir === f.id ? (
+            <span style={{ fontSize: 12 }}>Excluir? <button onClick={() => apagar(f)} style={{ ...btnDangerSmall, padding: "4px 8px" }}>Sim</button> <button onClick={() => setExcluir(null)} style={{ ...btnGhostSmall, padding: "4px 8px" }}>Não</button></span>
+          ) : (
+            <>
+              <button onClick={() => setForm({ id: f.id, funcionario_id: String(f.funcionario_id), inicio: f.inicio, dias: String(f.dias), obs: f.obs || "" })} style={btnGhostSmall}>Editar</button>{" "}
+              <button onClick={() => setExcluir(f.id)} style={btnDangerSmall}><Trash2 size={12} /></button>
+            </>
+          )}
+        </td>
+      </tr>
+    );
+  }
+  const cab = <thead><tr style={{ background: BG }}><th style={thS}>Funcionário</th><th style={thS}>Sai</th><th style={thS}>Último dia</th><th style={thS}>Volta</th><th style={thS}>Dias</th><th style={thS}>Situação</th><th style={thS}></th></tr></thead>;
+  const fimForm = form.inicio && Number(form.dias) > 0 ? somaDias(form.inicio, Number(form.dias) - 1) : "";
+
+  return (
+    <div>
+      <Card style={{ marginBottom: 16 }}>
+        <div style={{ fontWeight: 700, color: NAVY, fontSize: 15, marginBottom: 10 }}>{form.id ? "Editar férias" : "Programar férias"}</div>
+        <div style={{ display: "grid", gridTemplateColumns: "minmax(220px, 2fr) 160px 90px minmax(200px, 2fr) auto", gap: 10, alignItems: "end" }}>
+          <Field label="Funcionário">
+            <select style={selStyle} value={form.funcionario_id} onChange={(e) => setForm({ ...form, funcionario_id: e.target.value })}>
+              <option value="">— escolha —</option>
+              {ativos.map((f) => <option key={f.id} value={f.id}>{f.nome}</option>)}
+            </select>
+          </Field>
+          <Field label="1º dia de férias"><input type="date" style={inputStyle} value={form.inicio} onChange={(e) => setForm({ ...form, inicio: e.target.value })} /></Field>
+          <Field label="Dias"><input style={inputStyle} inputMode="numeric" value={form.dias} onChange={(e) => setForm({ ...form, dias: e.target.value.replace(/[^0-9]/g, "") })} /></Field>
+          <Field label="Observação (opcional)"><input style={inputStyle} value={form.obs} placeholder="Ex.: 1º período, férias coletivas" onChange={(e) => setForm({ ...form, obs: e.target.value })} /></Field>
+          <div style={{ display: "flex", gap: 6 }}>
+            <button onClick={salvar} disabled={salvando} style={btnPrimary}>{salvando ? "Salvando..." : form.id ? "Salvar" : "Programar"}</button>
+            {form.id && <button onClick={() => setForm(vazio)} style={btnGhostSmall}>Cancelar</button>}
+          </div>
+        </div>
+        {fimForm && <div style={{ fontSize: 12, color: MUTED, marginTop: 8 }}>Último dia de férias: <b>{fmtDataBR(fimForm)}</b> · volta ao trabalho: <b>{fmtDataBR(somaDias(fimForm, 1))}</b></div>}
+        <div style={{ fontSize: 12, color: MUTED, marginTop: 6 }}>As férias programadas aparecem na <b>Logística</b> (agenda e aba Férias e folgas). No mês das férias, o ponto do funcionário mostra um botão para lançar.</div>
+      </Card>
+
+      <Card style={{ padding: 0, overflowX: "auto", marginBottom: 16 }}>
+        <div style={{ padding: "12px 14px", fontWeight: 700, color: NAVY, fontSize: 15 }}>Férias programadas ({proximas.length})</div>
+        {carregando ? <div style={{ padding: 14, color: MUTED }}>Carregando...</div>
+          : proximas.length === 0 ? <div style={{ padding: "0 14px 14px", color: MUTED, fontSize: 13 }}>Nenhuma férias programada daqui para frente.</div>
+          : <table style={{ width: "100%", borderCollapse: "collapse", minWidth: 820 }}>{cab}<tbody>{proximas.map(linha)}</tbody></table>}
+      </Card>
+
+      {passadas.length > 0 && (
+        <Card style={{ padding: 0, overflowX: "auto" }}>
+          <div onClick={() => setVerPassadas(!verPassadas)} style={{ padding: "12px 14px", fontWeight: 700, color: NAVY, fontSize: 15, cursor: "pointer" }}>{verPassadas ? "▾" : "▸"} Férias já concluídas ({passadas.length})</div>
+          {verPassadas && <table style={{ width: "100%", borderCollapse: "collapse", minWidth: 820 }}>{cab}<tbody>{passadas.map(linha)}</tbody></table>}
+        </Card>
       )}
     </div>
   );
@@ -1647,6 +1999,15 @@ function LancamentosView({ funcionarios, cargos, lancamentos, setLancamentos, me
   const blankFaltas = { funcionarioId: selId, mes: mesRef, faltasDias: 0, faltasHoras: 0, dsrDias: 0, atestadoDias: 0, faltasDatas: [], dsrManual: false, folgasDatas: [], folgasObs: {}, afastamentos: [], atrasosManual: false };
   const [novaFalta, setNovaFalta] = useState("");
   const [novoAfast, setNovoAfast] = useState({ tipo: "atestado", inicio: "", dias: "1", obs: "" });
+  const bancoMovs = useBancoMovs(session, mesRef, selId || -1, 0);
+  // férias programadas pelo RH que começam neste mês (botão para lançar no ponto)
+  const [feriasProg, setFeriasProg] = useState([]);
+  useEffect(() => {
+    if (!selId) { setFeriasProg([]); return; }
+    const { inicio, fimExclusivo } = mesRange(mesRef);
+    sbRequest(`ferias_programadas?select=*&funcionario_id=eq.${selId}&inicio=gte.${inicio}&inicio=lt.${fimExclusivo}&order=inicio.asc`, session)
+      .then((r) => setFeriasProg(r || [])).catch(() => setFeriasProg([]));
+  }, [selId, mesRef]); // eslint-disable-line
   const [atrasoTxt, setAtrasoTxt] = useState("");
   const [novaFolga, setNovaFolga] = useState("");
   const [novaFolgaObs, setNovaFolgaObs] = useState("");
@@ -1803,7 +2164,9 @@ function LancamentosView({ funcionarios, cargos, lancamentos, setLancamentos, me
   if (!funcionarios.length) return <div style={{ color: MUTED }}>Cadastre um funcionário primeiro na aba "Funcionários".</div>;
 
   const agregado = agregarMes(registrosMes);
-  const lancParaCalculo = { ...agregado, mes: mesRef, faltasDias: faltasForm.faltasDias, faltasHoras: faltasForm.atrasosManual ? hhmmToDecimal(atrasoTxt) : atrasosEfetivo, dsrDias: faltasForm.dsrDias };
+  const atrasosParaCalculo = faltasForm.atrasosManual ? hhmmToDecimal(atrasoTxt) : atrasosEfetivo;
+  const bancoMes = resumoBancoMes(registrosMes, bancoMovs, atrasosParaCalculo);
+  const lancParaCalculo = aplicarBancoNoLanc({ ...agregado, mes: mesRef, faltasDias: faltasForm.faltasDias, faltasHoras: atrasosParaCalculo, dsrDias: faltasForm.dsrDias }, bancoMes);
   const preview = funcionario ? calcularLancamento(funcionario, cargos, lancParaCalculo) : null;
   const pontoFormSemHorarioFixo = !diaTemHorarioFixo(pontoForm.data, pontoForm.feriado);
 
@@ -1972,7 +2335,7 @@ function LancamentosView({ funcionarios, cargos, lancamentos, setLancamentos, me
                           </td>
                           <td style={{ padding: "6px" }}>
                             {tags.length === 0 ? <span style={{ color: MUTED }}>só horas normais</span> : tags.map(([k, v]) => (
-                              <span key={k} style={{ marginRight: 8, color: BAR_COLORS[k] || MUTED }}>{CAMPOS_LANC.find((c2) => c2.key === k)?.label.replace("H. Extras ", "").replace("Adic. ", "") || k}: {decimalToHHMM(v)}</span>
+                              <span key={k} style={{ marginRight: 8, color: BAR_COLORS[k] || MUTED }}>{k === "banco" ? "→ banco de horas" : CAMPOS_LANC.find((c2) => c2.key === k)?.label.replace("H. Extras ", "").replace("Adic. ", "") || k}: {decimalToHHMM(v)}</span>
                             ))}
                           </td>
                           <td style={{ padding: "6px", textAlign: "right" }}>
@@ -2049,6 +2412,12 @@ function LancamentosView({ funcionarios, cargos, lancamentos, setLancamentos, me
                 {legadoAtestado && <div style={{ fontSize: 11, color: MUTED, marginTop: 4 }}>Lançado antes sem data. Ao lançar o atestado com data abaixo, passa a ser calculado.</div>}
               </Field>
               <div style={{ gridColumn: "1 / -1", borderTop: `1px dashed ${BORDER}`, paddingTop: 12 }}>
+                {feriasProg.filter((p) => !(faltasForm.afastamentos || []).some((x) => x.tipo === "ferias" && x.inicio === p.inicio)).map((p) => (
+                  <div key={p.id} style={{ background: "#E8F4EE", border: "1px solid #B9DCC8", borderRadius: 8, padding: "8px 12px", marginBottom: 10, display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, flexWrap: "wrap", fontSize: 13 }}>
+                    <span>📅 <b>Férias programadas pelo RH:</b> {fmtDiaMes(p.inicio)} a {fmtDiaMes(diasDoAfastamento(p).slice(-1)[0])} ({p.dias} dias){p.obs ? ` · ${p.obs}` : ""}</span>
+                    <button type="button" style={btnGhostSmall} onClick={() => setFaltasForm((f) => ({ ...f, afastamentos: [...(f.afastamentos || []), { id: crypto.randomUUID(), tipo: "ferias", inicio: p.inicio, dias: p.dias, obs: (p.obs || "").trim() }] }))}><Plus size={13} /> Lançar no ponto</button>
+                  </div>
+                ))}
                 <Field label="Atestado, férias ou licença — data de início e quantidade de dias">
                   <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
                     <select style={selStyle} value={novoAfast.tipo} onChange={(e) => setNovoAfast({ ...novoAfast, tipo: e.target.value })}>
@@ -2148,6 +2517,11 @@ function LancamentosView({ funcionarios, cargos, lancamentos, setLancamentos, me
                 <span style={{ fontFamily: FONT_MONO }}>{brl(preview.totalValorExcedentes)}</span>
               </div>
             )}
+            {(bancoMes.credito > 0 || bancoMes.usado > 0) && (
+              <div style={{ fontSize: 12, marginTop: 8, padding: "6px 8px", borderRadius: 6, background: "rgba(255,255,255,0.08)" }}>
+                <b>Banco de horas:</b> crédito {minHHMM(bancoMes.credito)}{bancoMes.folgas ? ` · folgas ${minHHMM(bancoMes.folgas)}` : ""}{bancoMes.compUsado ? ` · cobriu saídas ${minHHMM(bancoMes.compUsado)}` : ""} · saldo <b>{minHHMM(bancoMes.saldo)}</b>{bancoMes.pagarMin ? " → entra como 100% abaixo" : ""}
+              </div>
+            )}
             {preview.totalDescontos > 0 && (
               <div style={{ display: "flex", justifyContent: "space-between", fontSize: 13, color: "#FF9DA8", marginTop: 6 }}>
                 <span>Descontos (faltas/DSR)</span><span style={{ fontFamily: FONT_MONO }}>- {brl(preview.totalDescontos)}</span>
@@ -2168,6 +2542,7 @@ function LancamentosView({ funcionarios, cargos, lancamentos, setLancamentos, me
 // =========================================================
 function RelatoriosView({ funcionarios, cargos, lancamentos, mesRef, setMesRef, session, setErro }) {
   const [registrosSemanas, setRegistrosSemanas] = useState([]);
+  const bancoMovsRel = useBancoMovs(session, mesRef, null, 0);
   // semanas inteiras (escala 5x2) → marca descanso trabalhado → fica só o mês
   const registrosMes = useMemo(() => {
     const out = [];
@@ -2198,11 +2573,12 @@ function RelatoriosView({ funcionarios, cargos, lancamentos, mesRef, setMesRef, 
     const agregado = agregarMes(registrosFunc);
     const afasts = afastamentosNoMes(lancamentos, f.id, mesRef, null);
     const atrasos = lancFaltas.atrasosManual ? (lancFaltas.faltasHoras || 0) : calcularAtrasosMes(registrosFunc, diasSemAtraso(lancFaltas, afasts)).horas;
-    const lanc = { ...agregado, mes: mesRef, faltasDias: lancFaltas.faltasDias || 0, faltasHoras: atrasos, dsrDias: lancFaltas.dsrDias || 0 };
+    const banco = resumoBancoMes(registrosFunc, bancoMovsRel.filter((m) => String(m.funcionario_id) === String(f.id)), atrasos);
+    const lanc = aplicarBancoNoLanc({ ...agregado, mes: mesRef, faltasDias: lancFaltas.faltasDias || 0, faltasHoras: atrasos, dsrDias: lancFaltas.dsrDias || 0 }, banco);
     const calc = calcularLancamento(f, cargos, lanc);
     const cargo = cargos.find((c) => c.id === f.cargoId);
-    return { f, cargo, lanc, calc, horasNormais: agregado.normal };
-  }), [funcionarios, cargos, lancamentos, registrosMes, mesRef]);
+    return { f, cargo, lanc, calc, horasNormais: agregado.normal, banco };
+  }), [funcionarios, cargos, lancamentos, registrosMes, mesRef, bancoMovsRel]);
 
   const rows = useMemo(
     () => (funcSelId === "todos" ? rowsTodas : rowsTodas.filter((r) => String(r.f.id) === String(funcSelId))),
@@ -2470,7 +2846,7 @@ function RelatoriosView({ funcionarios, cargos, lancamentos, mesRef, setMesRef, 
                         </td>
                         <td style={{ padding: "10px 14px" }}>
                           {tags.length === 0 ? <span style={{ color: MUTED }}>só horas normais ({decimalToHHMM(c.normal)})</span> : tags.map(([k, v]) => (
-                            <div key={k} style={{ color: BAR_COLORS[k] || MUTED }}>{CAMPOS_LANC.find((c2) => c2.key === k)?.label || k}: {decimalToHHMM(v)}</div>
+                            <div key={k} style={{ color: BAR_COLORS[k] || MUTED }}>{k === "banco" ? "→ Banco de horas" : CAMPOS_LANC.find((c2) => c2.key === k)?.label || k}: {decimalToHHMM(v)}</div>
                           ))}
                         </td>
                         <td style={{ padding: "10px 14px", fontFamily: FONT_MONO, fontWeight: 600, color: GOLD }}>{brl(valorDia)}</td>
@@ -2608,7 +2984,7 @@ function ConsultaView({ funcionarios, cargos, lancamentos, session, setErro }) {
                       </td>
                       <td style={{ padding: "10px 14px" }}>
                         {tags.length === 0 ? <span style={{ color: MUTED }}>só horas normais ({decimalToHHMM(c.normal)})</span> : tags.map(([k, v]) => (
-                          <div key={k} style={{ color: BAR_COLORS[k] || MUTED }}>{CAMPOS_LANC.find((c2) => c2.key === k)?.label || k}: {decimalToHHMM(v)}</div>
+                          <div key={k} style={{ color: BAR_COLORS[k] || MUTED }}>{k === "banco" ? "→ Banco de horas" : CAMPOS_LANC.find((c2) => c2.key === k)?.label || k}: {decimalToHHMM(v)}</div>
                         ))}
                       </td>
                       <td style={{ padding: "10px 14px", fontFamily: FONT_MONO, fontWeight: 600, color: GOLD }}>{brl(valorDia)}</td>
@@ -10467,8 +10843,9 @@ function useAusencias(session, ini, fim, semAgenda) {
       // afastamento lançado em meses anteriores pode entrar no período (férias que viram o mês)
       sbRequest(`lancamentos?select=funcionario_id,mes_referencia,afastamentos,folgas_datas,folgas_obs&mes_referencia=gte.${mesesAntes(ini, 3)}&mes_referencia=lte.${fim.slice(0, 7)}`, session).catch(() => []),
       sbRequest(`escala_revezamento?select=funcionario_id,data,tipo&tipo=eq.F&data=gte.${ini}&data=lte.${fim}`, session).catch(() => []),
+      sbRequest(`ferias_programadas?select=funcionario_id,inicio,dias,obs&inicio=lte.${fim}&inicio=gte.${somaDias(ini, -62)}`, session).catch(() => []),
       semAgenda ? Promise.resolve([]) : sbRequest(`agenda_dias?select=data,folga&data=gte.${ini}&data=lte.${fim}`, session).catch(() => []),
-    ]).then(([fs, ls, esc, ag]) => {
+    ]).then(([fs, ls, esc, fp, ag]) => {
       if (!vivo) return;
       const nomePor = Object.fromEntries((fs || []).map((f) => [String(f.id), f.nome]));
       const porNome = {};
@@ -10479,11 +10856,21 @@ function useAusencias(session, ini, fim, semAgenda) {
       };
       const afastamentos = [];
       const vistos = new Set();
+      // férias programadas pelo RH (a mesma férias lançada depois no ponto não duplica)
+      (fp || []).forEach((p) => {
+        const nome = nomePor[String(p.funcionario_id)];
+        if (!nome) return;
+        vistos.add(`${p.funcionario_id}|${p.inicio}|ferias`);
+        const ds = diasDoAfastamento({ inicio: p.inicio, dias: p.dias });
+        if (!ds.length) return;
+        afastamentos.push({ nome, tipo: "ferias", inicio: ds[0], fim: ds[ds.length - 1], dias: ds.length, obs: p.obs || "" });
+        ds.forEach((d) => marca(nome, d, "ferias", p.obs));
+      });
       (ls || []).forEach((l) => {
         const nome = nomePor[String(l.funcionario_id)];
         if (!nome) return;
         (Array.isArray(l.afastamentos) ? l.afastamentos : []).forEach((a) => {
-          const chave = a.id || `${l.funcionario_id}|${a.inicio}|${a.tipo}`;
+          const chave = `${l.funcionario_id}|${a.inicio}|${a.tipo}`;
           if (vistos.has(chave)) return; vistos.add(chave);
           const ds = diasDoAfastamento(a);
           if (!ds.length) return;
@@ -10592,7 +10979,7 @@ function FeriasFolgasLogistica({ session }) {
             })}</tbody>
           </table>
         )}
-        <div style={{ padding: "10px 14px", fontSize: 12, color: MUTED }}>Férias, atestados e licenças vêm do lançamento do ponto (RH). Folgas vêm do ponto, da escala 5x2 e do campo “Folga” da agenda.</div>
+        <div style={{ padding: "10px 14px", fontSize: 12, color: MUTED }}>Férias vêm da programação do RH (RH › Férias) e do ponto; atestados e licenças, do ponto. Folgas são marcadas no campo “Folga” da agenda (e também vêm do ponto e da escala 5x2).</div>
       </Card>
     </div>
   );
