@@ -5723,6 +5723,15 @@ function FaturamentoFinanceiroView({ session, setErro }) {
     finally { setSalvando(false); }
   }
 
+  const [confExcluirFat, setConfExcluirFat] = useState(false);
+  async function excluirFaturamento(id) {
+    setSalvando(true); setErro("");
+    try {
+      await sbRequest(`faturamento?id=eq.${id}`, session, { method: "DELETE" });
+      setEditReceb(null); setConfExcluirFat(false); carregar();
+    } catch (e) { setErro(msgSupabase(e)); }
+    finally { setSalvando(false); }
+  }
   async function salvarReceb() {
     setSalvando(true); setErro("");
     try {
@@ -6017,6 +6026,11 @@ function FaturamentoFinanceiroView({ session, setErro }) {
                           </Field>
                           <button onClick={salvarReceb} disabled={salvando} style={btnPrimary}>{salvando ? "Salvando..." : "Salvar"}</button>
                           <span style={{ fontSize: 12, color: MUTED }}>Deixe o recebimento em branco enquanto o dinheiro não entrou.</span>
+                          <span style={{ marginLeft: "auto" }}>
+                            {confExcluirFat
+                              ? <span style={{ fontSize: 12 }}>Excluir este faturamento (ex.: lançado em duplicidade)? <button onClick={() => excluirFaturamento(editReceb.id)} disabled={salvando} style={btnDangerSmall}>Sim, excluir</button> <button onClick={() => setConfExcluirFat(false)} style={btnGhostSmall}>Não</button></span>
+                              : <button onClick={() => setConfExcluirFat(true)} style={btnDangerSmall}><Trash2 size={12} /> Excluir faturamento</button>}
+                          </span>
                         </div>
                       </td>
                     </tr>
@@ -11872,6 +11886,8 @@ function ConferenciaReceberView({ session, setErro }) {
     setObsAberta(null); setObsTxt("");
   });
   const desfazerConferido = (fid) => acao("d" + fid, () => sbRequest(`conferencia_fin?faturamento_id=eq.${fid}`, session, { method: "DELETE" }));
+  const [excluirFat, setExcluirFat] = useState(null);
+  const excluirFaturamento = (fid) => acao("x" + fid, async () => { await sbRequest(`faturamento?id=eq.${fid}`, session, { method: "DELETE" }); setExcluirFat(null); });
 
   // ---- cruzamento
   const nums = (t) => new Set((String(t || "").match(/\d+/g) || []).map((d) => d.replace(/^0+/, "")).filter((d) => d && d.length <= 4 && !/^2[5-7]$/.test(d)));
@@ -12011,7 +12027,13 @@ function ConferenciaReceberView({ session, setErro }) {
         <table style={tabela}>{cab(<th style={thS}>O que fazer</th>)}<tbody>
           {duplicados.flatMap((g) => g.map((f, i) => (
             <tr key={f.id} style={{ borderTop: `1px solid ${i ? BG : BORDER}` }}>{linhaFat(f)}
-              <td style={tdS}>{confPor[f.id] ? pill("conferido", OK, "#E8F4EE") : <>{i === 0 && <div style={{ fontSize: 11, color: MUTED, marginBottom: 4 }}>Se estiver duplicado, exclua um no Faturamento. Se for correto, marque como conferido.</div>}{blocoConferir(f)}</>}</td>
+              <td style={tdS}>{confPor[f.id] ? pill("conferido", OK, "#E8F4EE") : <>{i === 0 && <div style={{ fontSize: 11, color: MUTED, marginBottom: 4 }}>Se estiver duplicado, exclua um deles. Se estiver correto, marque como conferido.</div>}
+                <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                  {blocoConferir(f)}
+                  {excluirFat === f.id
+                    ? <span style={{ fontSize: 12 }}>Excluir este? <button onClick={() => excluirFaturamento(f.id)} disabled={!!ocupado} style={btnDangerSmall}>Sim</button> <button onClick={() => setExcluirFat(null)} style={btnGhostSmall}>Não</button></span>
+                    : <button onClick={() => setExcluirFat(f.id)} style={btnDangerSmall}><Trash2 size={12} /> Excluir</button>}
+                </div></>}</td>
             </tr>
           )))}
         </tbody></table>)}
