@@ -11585,8 +11585,16 @@ function AgendaLogistica({ session, setErro, lista, nomesEquipe, onAbrirOS }) {
         )}
         {conflitos.length > 0 && <div style={{ background: "#FDECEC", color: DANGER, borderRadius: 6, padding: "6px 10px", fontSize: 12, marginBottom: 8 }}>⚠ Escalado(s) mas de folga/férias: <b>{conflitos.join(", ")}</b></div>}
         {ausentes.length > 0 && (
-          <div style={{ fontSize: compacto ? 11 : 12, color: "#C62828", marginTop: 4, marginBottom: compacto ? 0 : 6, fontWeight: 600 }}>
-            🔴 Fora: {ausentes.map((x, k) => <span key={x.nome}>{k ? ", " : ""}{compacto ? nomeAusente(x.nome) : x.nome} <span style={{ fontWeight: 400 }}>({TIPOS_AUSENCIA[x.tipo].label.toLowerCase()})</span></span>)}
+          <div style={{ marginTop: 4, marginBottom: compacto ? 0 : 6 }}>
+            {[["ferias", "🔴", "Férias"], ["folga", "🟢", "Folga"], ["atestado", "🟣", "Atestado"], ["licenca", "🟤", "Licença"]].map(([tipo, bola, rot]) => {
+              const qs = ausentes.filter((x) => x.tipo === tipo);
+              if (!qs.length) return null;
+              return (
+                <div key={tipo} style={{ fontSize: compacto ? 11 : 12, color: TIPOS_AUSENCIA[tipo].cor, fontWeight: 600, lineHeight: 1.45 }}>
+                  {bola} {rot}: <span style={{ fontWeight: 500 }}>{qs.map((x) => (compacto ? nomeAusente(x.nome) : x.nome)).join(", ")}</span>
+                </div>
+              );
+            })}
           </div>
         )}
 
