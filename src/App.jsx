@@ -10861,10 +10861,10 @@ const tarefaVazia = (data) => ({ data, hora: "", tipo: "montagem", descricao: ""
 // (ponto, escala 5x2 e folga marcada na agenda). Resultado: { nome: { "AAAA-MM-DD": { tipo, obs } } }
 // ---------------------------------------------------------
 const TIPOS_AUSENCIA = {
-  ferias: { label: "Férias", sigla: "FÉR", prio: 4 },
-  licenca: { label: "Licença", sigla: "LIC", prio: 3 },
-  atestado: { label: "Atestado", sigla: "AT", prio: 3 },
-  folga: { label: "Folga", sigla: "FOL", prio: 1 },
+  ferias: { label: "Férias", sigla: "FÉR", prio: 4, cor: "#C62828" },
+  licenca: { label: "Licença", sigla: "LIC", prio: 3, cor: "#9A6B12" },
+  atestado: { label: "Atestado", sigla: "AT", prio: 3, cor: "#7A5C99" },
+  folga: { label: "Folga", sigla: "FOL", prio: 1, cor: "#2E7D5B" },
 };
 const mesesAntes = (iso, n) => { const d = new Date(`${iso.slice(0, 7)}-01T12:00:00`); d.setMonth(d.getMonth() - n); return d.toISOString().slice(0, 7); };
 function useAusencias(session, ini, fim, semAgenda) {
@@ -10949,7 +10949,7 @@ function FeriasFolgasLogistica({ session }) {
         {ausentesHoje.length === 0
           ? <div style={{ fontSize: 13, color: OK }}>Ninguém de férias ou de folga hoje.</div>
           : <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>{ausentesHoje.map((a) => (
-              <span key={a.nome} style={{ background: "#FDECEC", color: RED, border: `1px solid #F3B9B9`, borderRadius: 999, padding: "3px 10px", fontSize: 13, fontWeight: 700 }}>{a.nome} · {TIPOS_AUSENCIA[a.tipo].label.toLowerCase()}</span>
+              <span key={a.nome} style={{ background: "#fff", color: TIPOS_AUSENCIA[a.tipo].cor, border: `1px solid ${TIPOS_AUSENCIA[a.tipo].cor}`, borderRadius: 999, padding: "3px 10px", fontSize: 13, fontWeight: 700 }}>{a.nome} · {TIPOS_AUSENCIA[a.tipo].label.toLowerCase()}</span>
             ))}</div>}
       </Card>
 
@@ -10985,7 +10985,7 @@ function FeriasFolgasLogistica({ session }) {
             <button onClick={() => mudaMes(1)} style={btnGhostSmall}>›</button>
           </div>
           <div style={{ display: "flex", gap: 12, fontSize: 12, color: MUTED, alignItems: "center", flexWrap: "wrap" }}>
-            {Object.entries(TIPOS_AUSENCIA).map(([k, t]) => <span key={k}><span style={{ display: "inline-block", background: RED, color: "#fff", borderRadius: 3, padding: "0 4px", fontSize: 9, fontWeight: 700 }}>{t.sigla}</span> {t.label}</span>)}
+            {Object.entries(TIPOS_AUSENCIA).map(([k, t]) => <span key={k}><span style={{ display: "inline-block", background: t.cor, color: "#fff", borderRadius: 3, padding: "0 4px", fontSize: 9, fontWeight: 700 }}>{t.sigla}</span> {t.label}</span>)}
             <span><span style={{ display: "inline-block", width: 12, height: 12, background: "#EEF0F3", borderRadius: 2, verticalAlign: "middle" }} /> sáb/dom</span>
           </div>
         </div>
@@ -11002,10 +11002,10 @@ function FeriasFolgasLogistica({ session }) {
               const qtd = Object.keys(m).length;
               return (
                 <tr key={nome} style={{ borderTop: `1px solid ${BORDER}` }}>
-                  <td style={{ padding: "5px 10px", position: "sticky", left: 0, background: "#fff", whiteSpace: "nowrap", fontSize: 12, fontWeight: qtd ? 700 : 400, color: qtd ? RED : TEXT }}>{nomeAusente(nome)}</td>
+                  <td style={{ padding: "5px 10px", position: "sticky", left: 0, background: "#fff", whiteSpace: "nowrap", fontSize: 12, fontWeight: qtd ? 700 : 400, color: Object.values(m).some((x) => x.tipo === "ferias") ? RED : TEXT }}>{nomeAusente(nome)}</td>
                   {dias.map((d) => { const a = m[d]; const wd = new Date(`${d}T12:00:00`).getDay(); const fds = wd === 0 || wd === 6; return (
                     <td key={d} title={a ? `${nome} · ${TIPOS_AUSENCIA[a.tipo].label}${a.obs ? " · " + a.obs : ""} · ${fmtDataBR(d)}` : ""}
-                      style={{ padding: 1, textAlign: "center", background: a ? RED : fds ? "#EEF0F3" : "#fff", color: "#fff", fontSize: 8, fontWeight: 700, borderLeft: `1px solid ${d === hoje ? RED : "#F2F3F5"}` }}>{a ? TIPOS_AUSENCIA[a.tipo].sigla : ""}</td>
+                      style={{ padding: 1, textAlign: "center", background: a ? TIPOS_AUSENCIA[a.tipo].cor : fds ? "#EEF0F3" : "#fff", color: "#fff", fontSize: 8, fontWeight: 700, borderLeft: `1px solid ${d === hoje ? RED : "#F2F3F5"}` }}>{a ? TIPOS_AUSENCIA[a.tipo].sigla : ""}</td>
                   ); })}
                 </tr>
               );
