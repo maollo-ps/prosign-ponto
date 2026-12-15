@@ -10405,7 +10405,7 @@ function LogisticaView({ session, setErro }) {
     <div>
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, flexWrap: "wrap", marginBottom: 16 }}>
         <div style={{ display: "flex", gap: 6 }}>
-          {[["agenda", "Agenda"], ["ferias", "Férias e folgas"], ["lista", "Ordens de serviço"], ["concluidas", `OS concluídas (${concluidas.length})`]].map(([id, lb]) => (
+          {[["agenda", "Agenda"], ["escala", "Escala semanal"], ["ferias", "Férias e folgas"], ["lista", "Ordens de serviço"], ["concluidas", `OS concluídas (${concluidas.length})`]].map(([id, lb]) => (
             <button key={id} onClick={() => setSub(id)} style={{ ...btnGhostSmall, fontWeight: 700, background: sub === id ? NAVY : "#fff", color: sub === id ? "#fff" : TEXT, borderColor: sub === id ? NAVY : BORDER }}>{lb}</button>
           ))}
         </div>
@@ -10432,6 +10432,7 @@ function LogisticaView({ session, setErro }) {
       )}
 
       {!carregando && sub === "ferias" && <FeriasFolgasLogistica session={session} />}
+      {!carregando && sub === "escala" && <EscalaSemanalLogistica session={session} setErro={setErro} lista={lista} />}
 
       {!carregando && sub === "lista" && soPendentes && (
         <div style={{ fontSize: 13, marginBottom: 8 }}>Mostrando só as OS a completar · <button onClick={() => setSoPendentes(false)} style={{ ...btnGhostSmall, padding: "3px 8px" }}>ver todas</button></div>
@@ -10787,6 +10788,7 @@ const TIPOS_TAREFA = [
   { id: "retirada", label: "Retirada / recolher", cor: "#6B2FA0" },
   { id: "carregamento", label: "Carregar caminhão", cor: "#5A5A5A" },
   { id: "tarefa", label: "Tarefa na empresa", cor: "#7A7A7A" },
+  { id: "viagem", label: "Viagem", cor: "#3B6E8F" },
 ];
 const tipoTarefa = (id) => TIPOS_TAREFA.find((t) => t.id === id) || TIPOS_TAREFA[7];
 const somaDias = (iso, n) => { const d = new Date(`${iso}T12:00:00`); d.setDate(d.getDate() + n); return diaISO(d); };
@@ -10821,7 +10823,7 @@ function datasRepeticao(inicio, n, soUteis) {
 }
 const SERVICOS_TERCEIRO = ["Motorista", "Técnico / manutenção de equipamento", "Montador", "Eletricista", "Frete / transporte", "Locação de equipamento", "Segurança", "Limpeza"];
 const faixaHora = (a) => { const h1 = a.hora ? a.hora.slice(0, 5) : ""; const h2 = a.hora_fim ? a.hora_fim.slice(0, 5) : ""; return h1 && h2 ? `${h1}–${h2}` : h1 || (h2 ? `até ${h2}` : ""); };
-const tarefaVazia = (data) => ({ data, hora: "", tipo: "montagem", descricao: "", equipe: [], freelas: 0, veiculo: "", os_id: "", obs: "" });
+const tarefaVazia = (data) => ({ data, hora: "", tipo: "montagem", descricao: "", equipe: [], freelas: 0, veiculo: "", os_id: "", obs: "", campanha: "" });
 
 // ---------------------------------------------------------
 // Ausências para a Logística: férias, atestado, licença (lançados no ponto) e folgas
@@ -10985,6 +10987,205 @@ function FeriasFolgasLogistica({ session }) {
   );
 }
 
+// ---------------------------------------------------------
+// Logística › Escala semanal: equipe × dias (como a planilha de escala), com folgas e conflitos
+// ---------------------------------------------------------
+const PREFIXO_ESCALA = { montagem: "Mont.", desmontagem: "Desm.", evento: "Evento", carregamento: "Carregar", viagem: "Viagem", visita: "Visita", entrega: "Entrega", retirada: "Retirada", tarefa: "" };
+const lugarEscala = (s) => String(s || "").toLowerCase().replace(/^chega junto\s*[—–-]\s*/, "").replace(/tv vit[oó]ria\s*[—–-]?\s*/g, "").replace(/\(.*?\)/g, "").replace(/\s+/g, " ").trim();
+const chaveEquipe = (n) => String(n || "").trim().toUpperCase();
+function EscalaSemanalLogistica({ session, setErro, lista }) {
+  const hoje = diaISO(new Date());
+  const [inicioSemana, setInicioSemana] = useState(() => { try { return localStorage.getItem("psv_escala_ini") || "sexta"; } catch { return "sexta"; } });
+  const recuo = (iso) => { const wd = new Date(`${iso}T12:00:00`).getDay(); const alvo = inicioSemana === "sexta" ? 5 : 1; return somaDias(iso, -((wd - alvo + 7) % 7)); };
+  const [ini, setIni] = useState(() => recuo(hoje));
+  useEffect(() => { setIni((x) => recuo(x)); try { localStorage.setItem("psv_escala_ini", inicioSemana); } catch { /* sem storage */ } }, [inicioSemana]); // eslint-disable-line
+  const fim = somaDias(ini, 6);
+  const dias = Array.from({ length: 7 }, (_, i) => somaDias(ini, i));
+  const [tarefas, setTarefas] = useState([]);
+  const [agDias, setAgDias] = useState({});
+  const [campanha, setCampanha] = useState(() => { try { return localStorage.getItem("psv_escala_camp") || "Verão 2027"; } catch { return "Verão 2027"; } });
+  const aus = useAusencias(session, ini, fim, true);
+
+  useEffect(() => {
+    Promise.all([
+      sbRequest(`agenda_tarefas?select=*&data=gte.${ini}&data=lte.${fim}&order=data.asc,hora.asc.nullsfirst`, session),
+      sbRequest(`agenda_dias?select=*&data=gte.${ini}&data=lte.${fim}`, session).catch(() => []),
+    ]).then(([ts, ds]) => { setTarefas(ts || []); setAgDias(Object.fromEntries((ds || []).map((d) => [d.data, d]))); })
+      .catch((e) => setErro(msgSupabase(e)));
+  }, [ini]); // eslint-disable-line
+  useEffect(() => { try { localStorage.setItem("psv_escala_camp", campanha); } catch { /* sem storage */ } }, [campanha]);
+
+  // atividades da semana: tarefas + etapas das OS (a etapa some se já tem tarefa ligada à OS no mesmo dia)
+  const ativs = [];
+  tarefas.forEach((t) => {
+    const os = lista.find((o) => o.id === t.os_id);
+    ativs.push({ chave: t.id, data: t.data, tipo: t.tipo, descricao: t.descricao, hora: t.hora ? t.hora.slice(0, 5) : "", obs: t.obs || "", equipe: t.equipe || [], freelas: t.freelas || 0, campanha: t.campanha || os?.campanha || "", os });
+  });
+  lista.filter((o) => o.status !== "cancelada").forEach((o) => {
+    [["montagem_inicio", "montagem", o.equipe_montagem], ["evento_inicio", "evento", o.equipe_operacao], ["desmontagem_inicio", "desmontagem", o.equipe_desmontagem]].forEach(([k, tipo, eq]) => {
+      if (!o[k]) return;
+      const d = diaISO(o[k]);
+      if (d < ini || d > fim) return;
+      if (tipo === "evento" && !(eq || []).length) return;
+      if (tarefas.some((t) => t.os_id === o.id && t.data === d)) return;
+      ativs.push({ chave: `${o.id}-${k}`, data: d, tipo, descricao: `${o.evento}${o.local ? ` — ${o.local}` : ""}`, hora: horaDe(o[k]), obs: "", equipe: eq || [], freelas: 0, campanha: o.campanha || "", os: o });
+    });
+  });
+  const campanhas = [...new Set([...ativs.map((a) => a.campanha).filter(Boolean), "Verão 2027"])].sort();
+  const visiveis = ativs.filter((a) => campanha === "todas" || a.campanha === campanha);
+  const ORDEM_TIPO = { carregamento: 0, viagem: 1, montagem: 2, evento: 3, desmontagem: 4 };
+  visiveis.sort((a, b) => a.data.localeCompare(b.data) || (ORDEM_TIPO[a.tipo] ?? 5) - (ORDEM_TIPO[b.tipo] ?? 5) || (a.hora || "99").localeCompare(b.hora || "99"));
+
+  // pessoas: quem aparece nas atividades, folgas da semana e funcionários ausentes
+  const porPessoaDia = {};
+  const add = (n, d, x) => { const k = chaveEquipe(n); if (!k) return; ((porPessoaDia[k] = porPessoaDia[k] || {})[d] = porPessoaDia[k][d] || []).push(x); };
+  visiveis.forEach((a) => a.equipe.forEach((n) => add(n, a.data, a)));
+  const folgaDe = (k, d) => (agDias[d]?.folga || []).some((n) => chaveEquipe(n) === k || primeiroNome(n) === k);
+  const ausDe = (k, d) => { const e = Object.entries(aus.porNome).find(([nome, m]) => m[d] && (primeiroNome(nome) === k || chaveEquipe(nome) === k)); return e ? e[1][d] : null; };
+  const pessoas = new Set(Object.keys(porPessoaDia));
+  dias.forEach((d) => (agDias[d]?.folga || []).forEach((n) => { if (campanha === "todas" || pessoas.size) pessoas.add(chaveEquipe(n)); }));
+  // ordem das linhas: a que o usuário arrumou (▲▼) ou a da planilha de escala do verão
+  const ordemFixa = (() => { try { const o = JSON.parse(localStorage.getItem("psv_escala_ordem") || "null"); if (Array.isArray(o) && o.length) return o; } catch { /* sem storage */ } return ["FABIO", "HUGO", "WELBER", "LUIZ", "ALEX", "JOÃO VYTOR", "MARCEL", "BAIANO", "GABRIEL", "EZEQUIEL", "REBECA", "TARSSIO", "FREELANCER"]; })();
+  const linhas = [...pessoas].sort((a, b) => {
+    const ia = ordemFixa.indexOf(a), ib = ordemFixa.indexOf(b);
+    if (ia >= 0 || ib >= 0) return (ia < 0 ? 999 : ia) - (ib < 0 ? 999 : ib);
+    const fa = a === "FREELANCER" ? 1 : 0, fb = b === "FREELANCER" ? 1 : 0;
+    return fa - fb || a.localeCompare(b);
+  });
+  function moverLinha(k, delta) {
+    const atual = [...linhas]; const i = atual.indexOf(k); const j = i + delta;
+    if (j < 0 || j >= atual.length) return;
+    [atual[i], atual[j]] = [atual[j], atual[i]];
+    try { localStorage.setItem("psv_escala_ordem", JSON.stringify(atual)); } catch { /* sem storage */ }
+    setTarefas((x) => [...x]); // re-render
+  }
+  // conflito: evento em um lugar e outra atividade (montagem/viagem/carregar/evento) em outro no mesmo dia; ou escalado de folga/férias
+  function conflito(k, d, itens) {
+    if (!itens.length) return "";
+    if (folgaDe(k, d)) return "Escalado no dia de folga";
+    const a = ausDe(k, d); if (a && a.tipo !== "folga") return `Escalado de ${TIPOS_AUSENCIA[a.tipo].label.toLowerCase()}`;
+    const eventos = new Set(itens.filter((x) => x.tipo === "evento").map((x) => lugarEscala(x.descricao)));
+    if (eventos.size >= 2) return "Dois eventos em lugares diferentes";
+    if (eventos.size === 1 && itens.some((x) => ["montagem", "viagem", "carregamento"].includes(x.tipo) && !eventos.has(lugarEscala(x.descricao)))) return "Evento e outra atividade em lugares diferentes";
+    return "";
+  }
+  const textoAtiv = (a) => `${PREFIXO_ESCALA[a.tipo] ? PREFIXO_ESCALA[a.tipo] + " " : ""}${a.descricao}${a.hora && a.hora !== "00:00" ? ` (${a.hora})` : ""}`;
+  const nConflitos = linhas.reduce((s, k) => s + dias.filter((d) => conflito(k, d, (porPessoaDia[k] || {})[d] || [])).length, 0);
+  const VERDE = "#C6EFCE", LARANJA = "#FFC7A0", VERMELHO = "#F8D0D0";
+  const cabDia = (d) => { const wd = new Date(`${d}T12:00:00`).getDay(); return `${DIAS_SEMANA[wd]} ${d.slice(8, 10)}/${d.slice(5, 7)}`; };
+
+  function imprimir() {
+    const e = (v) => String(v ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+    const grade = linhas.map((k) => `<tr><th class="n">${e(k)}</th>${dias.map((d) => {
+      const it = (porPessoaDia[k] || {})[d] || []; const c = conflito(k, d, it); const fol = folgaDe(k, d); const a = ausDe(k, d);
+      const bg = c ? LARANJA : fol ? VERDE : a && a.tipo !== "folga" ? VERMELHO : "#fff";
+      const txt = it.length ? it.map(textoAtiv).map(e).join("<br>") : fol ? "FOLGA" : a ? e(TIPOS_AUSENCIA[a.tipo].label.toUpperCase()) : "";
+      return `<td style="background:${bg}">${txt}</td>`;
+    }).join("")}</tr>`).join("");
+    const lst = visiveis.map((a) => `<tr><td>${e(fmtDataBR(a.data))}</td><td>${e(DIAS_SEMANA[new Date(a.data + "T12:00:00").getDay()])}</td><td>${e(tipoTarefa(a.tipo).label)}</td><td>${e(a.descricao)}</td><td>${e(a.equipe.join(", ") || "A definir")}</td><td>${e([a.hora && a.hora !== "00:00" ? a.hora : "", a.obs].filter(Boolean).join(" · "))}</td></tr>`).join("");
+    const html = `<!doctype html><html lang="pt-BR"><head><meta charset="utf-8"><title>Escala ${e(fmtDataBR(ini))} a ${e(fmtDataBR(fim))}</title><style>
+      @page { size: A4 landscape; margin: 8mm; } body { font-family: Arial, sans-serif; font-size: 11px; color: #111; }
+      h1 { font-size: 16px; margin: 0 0 2px; } .sub { color: #555; margin-bottom: 8px; } h2 { font-size: 13px; margin: 14px 0 6px; }
+      table { width: 100%; border-collapse: collapse; } th, td { border: 1px solid #999; padding: 4px 5px; vertical-align: top; text-align: left; } th { background: #1F3864; color: #fff; } th.n { background: #D9E1F2; color: #111; width: 90px; }
+      tr { page-break-inside: avoid; }</style></head><body>
+      <h1>ESCALA – ${e(fmtDataBR(ini))} a ${e(fmtDataBR(fim))}${campanha !== "todas" ? " · " + e(campanha) : ""}</h1>
+      <div class="sub">Verde = folga · Laranja = conflito (pessoa em dois lugares ao mesmo tempo) · Vermelho = férias/atestado</div>
+      <table><tr><th>Equipe</th>${dias.map((d) => `<th>${e(cabDia(d))}</th>`).join("")}</tr>${grade}</table>
+      <h2>ATIVIDADES DA SEMANA</h2><table><tr><th>Data</th><th>Dia</th><th>Tipo</th><th>Local</th><th>Equipe</th><th>Obs. / Horário</th></tr>${lst}</table>
+      <script>window.onload = () => window.print();<\/script></body></html>`;
+    const w = window.open("", "_blank"); if (!w) { setErro("O navegador bloqueou a janela de impressão."); return; }
+    w.document.write(html); w.document.close();
+  }
+
+  return (
+    <div>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, flexWrap: "wrap", marginBottom: 12 }}>
+        <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+          <button onClick={() => setIni(somaDias(ini, -7))} style={btnGhostSmall}>‹</button>
+          <b style={{ fontSize: 15, color: NAVY, minWidth: 190, textAlign: "center" }}>{fmtDataBR(ini)} a {fmtDataBR(fim)}</b>
+          <button onClick={() => setIni(somaDias(ini, 7))} style={btnGhostSmall}>›</button>
+          <button onClick={() => setIni(recuo(hoje))} style={btnGhostSmall}>Esta semana</button>
+        </div>
+        <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+          <select value={campanha} onChange={(e) => setCampanha(e.target.value)} style={{ ...selStyle, width: "auto" }} title="Campanha">
+            {campanhas.map((c) => <option key={c} value={c}>{c}</option>)}
+            <option value="todas">Todas as atividades</option>
+          </select>
+          <select value={inicioSemana} onChange={(e) => setInicioSemana(e.target.value)} style={{ ...selStyle, width: "auto" }} title="Dia que abre a semana">
+            <option value="sexta">Semana de sexta a quinta</option>
+            <option value="segunda">Semana de segunda a domingo</option>
+          </select>
+          <button onClick={imprimir} style={btnGhostSmall}>🖨 Imprimir</button>
+        </div>
+      </div>
+      <div style={{ display: "flex", gap: 14, fontSize: 12, color: MUTED, marginBottom: 8, flexWrap: "wrap", alignItems: "center" }}>
+        <span><span style={{ display: "inline-block", width: 12, height: 12, background: VERDE, borderRadius: 2, verticalAlign: "middle" }} /> folga</span>
+        <span><span style={{ display: "inline-block", width: 12, height: 12, background: LARANJA, borderRadius: 2, verticalAlign: "middle" }} /> conflito (dois lugares ao mesmo tempo, ou escalado de folga)</span>
+        <span><span style={{ display: "inline-block", width: 12, height: 12, background: VERMELHO, borderRadius: 2, verticalAlign: "middle" }} /> férias / atestado</span>
+        {nConflitos > 0 && <b style={{ color: "#B35A00" }}>⚠ {nConflitos} conflito(s) nesta semana</b>}
+      </div>
+
+      <Card style={{ padding: 0, overflowX: "auto", marginBottom: 16 }}>
+        <table style={{ width: "100%", borderCollapse: "collapse", minWidth: 1050, tableLayout: "fixed" }}>
+          <thead><tr>
+            <th style={{ ...thS, width: 130, background: NAVY, color: "#fff" }}>Equipe</th>
+            {dias.map((d) => <th key={d} style={{ ...thS, background: d === hoje ? GOLD : NAVY, color: "#fff", textAlign: "center" }}>{cabDia(d)}</th>)}
+          </tr></thead>
+          <tbody>
+            {linhas.length === 0 && <tr><td colSpan={8} style={{ ...tdS, color: MUTED }}>Nada escalado nesta semana{campanha !== "todas" ? ` para ${campanha}` : ""}.</td></tr>}
+            {linhas.map((k, idx) => (
+              <tr key={k} style={{ borderTop: `1px solid ${BORDER}` }}>
+                <td style={{ ...tdS, fontWeight: 700, background: "#EEF2F8", whiteSpace: "nowrap" }}>
+                  {k}
+                  <span style={{ float: "right", opacity: 0.5 }}>
+                    <button onClick={() => moverLinha(k, -1)} disabled={idx === 0} style={{ border: "none", background: "none", cursor: "pointer", padding: "0 2px" }} title="Subir">▲</button>
+                    <button onClick={() => moverLinha(k, 1)} disabled={idx === linhas.length - 1} style={{ border: "none", background: "none", cursor: "pointer", padding: "0 2px" }} title="Descer">▼</button>
+                  </span>
+                </td>
+                {dias.map((d) => {
+                  const it = (porPessoaDia[k] || {})[d] || [];
+                  const c = conflito(k, d, it);
+                  const fol = folgaDe(k, d);
+                  const a = ausDe(k, d);
+                  const bg = c ? LARANJA : fol ? VERDE : a && a.tipo !== "folga" ? VERMELHO : "#fff";
+                  return (
+                    <td key={d} title={c} style={{ padding: "6px 7px", fontSize: 12, verticalAlign: "top", background: bg, borderLeft: `1px solid ${BORDER}`, lineHeight: 1.35 }}>
+                      {it.map((x) => <div key={x.chave} style={{ marginBottom: 3 }}><b style={{ color: tipoTarefa(x.tipo).cor }}>{PREFIXO_ESCALA[x.tipo]}</b> {x.descricao}{x.hora && x.hora !== "00:00" ? <span style={{ color: MUTED }}> ({x.hora})</span> : null}</div>)}
+                      {!it.length && fol && <b style={{ color: OK }}>FOLGA</b>}
+                      {!it.length && !fol && a && <b style={{ color: "#C62828" }}>{TIPOS_AUSENCIA[a.tipo].label.toUpperCase()}</b>}
+                      {c && <div style={{ fontSize: 10, color: "#8A4200", fontWeight: 700 }}>⚠ {c}</div>}
+                    </td>
+                  );
+                })}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </Card>
+
+      <Card style={{ padding: 0, overflowX: "auto" }}>
+        <div style={{ padding: "12px 14px", fontWeight: 700, color: NAVY, fontSize: 15 }}>Atividades da semana ({visiveis.length})</div>
+        <table style={{ width: "100%", borderCollapse: "collapse", minWidth: 820 }}>
+          <thead><tr style={{ background: BG }}><th style={thS}>Data</th><th style={thS}>Tipo</th><th style={thS}>Local</th><th style={thS}>Equipe</th><th style={thS}>Obs. / horário</th><th style={thS}>OS</th></tr></thead>
+          <tbody>
+            {visiveis.map((a) => (
+              <tr key={a.chave} style={{ borderTop: `1px solid ${BORDER}` }}>
+                <td style={{ ...tdS, whiteSpace: "nowrap" }}>{fmtDataBR(a.data)} · {DIAS_SEMANA[new Date(`${a.data}T12:00:00`).getDay()]}</td>
+                <td style={{ ...tdS, fontWeight: 700, color: tipoTarefa(a.tipo).cor }}>{tipoTarefa(a.tipo).label}</td>
+                <td style={{ ...tdS, fontWeight: 600 }}>{a.descricao}</td>
+                <td style={tdS}>{a.equipe.length ? a.equipe.join(", ") : <span style={{ color: DANGER }}>A definir</span>}{a.freelas > 0 ? ` + ${a.freelas} freela(s)` : ""}</td>
+                <td style={{ ...tdS, color: MUTED }}>{[a.hora && a.hora !== "00:00" ? a.hora : "", a.obs].filter(Boolean).join(" · ") || "—"}</td>
+                <td style={{ ...tdS, fontSize: 11 }}>{a.os ? `${numOS(a.os.numero)}${a.os.orcamentos?.numero_or ? ` · ${fmtPR(a.os.orcamentos.numero_or)}` : ""}` : "—"}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </Card>
+      <div style={{ fontSize: 12, color: MUTED, marginTop: 10 }}>A escala é montada a partir da <b>Agenda</b>: tarefas, etapas das OS e folgas. Para mudar alguém de lugar ou marcar folga, edite o dia na aba Agenda; a tarefa pode receber a campanha “Verão 2027” para aparecer aqui.</div>
+    </div>
+  );
+}
+
 function AgendaLogistica({ session, setErro, lista, nomesEquipe, onAbrirOS }) {
   const [data, setData] = useState(diaISO(new Date()));
   const [modo, setModo] = useState("dia");
@@ -11070,7 +11271,7 @@ function AgendaLogistica({ session, setErro, lista, nomesEquipe, onAbrirOS }) {
     if (!nova.descricao.trim()) { setErro("Descreva a tarefa."); return; }
     setSalvando(true); setErro("");
     try {
-      const corpo = { data: nova.data, hora: nova.hora || null, tipo: nova.tipo, descricao: nova.descricao.trim(), equipe: nova.equipe, freelas: Number(nova.freelas) || 0, veiculo: nova.veiculo || null, os_id: nova.os_id || null, obs: nova.obs || null };
+      const corpo = { data: nova.data, hora: nova.hora || null, tipo: nova.tipo, descricao: nova.descricao.trim(), equipe: nova.equipe, freelas: Number(nova.freelas) || 0, veiculo: nova.veiculo || null, os_id: nova.os_id || null, obs: nova.obs || null, campanha: (nova.campanha || "").trim() || null };
       if (nova.id) await sbRequest(`agenda_tarefas?id=eq.${nova.id}`, session, { method: "PATCH", body: corpo });
       else await sbRequest("agenda_tarefas", session, { method: "POST", body: { ...corpo, criado_por_nome: meuNome || null } });
       setNova(null); carregar();
@@ -11096,7 +11297,7 @@ function AgendaLogistica({ session, setErro, lista, nomesEquipe, onAbrirOS }) {
       [["montagem_inicio", "montagem", o.equipe_montagem], ["evento_inicio", "evento", o.equipe_operacao], ["desmontagem_inicio", "desmontagem", o.equipe_desmontagem || []]].forEach(([k, tipo, eq]) => {
         // evento só aparece quando há equipe de operação (serviço só de montagem fica com uma linha)
         if (tipo === "evento" && !(o.equipe_operacao || []).length) return;
-        if (o[k] && diaISO(o[k]) === d) res.push({ chave: `${o.id}-${k}`, os: o, hora: horaDe(o[k]), tipo, descricao: `${o.evento}${o.local ? ` — ${o.local}` : ""}`, equipe: eq || [], freelas: tipo === "montagem" ? totalFreelas(o.freelas_montagem) : tipo === "desmontagem" ? totalFreelas(o.freelas_desmontagem) : 0, freelasTxt: tipo === "montagem" ? textoFreelas(o.freelas_montagem) : tipo === "desmontagem" ? textoFreelas(o.freelas_desmontagem) : "", veiculo: tipo !== "evento" ? veiculosDaEtapa(o, tipo) : null, doOS: true });
+        if (o[k] && diaISO(o[k]) === d && !tarefas.some((t) => t.os_id === o.id && t.data === d)) res.push({ chave: `${o.id}-${k}`, os: o, hora: horaDe(o[k]), tipo, descricao: `${o.evento}${o.local ? ` — ${o.local}` : ""}`, equipe: eq || [], freelas: tipo === "montagem" ? totalFreelas(o.freelas_montagem) : tipo === "desmontagem" ? totalFreelas(o.freelas_desmontagem) : 0, freelasTxt: tipo === "montagem" ? textoFreelas(o.freelas_montagem) : tipo === "desmontagem" ? textoFreelas(o.freelas_desmontagem) : "", veiculo: tipo !== "evento" ? veiculosDaEtapa(o, tipo) : null, doOS: true });
       });
     });
     tarefas.filter((t) => t.data === d).forEach((t) => res.push({ chave: t.id, tarefa: t, hora: t.hora ? t.hora.slice(0, 5) : "", tipo: t.tipo, descricao: t.descricao, equipe: t.equipe || [], freelas: t.freelas, veiculo: t.veiculo, feito: t.feito, os: lista.find((o) => o.id === t.os_id) }));
@@ -11158,7 +11359,7 @@ function AgendaLogistica({ session, setErro, lista, nomesEquipe, onAbrirOS }) {
                 </div>
                 {!compacto && i.tarefa && (
                   <div style={{ display: "flex", gap: 4 }}>
-                    <button onClick={() => setNova({ ...i.tarefa, hora: i.tarefa.hora ? i.tarefa.hora.slice(0, 5) : "", os_id: i.tarefa.os_id || "", veiculo: i.tarefa.veiculo || "", obs: i.tarefa.obs || "" })} style={btnGhostSmall}>Editar</button>
+                    <button onClick={() => setNova({ ...i.tarefa, hora: i.tarefa.hora ? i.tarefa.hora.slice(0, 5) : "", os_id: i.tarefa.os_id || "", veiculo: i.tarefa.veiculo || "", obs: i.tarefa.obs || "", campanha: i.tarefa.campanha || "" })} style={btnGhostSmall}>Editar</button>
                     <button onClick={() => excluir(i.tarefa)} style={btnDangerSmall}><Trash2 size={12} /></button>
                   </div>
                 )}
@@ -11362,6 +11563,7 @@ function AgendaLogistica({ session, setErro, lista, nomesEquipe, onAbrirOS }) {
             <Field label="Freelas"><input type="number" min={0} value={nova.freelas} onChange={(e) => setNova({ ...nova, freelas: e.target.value })} style={{ ...inputStyle, width: 90 }} /></Field>
             <Field label="Veículo"><input value={nova.veiculo} onChange={(e) => setNova({ ...nova, veiculo: e.target.value })} style={inputStyle} placeholder="Ex.: Strada, caminhão locado" /></Field>
             <Field label="Observação"><input value={nova.obs} onChange={(e) => setNova({ ...nova, obs: e.target.value })} style={inputStyle} /></Field>
+            <Field label="Campanha (opcional)"><input list="dl-campanhas" value={nova.campanha || ""} onChange={(e) => setNova({ ...nova, campanha: e.target.value })} style={inputStyle} placeholder="Ex.: Verão 2027" /><datalist id="dl-campanhas"><option value="Verão 2027" /></datalist></Field>
           </div>
           <div style={{ display: "flex", gap: 8, marginTop: 12 }}>
             <button onClick={salvarTarefa} disabled={salvando} style={btnPrimary}><Save size={14} /> {salvando ? "Salvando..." : "Salvar"}</button>
