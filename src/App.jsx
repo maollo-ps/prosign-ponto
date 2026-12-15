@@ -6305,22 +6305,29 @@ const fmtPR = (n) => { const t = String(n || "").trim(); return !t ? "" : /^PR/i
 const fimMesISO = (iso) => { const d = new Date(Number(iso.slice(0, 4)), Number(iso.slice(5, 7)), 0); return `${iso.slice(0, 8)}${String(d.getDate()).padStart(2, "0")}`; };
 const fmtNumBR = (v) => (v === null || v === undefined || v === "" ? "" : Number(v).toLocaleString("pt-BR", { minimumFractionDigits: 2, maximumFractionDigits: 2 }));
 
-// cadastro de pessoas (fornecedores/clientes) — carregado uma vez por sessão
+// cadastro de pessoas (fornecedores/clientes): mostra o que já tem na memória e sempre busca de novo ao abrir a tela,
+// e recarrega quando alguém salva um cadastro (assim quem foi cadastrado agora já aparece na lista)
 let _cachePessoasFin = null;
+async function buscarPessoasFin(session) {
+  let todas = [];
+  for (let off = 0; off < 20000; off += 1000) {
+    const pg = (await sbRequest(`pessoas?select=id,nome,documento,cliente,fornecedor&ativo=eq.true&order=nome.asc&limit=1000&offset=${off}`, session).catch(() => null));
+    if (pg === null) return null;
+    todas = todas.concat(pg || []);
+    if ((pg || []).length < 1000) break;
+  }
+  _cachePessoasFin = todas;
+  return todas;
+}
+const avisarPessoasMudaram = () => { try { window.dispatchEvent(new Event("psv-pessoas-mudou")); } catch { /* nada */ } };
 function usePessoasFin(session) {
   const [pessoas, setPessoas] = useState(_cachePessoasFin || []);
   useEffect(() => {
-    if (_cachePessoasFin) return;
-    (async () => {
-      let todas = [];
-      for (let off = 0; off < 20000; off += 1000) {
-        const pg = (await sbRequest(`pessoas?select=id,nome,documento,cliente,fornecedor&ativo=eq.true&order=nome.asc&limit=1000&offset=${off}`, session).catch(() => [])) || [];
-        todas = todas.concat(pg);
-        if (pg.length < 1000) break;
-      }
-      _cachePessoasFin = todas;
-      setPessoas(todas);
-    })();
+    let vivo = true;
+    const atualizar = () => buscarPessoasFin(session).then((t) => { if (vivo && t) setPessoas(t); });
+    atualizar();
+    window.addEventListener("psv-pessoas-mudou", atualizar);
+    return () => { vivo = false; window.removeEventListener("psv-pessoas-mudou", atualizar); };
   }, []); // eslint-disable-line
   return pessoas;
 }
@@ -6355,6 +6362,17 @@ function FormLancamento({ session, setErro, centros, valorInicial, ehNovo, onSal
   const restanteRateio = r2(totalRateio - somaRateio);
   const rateioOk = !f.rateio || (Math.abs(restanteRateio) < 0.01 && f.rateio.every((pt) => numDigitado(pt.valorTxt) > 0 && pt.centroCustoId));
 
+  const [cadastrando, setCadastrando] = useState(false);
+  async function salvarNoCadastro() {
+    const nome = f.fornecedorCliente.trim();
+    if (!nome) return;
+    setCadastrando(true); setErro("");
+    try {
+      const id = await sbRequest("rpc/cadastrar_pessoa_rapida", session, { method: "POST", body: { p_nome: nome, p_documento: f.cnpj.trim() || null, p_tipo: f.tipo === "receber" ? "cliente" : "fornecedor" } });
+      setF((x) => ({ ...x, pessoaId: id }));
+      avisarPessoasMudaram();
+    } catch (e) { setErro(msgSupabase(e)); } finally { setCadastrando(false); }
+  }
   function escolherPessoa(nome) {
     const p = pessoas.find((x) => x.nome.trim().toUpperCase() === nome.trim().toUpperCase());
     setF((x) => ({ ...x, fornecedorCliente: nome, pessoaId: p ? p.id : null, cnpj: p && !x.cnpj ? (p.documento || "") : x.cnpj }));
@@ -6389,7 +6407,12 @@ function FormLancamento({ session, setErro, centros, valorInicial, ehNovo, onSal
         <Field label={f.tipo === "receber" ? "Cliente" : "Fornecedor / favorecido"}>
           <input list={listaId} value={f.fornecedorCliente} onChange={(e) => escolherPessoa(e.target.value)} style={inputStyle} placeholder="digite para buscar no cadastro" />
           <datalist id={listaId}>{candidatos.slice(0, 3000).map((p) => <option key={p.id} value={p.nome}>{p.documento || ""}</option>)}</datalist>
-          <div style={{ fontSize: 11, marginTop: 3, color: f.pessoaId ? "#2E7D5B" : MUTED }}>{f.pessoaId ? "✓ do cadastro" : f.fornecedorCliente ? "não está no cadastro (fica só o nome)" : ""}</div>
+          <div style={{ fontSize: 11, marginTop: 3, color: f.pessoaId ? "#2E7D5B" : MUTED, display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+            {f.pessoaId ? "✓ do cadastro" : f.fornecedorCliente.trim() ? <>
+              <span>não está no cadastro</span>
+              <button type="button" onClick={salvarNoCadastro} disabled={cadastrando} style={{ ...btnGhostSmall, padding: "2px 8px", fontSize: 11, color: NAVY, borderColor: NAVY }}>{cadastrando ? "Salvando..." : `+ Salvar no cadastro${f.cnpj.trim() ? " (com CNPJ/CPF)" : ""}`}</button>
+            </> : ""}
+          </div>
         </Field>
         <Field label="CNPJ / CPF"><input value={f.cnpj} onChange={(e) => set("cnpj", e.target.value)} style={inputStyle} /></Field>
         <Field label="Histórico"><input value={f.historico} onChange={(e) => set("historico", e.target.value)} style={inputStyle} /></Field>
@@ -12554,6 +12577,7 @@ function PessoasCadView({ session, setErro }) {
     try {
       if (editando?.id) await sbRequest(`pessoas?id=eq.${editando.id}`, session, { method: "PATCH", body: payload });
       else await sbRequest("pessoas", session, { method: "POST", body: payload });
+      avisarPessoasMudaram();
       setEditando(null); setVersao((v) => v + 1);
     } catch (e) { setErro(msgSupabase(e)); }
     finally { setSalvando(false); }
