@@ -401,7 +401,34 @@ function mesRefExtenso(mesRef) {
 // =========================================================
 // CAMADA SUPABASE (REST direto via fetch, sem o SDK supabase-js)
 // =========================================================
-async function sbRequest(path, session, { method = "GET", body, extraHeaders = {} } = {}) {
+// O token de acesso do Supabase vence em 1 hora. Renova sozinho com o refresh_token (uma renovação por vez)
+// e atualiza o próprio objeto da sessão, que é o mesmo em todas as telas.
+let _renovando = null;
+async function renovarSessao(session) {
+  if (!session?.refresh_token) return false;
+  if (!_renovando) {
+    _renovando = (async () => {
+      try {
+        const r = await fetch(`${SUPABASE_URL}/auth/v1/token?grant_type=refresh_token`, {
+          method: "POST", headers: { apikey: SUPABASE_ANON_KEY, "Content-Type": "application/json" },
+          body: JSON.stringify({ refresh_token: session.refresh_token }),
+        });
+        if (!r.ok) return false;
+        const data = await r.json();
+        if (!data?.access_token) return false;
+        Object.assign(session, data);
+        if (!data.expires_at && data.expires_in) session.expires_at = Math.floor(Date.now() / 1000) + Number(data.expires_in);
+        return true;
+      } catch { return false; }
+      finally { setTimeout(() => { _renovando = null; }, 0); }
+    })();
+  }
+  return _renovando;
+}
+async function sbRequest(path, session, opts = {}, _tentativa = 0) {
+  const { method = "GET", body, extraHeaders = {} } = opts;
+  // vence em menos de 2 minutos: renova antes de chamar
+  if (session?.refresh_token && session.expires_at && Date.now() / 1000 > Number(session.expires_at) - 120) await renovarSessao(session);
   const res = await fetch(`${SUPABASE_URL}/rest/v1/${path}`, {
     method,
     headers: {
@@ -415,6 +442,10 @@ async function sbRequest(path, session, { method = "GET", body, extraHeaders = {
   });
   if (!res.ok) {
     const errText = await res.text();
+    if (res.status === 401 && _tentativa === 0 && /jwt|expired|token/i.test(errText) && await renovarSessao(session)) {
+      return sbRequest(path, session, opts, 1);
+    }
+    if (res.status === 401 && /jwt expired/i.test(errText)) throw new Error("Sua sessão expirou. Saia e entre de novo no sistema.");
     throw new Error(`Supabase (${path}) ${res.status}: ${errText}`);
   }
   if (res.status === 204) return null;
@@ -11208,7 +11239,10 @@ function EscalaSemanalLogistica({ session, setErro, lista }) {
         {it.length === 0 && <div style={{ fontSize: 13, color: MUTED }}>Nada escalado para {k} neste dia.</div>}
         {it.map((x) => (
           <div key={x.chave} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, padding: "6px 0", borderTop: `1px solid ${BORDER}`, fontSize: 13 }}>
-            <span><b style={{ color: tipoTarefa(x.tipo).cor }}>{tipoTarefa(x.tipo).label}</b> · {x.descricao}{x.hora && x.hora !== "00:00" ? ` (${x.hora})` : ""} <span style={{ color: MUTED }}>· {x.equipe.join(", ")}</span></span>
+            <span>
+              <b style={{ color: tipoTarefa(x.tipo).cor }}>{tipoTarefa(x.tipo).label}</b> · {x.descricao}{x.hora && x.hora !== "00:00" ? ` (${x.hora})` : ""} <span style={{ color: MUTED }}>· {x.equipe.join(", ")}</span>
+              {x.obs && <div style={{ marginTop: 4, padding: "5px 9px", background: "#FFF8E1", border: "1px solid #F1DFA6", borderRadius: 6, fontSize: 13, color: TEXT }}>📝 {x.obs}</div>}
+            </span>
             {x.tarefa ? (
               <span style={{ display: "flex", gap: 6 }}>
                 <button onClick={() => abrirForm(x.tarefa)} style={btnGhostSmall}>Editar</button>
@@ -11355,7 +11389,7 @@ function EscalaSemanalLogistica({ session, setErro, lista }) {
                   return (
                     <td key={d} title={c || "Clique para editar"} onClick={() => { setCel({ k, d }); setForm(null); }}
                       style={{ padding: "6px 7px", fontSize: 12, verticalAlign: "top", background: bg, borderLeft: `1px solid ${BORDER}`, lineHeight: 1.35, cursor: "pointer", outline: aberto ? `2px solid ${NAVY}` : "none", outlineOffset: -2, minHeight: 34 }}>
-                      {it.map((x) => <div key={x.chave} style={{ marginBottom: 3 }}><b style={{ color: tipoTarefa(x.tipo).cor }}>{PREFIXO_ESCALA[x.tipo]}</b> {x.descricao}{x.hora && x.hora !== "00:00" ? <span style={{ color: MUTED }}> ({x.hora})</span> : null}</div>)}
+                      {it.map((x) => <div key={x.chave} style={{ marginBottom: 3 }} title={x.obs ? `Obs.: ${x.obs}` : undefined}><b style={{ color: tipoTarefa(x.tipo).cor }}>{PREFIXO_ESCALA[x.tipo]}</b> {x.descricao}{x.hora && x.hora !== "00:00" ? <span style={{ color: MUTED }}> ({x.hora})</span> : null}{x.obs ? <span style={{ marginLeft: 3 }}>📝</span> : null}</div>)}
                       {!it.length && fol && <b style={{ color: OK }}>FOLGA</b>}
                       {!it.length && !fol && a && <b style={{ color: "#C62828" }}>{TIPOS_AUSENCIA[a.tipo].label.toUpperCase()}</b>}
                       {!it.length && !fol && !a && <span style={{ color: "#D0D5DD" }}>+</span>}
