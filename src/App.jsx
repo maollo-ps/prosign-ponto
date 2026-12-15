@@ -9943,7 +9943,7 @@ function LogisticaView({ session, setErro }) {
     <div>
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, flexWrap: "wrap", marginBottom: 16 }}>
         <div style={{ display: "flex", gap: 6 }}>
-          {[["agenda", "Agenda"], ["lista", "Ordens de serviço"], ["concluidas", `OS concluídas (${concluidas.length})`]].map(([id, lb]) => (
+          {[["agenda", "Agenda"], ["ferias", "Férias e folgas"], ["lista", "Ordens de serviço"], ["concluidas", `OS concluídas (${concluidas.length})`]].map(([id, lb]) => (
             <button key={id} onClick={() => setSub(id)} style={{ ...btnGhostSmall, fontWeight: 700, background: sub === id ? NAVY : "#fff", color: sub === id ? "#fff" : TEXT, borderColor: sub === id ? NAVY : BORDER }}>{lb}</button>
           ))}
         </div>
@@ -9968,6 +9968,8 @@ function LogisticaView({ session, setErro }) {
       {!carregando && sub === "agenda" && (
         <AgendaLogistica session={session} setErro={setErro} lista={lista} nomesEquipe={nomesEquipe} onAbrirOS={(id) => setAberta({ id })} />
       )}
+
+      {!carregando && sub === "ferias" && <FeriasFolgasLogistica session={session} />}
 
       {!carregando && sub === "lista" && soPendentes && (
         <div style={{ fontSize: 13, marginBottom: 8 }}>Mostrando só as OS a completar · <button onClick={() => setSoPendentes(false)} style={{ ...btnGhostSmall, padding: "3px 8px" }}>ver todas</button></div>
@@ -10359,6 +10361,157 @@ const SERVICOS_TERCEIRO = ["Motorista", "Técnico / manutenção de equipamento"
 const faixaHora = (a) => { const h1 = a.hora ? a.hora.slice(0, 5) : ""; const h2 = a.hora_fim ? a.hora_fim.slice(0, 5) : ""; return h1 && h2 ? `${h1}–${h2}` : h1 || (h2 ? `até ${h2}` : ""); };
 const tarefaVazia = (data) => ({ data, hora: "", tipo: "montagem", descricao: "", equipe: [], freelas: 0, veiculo: "", os_id: "", obs: "" });
 
+// ---------------------------------------------------------
+// Ausências para a Logística: férias, atestado, licença (lançados no ponto) e folgas
+// (ponto, escala 5x2 e folga marcada na agenda). Resultado: { nome: { "AAAA-MM-DD": { tipo, obs } } }
+// ---------------------------------------------------------
+const TIPOS_AUSENCIA = {
+  ferias: { label: "Férias", sigla: "FÉR", prio: 4 },
+  licenca: { label: "Licença", sigla: "LIC", prio: 3 },
+  atestado: { label: "Atestado", sigla: "AT", prio: 3 },
+  folga: { label: "Folga", sigla: "FOL", prio: 1 },
+};
+const mesesAntes = (iso, n) => { const d = new Date(`${iso.slice(0, 7)}-01T12:00:00`); d.setMonth(d.getMonth() - n); return d.toISOString().slice(0, 7); };
+function useAusencias(session, ini, fim, semAgenda) {
+  const [res, setRes] = useState({ porNome: {}, funcionarios: [], afastamentos: [], carregado: false });
+  useEffect(() => {
+    let vivo = true;
+    Promise.all([
+      sbRequest("funcionarios?select=id,nome&ativo=eq.true&order=nome.asc", session).catch(() => []),
+      // afastamento lançado em meses anteriores pode entrar no período (férias que viram o mês)
+      sbRequest(`lancamentos?select=funcionario_id,mes_referencia,afastamentos,folgas_datas,folgas_obs&mes_referencia=gte.${mesesAntes(ini, 3)}&mes_referencia=lte.${fim.slice(0, 7)}`, session).catch(() => []),
+      sbRequest(`escala_revezamento?select=funcionario_id,data,tipo&tipo=eq.F&data=gte.${ini}&data=lte.${fim}`, session).catch(() => []),
+      semAgenda ? Promise.resolve([]) : sbRequest(`agenda_dias?select=data,folga&data=gte.${ini}&data=lte.${fim}`, session).catch(() => []),
+    ]).then(([fs, ls, esc, ag]) => {
+      if (!vivo) return;
+      const nomePor = Object.fromEntries((fs || []).map((f) => [String(f.id), f.nome]));
+      const porNome = {};
+      const marca = (nome, d, tipo, obs) => {
+        if (!nome || d < ini || d > fim) return;
+        const m = (porNome[nome] = porNome[nome] || {});
+        if (!m[d] || TIPOS_AUSENCIA[tipo].prio > TIPOS_AUSENCIA[m[d].tipo].prio) m[d] = { tipo, obs: obs || "" };
+      };
+      const afastamentos = [];
+      const vistos = new Set();
+      (ls || []).forEach((l) => {
+        const nome = nomePor[String(l.funcionario_id)];
+        if (!nome) return;
+        (Array.isArray(l.afastamentos) ? l.afastamentos : []).forEach((a) => {
+          const chave = a.id || `${l.funcionario_id}|${a.inicio}|${a.tipo}`;
+          if (vistos.has(chave)) return; vistos.add(chave);
+          const ds = diasDoAfastamento(a);
+          if (!ds.length) return;
+          afastamentos.push({ nome, tipo: a.tipo, inicio: ds[0], fim: ds[ds.length - 1], dias: ds.length, obs: a.obs || "" });
+          ds.forEach((d) => marca(nome, d, TIPOS_AUSENCIA[a.tipo] ? a.tipo : "licenca", a.obs));
+        });
+        (l.folgas_datas || []).forEach((d) => marca(nome, d, "folga", (l.folgas_obs || {})[d]));
+      });
+      (esc || []).forEach((e) => { const wd = new Date(`${e.data}T12:00:00`).getDay(); if (wd !== 0 && wd !== 6) marca(nomePor[String(e.funcionario_id)], e.data, "folga", "escala 5x2"); });
+      const porPrimeiro = Object.fromEntries((fs || []).map((f) => [primeiroNome(f.nome), f.nome]));
+      (ag || []).forEach((d) => (d.folga || []).forEach((n) => marca(porPrimeiro[primeiroNome(n)] || n, d.data, "folga", "agenda")));
+      setRes({ porNome, funcionarios: (fs || []).map((f) => f.nome), afastamentos, carregado: true });
+    });
+    return () => { vivo = false; };
+  }, [ini, fim]); // eslint-disable-line
+  return res;
+}
+// quem está ausente no dia: [{ nome, tipo, obs }]
+const ausentesNoDia = (porNome, d) => Object.entries(porNome).filter(([, m]) => m[d]).map(([nome, m]) => ({ nome, ...m[d] }))
+  .sort((a, b) => TIPOS_AUSENCIA[b.tipo].prio - TIPOS_AUSENCIA[a.tipo].prio || a.nome.localeCompare(b.nome));
+const nomeAusente = (n) => String(n || "").trim().split(/\s+/).slice(0, 2).join(" ");
+
+function FeriasFolgasLogistica({ session }) {
+  const hoje = diaISO(new Date());
+  const [mes, setMes] = useState(hoje.slice(0, 7));
+  const { inicio, fimExclusivo } = mesRange(mes);
+  const fimMes = somaDias(fimExclusivo, -1);
+  const doMes = useAusencias(session, inicio, fimMes);
+  // férias de hoje até 1 ano para frente (lista de acompanhamento)
+  const futuro = useAusencias(session, hoje, somaDias(hoje, 365));
+  const dias = [];
+  for (let d = inicio; d <= fimMes; d = somaDias(d, 1)) dias.push(d);
+  const mudaMes = (n) => { const d = new Date(`${mes}-01T12:00:00`); d.setMonth(d.getMonth() + n); setMes(d.toISOString().slice(0, 7)); };
+  const nomeMes = new Date(`${mes}-01T12:00:00`).toLocaleDateString("pt-BR", { month: "long", year: "numeric" });
+  const proximas = futuro.afastamentos.filter((a) => a.tipo === "ferias" && a.fim >= hoje).sort((a, b) => a.inicio.localeCompare(b.inicio));
+  const ausentesHoje = ausentesNoDia(futuro.porNome, hoje);
+  const RED = "#C62828";
+
+  return (
+    <div>
+      <Card style={{ padding: 16, marginBottom: 14, borderLeft: `4px solid ${RED}` }}>
+        <div style={{ fontWeight: 700, color: NAVY, fontSize: 15, marginBottom: 8 }}>Hoje · {fmtDataBR(hoje)}</div>
+        {ausentesHoje.length === 0
+          ? <div style={{ fontSize: 13, color: OK }}>Ninguém de férias ou de folga hoje.</div>
+          : <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>{ausentesHoje.map((a) => (
+              <span key={a.nome} style={{ background: "#FDECEC", color: RED, border: `1px solid #F3B9B9`, borderRadius: 999, padding: "3px 10px", fontSize: 13, fontWeight: 700 }}>{a.nome} · {TIPOS_AUSENCIA[a.tipo].label.toLowerCase()}</span>
+            ))}</div>}
+      </Card>
+
+      <Card style={{ padding: 0, marginBottom: 14, overflowX: "auto" }}>
+        <div style={{ padding: "12px 14px", fontWeight: 700, color: NAVY, fontSize: 15 }}>Férias programadas <span style={{ fontSize: 12, color: MUTED, fontWeight: 400 }}>— não contar com essas pessoas nesses dias</span></div>
+        {proximas.length === 0 && <div style={{ padding: "0 14px 14px", fontSize: 13, color: MUTED }}>Nenhuma férias lançada daqui para frente.</div>}
+        {proximas.length > 0 && (
+          <table style={{ width: "100%", borderCollapse: "collapse", minWidth: 640 }}>
+            <thead><tr style={{ background: BG }}><th style={thS}>Colaborador</th><th style={thS}>Sai</th><th style={thS}>Último dia</th><th style={thS}>Volta</th><th style={thS}>Dias</th><th style={thS}>Situação</th></tr></thead>
+            <tbody>{proximas.map((a, i) => {
+              const agora = a.inicio <= hoje;
+              const falta = Math.round((new Date(`${a.inicio}T12:00:00`) - new Date(`${hoje}T12:00:00`)) / 86400000);
+              return (
+                <tr key={i} style={{ borderTop: `1px solid ${BORDER}`, background: agora ? "#FDECEC" : "#fff" }}>
+                  <td style={{ ...tdS, fontWeight: 700, color: RED }}>{a.nome}</td>
+                  <td style={tdS}>{fmtDataBR(a.inicio)}</td>
+                  <td style={tdS}>{fmtDataBR(a.fim)}</td>
+                  <td style={{ ...tdS, fontWeight: 600 }}>{fmtDataBR(somaDias(a.fim, 1))}</td>
+                  <td style={tdS}>{a.dias}</td>
+                  <td style={{ ...tdS, color: agora ? RED : MUTED, fontWeight: agora ? 700 : 400 }}>{agora ? "De férias agora" : falta === 1 ? "Sai amanhã" : `Sai em ${falta} dias`}</td>
+                </tr>
+              );
+            })}</tbody>
+          </table>
+        )}
+      </Card>
+
+      <Card style={{ padding: 0, overflowX: "auto" }}>
+        <div style={{ padding: "12px 14px", display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <button onClick={() => mudaMes(-1)} style={btnGhostSmall}>‹</button>
+            <b style={{ fontSize: 15, color: NAVY, minWidth: 150, textAlign: "center", textTransform: "capitalize" }}>{nomeMes}</b>
+            <button onClick={() => mudaMes(1)} style={btnGhostSmall}>›</button>
+          </div>
+          <div style={{ display: "flex", gap: 12, fontSize: 12, color: MUTED, alignItems: "center", flexWrap: "wrap" }}>
+            {Object.entries(TIPOS_AUSENCIA).map(([k, t]) => <span key={k}><span style={{ display: "inline-block", background: RED, color: "#fff", borderRadius: 3, padding: "0 4px", fontSize: 9, fontWeight: 700 }}>{t.sigla}</span> {t.label}</span>)}
+            <span><span style={{ display: "inline-block", width: 12, height: 12, background: "#EEF0F3", borderRadius: 2, verticalAlign: "middle" }} /> sáb/dom</span>
+          </div>
+        </div>
+        {!doMes.carregado ? <div style={{ padding: 14, color: MUTED }}>Carregando...</div> : (
+          <table style={{ borderCollapse: "collapse", fontSize: 11 }}>
+            <thead><tr>
+              <th style={{ ...thS, position: "sticky", left: 0, background: "#fff", zIndex: 1, minWidth: 170 }}>Colaborador</th>
+              {dias.map((d) => { const wd = new Date(`${d}T12:00:00`).getDay(); const fds = wd === 0 || wd === 6; return (
+                <th key={d} style={{ padding: "4px 0", width: 30, minWidth: 30, textAlign: "center", fontSize: 10, color: d === hoje ? RED : MUTED, background: fds ? "#EEF0F3" : "#fff", fontWeight: d === hoje ? 800 : 600 }}>{d.slice(8)}<div style={{ fontWeight: 400 }}>{DIAS_SEMANA[wd].slice(0, 1)}</div></th>
+              ); })}
+            </tr></thead>
+            <tbody>{doMes.funcionarios.map((nome) => {
+              const m = doMes.porNome[nome] || {};
+              const qtd = Object.keys(m).length;
+              return (
+                <tr key={nome} style={{ borderTop: `1px solid ${BORDER}` }}>
+                  <td style={{ padding: "5px 10px", position: "sticky", left: 0, background: "#fff", whiteSpace: "nowrap", fontSize: 12, fontWeight: qtd ? 700 : 400, color: qtd ? RED : TEXT }}>{nomeAusente(nome)}</td>
+                  {dias.map((d) => { const a = m[d]; const wd = new Date(`${d}T12:00:00`).getDay(); const fds = wd === 0 || wd === 6; return (
+                    <td key={d} title={a ? `${nome} · ${TIPOS_AUSENCIA[a.tipo].label}${a.obs ? " · " + a.obs : ""} · ${fmtDataBR(d)}` : ""}
+                      style={{ padding: 1, textAlign: "center", background: a ? RED : fds ? "#EEF0F3" : "#fff", color: "#fff", fontSize: 8, fontWeight: 700, borderLeft: `1px solid ${d === hoje ? RED : "#F2F3F5"}` }}>{a ? TIPOS_AUSENCIA[a.tipo].sigla : ""}</td>
+                  ); })}
+                </tr>
+              );
+            })}</tbody>
+          </table>
+        )}
+        <div style={{ padding: "10px 14px", fontSize: 12, color: MUTED }}>Férias, atestados e licenças vêm do lançamento do ponto (RH). Folgas vêm do ponto, da escala 5x2 e do campo “Folga” da agenda.</div>
+      </Card>
+    </div>
+  );
+}
+
 function AgendaLogistica({ session, setErro, lista, nomesEquipe, onAbrirOS }) {
   const [data, setData] = useState(diaISO(new Date()));
   const [modo, setModo] = useState("dia");
@@ -10377,6 +10530,7 @@ function AgendaLogistica({ session, setErro, lista, nomesEquipe, onAbrirOS }) {
   const pessoasAg = usePessoasFin(session);
   const fornecedoresAg = useMemo(() => pessoasAg.filter((p) => p.fornecedor), [pessoasAg]);
   const fornPorNome = (n) => { const t = String(n || "").trim().toLowerCase(); return t ? fornecedoresAg.find((p) => p.nome.trim().toLowerCase() === t) || null : null; };
+  const ausencias = useAusencias(session, inicio, fim, true); // folga da agenda entra direto do dia (atualiza na hora)
 
   async function carregar() {
     try {
@@ -10480,7 +10634,10 @@ function AgendaLogistica({ session, setErro, lista, nomesEquipe, onAbrirOS }) {
     const itens = itensDoDia(d);
     const dia = dias[d] || { folga: [], empresa: [] };
     const trabalham = [...new Set([...itens.flatMap((i) => i.equipe), ...(dia.empresa || [])])];
-    const conflitos = trabalham.filter((n) => (dia.folga || []).includes(n));
+    const ausentes = ausentesNoDia(ausencias.porNome, d);
+    (dia.folga || []).forEach((n) => { if (!ausentes.some((x) => primeiroNome(x.nome) === primeiroNome(n))) ausentes.push({ nome: n, tipo: "folga", obs: "" }); });
+    const nomesAusentes = new Set(ausentes.map((x) => primeiroNome(x.nome)));
+    const conflitos = trabalham.filter((n) => nomesAusentes.has(primeiroNome(n)));
     const hoje = d === diaISO(new Date());
     return (
       <Card style={{ padding: compacto ? 12 : 18, borderTop: `4px solid ${hoje ? DANGER : NAVY}` }}>
@@ -10497,8 +10654,12 @@ function AgendaLogistica({ session, setErro, lista, nomesEquipe, onAbrirOS }) {
             <Field label={`Trabalham hoje (${trabalham.length})`}><div style={{ fontSize: 13, padding: "8px 0", color: TEXT }}>{trabalham.length ? trabalham.join(", ") : <span style={{ color: MUTED }}>ninguém escalado ainda</span>}</div></Field>
           </div>
         )}
-        {conflitos.length > 0 && <div style={{ background: "#FDECEC", color: DANGER, borderRadius: 6, padding: "6px 10px", fontSize: 12, marginBottom: 8 }}>⚠ Escalado(s) mas de folga: <b>{conflitos.join(", ")}</b></div>}
-        {compacto && (dia.folga || []).length > 0 && <div style={{ fontSize: 11, color: MUTED, marginTop: 4 }}>Folga: {dia.folga.join(", ")}</div>}
+        {conflitos.length > 0 && <div style={{ background: "#FDECEC", color: DANGER, borderRadius: 6, padding: "6px 10px", fontSize: 12, marginBottom: 8 }}>⚠ Escalado(s) mas de folga/férias: <b>{conflitos.join(", ")}</b></div>}
+        {ausentes.length > 0 && (
+          <div style={{ fontSize: compacto ? 11 : 12, color: "#C62828", marginTop: 4, marginBottom: compacto ? 0 : 6, fontWeight: 600 }}>
+            🔴 Fora: {ausentes.map((x, k) => <span key={x.nome}>{k ? ", " : ""}{compacto ? nomeAusente(x.nome) : x.nome} <span style={{ fontWeight: 400 }}>({TIPOS_AUSENCIA[x.tipo].label.toLowerCase()})</span></span>)}
+          </div>
+        )}
 
         <div style={{ display: "grid", gap: 6, marginTop: 8 }}>
           {itens.length === 0 && <div style={{ fontSize: 12, color: MUTED }}>Nada agendado.</div>}
@@ -10515,7 +10676,7 @@ function AgendaLogistica({ session, setErro, lista, nomesEquipe, onAbrirOS }) {
                   </div>
                   {(i.equipe.length > 0 || i.freelas > 0 || i.veiculo) && (
                     <div style={{ fontSize: 12, color: TEXT, marginTop: 2 }}>
-                      {i.equipe.length > 0 && <>👷 {i.equipe.map((n) => <span key={n} style={{ color: (dia.folga || []).includes(n) ? DANGER : TEXT }}>{n}</span>).reduce((a, b) => [a, " / ", b])}</>}
+                      {i.equipe.length > 0 && <>👷 {i.equipe.map((n) => <span key={n} style={{ color: nomesAusentes.has(primeiroNome(n)) ? "#C62828" : TEXT, fontWeight: nomesAusentes.has(primeiroNome(n)) ? 700 : 400 }}>{n}</span>).reduce((a, b) => [a, " / ", b])}</>}
                       {i.freelas > 0 && <> + {i.freelasTxt || `${i.freelas} freela(s)`}</>}
                       {i.veiculo && <> · 🚚 {i.veiculo}</>}
                     </div>
