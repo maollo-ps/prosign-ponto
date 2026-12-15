@@ -4022,7 +4022,81 @@ function gerarOrcamentoCliente({ orc, numeroOr, grupos, total, desconto = 0, obs
   return true;
 }
 
+// Versões do orçamento: guarda cópias congeladas (ex.: a original) para consulta, e o orçamento segue sendo editado
 function ComposicaoOrcamentoView({ orcamentoId, session, setErro, onVoltar }) {
+  const [versoes, setVersoes] = useState([]);
+  const [ver, setVer] = useState(null); // versão aberta para consulta (com os dados)
+  const [aberto, setAberto] = useState(false);
+  const [desc, setDesc] = useState("");
+  const [gravando, setGravando] = useState(false);
+  const [abrindo, setAbrindo] = useState(null);
+  const [semTabela, setSemTabela] = useState(false);
+  const meuNome = useMeuNome(session);
+  const carregarVersoes = () => sbRequest(`orcamento_versoes?select=id,versao,descricao,valor,criado_em,criado_por_nome&orcamento_id=eq.${orcamentoId}&order=versao.asc`, session)
+    .then((r) => { setVersoes(r || []); setSemTabela(false); })
+    .catch((e) => { if (/orcamento_versoes/.test(e.message)) setSemTabela(true); });
+  useEffect(() => { carregarVersoes(); }, [orcamentoId]); // eslint-disable-line
+
+  async function guardar() {
+    setGravando(true); setErro("");
+    try {
+      const padrao = versoes.length ? "" : "Original";
+      await sbRequest("rpc/criar_versao_orcamento", session, { method: "POST", body: { oid: orcamentoId, descricao: desc.trim() || padrao, nome: meuNome || null } });
+      setDesc(""); await carregarVersoes();
+    } catch (e) { setErro(msgSupabase(e)); } finally { setGravando(false); }
+  }
+  async function abrir(v) {
+    setAbrindo(v.id);
+    try {
+      const r = await sbRequest(`orcamento_versoes?select=*&id=eq.${v.id}`, session);
+      if (r?.[0]) { setVer(r[0]); setAberto(false); }
+    } catch (e) { setErro(msgSupabase(e)); } finally { setAbrindo(null); }
+  }
+  const atualN = versoes.length + 1;
+  const rotulo = (v) => `Versão ${v.versao}${v.descricao ? ` · ${v.descricao}` : ""}`;
+
+  const barra = semTabela ? null : (
+    <div style={{ position: "relative" }}>
+      <button onClick={() => setAberto(!aberto)} style={{ ...btnGhostSmall, fontWeight: 700, borderColor: versoes.length ? NAVY : BORDER, color: NAVY }}>
+        📑 {ver ? rotulo(ver) : versoes.length ? `Versão ${atualN} (atual)` : "Versões"} ▾
+      </button>
+      {aberto && (
+        <div style={{ position: "absolute", right: 0, top: "calc(100% + 6px)", zIndex: 50, width: 420, maxWidth: "90vw", background: "#fff", border: `1px solid ${BORDER}`, borderRadius: 10, boxShadow: "0 10px 30px rgba(0,0,0,.15)", padding: 12 }}>
+          <div style={{ fontSize: 12, fontWeight: 700, color: MUTED, textTransform: "uppercase", letterSpacing: 0.4, marginBottom: 6 }}>Versões deste orçamento</div>
+          {versoes.length === 0 && <div style={{ fontSize: 12, color: MUTED, marginBottom: 8 }}>Nenhuma versão guardada ainda. Guarde a <b>original</b> antes de começar a mudar.</div>}
+          {versoes.map((v) => (
+            <div key={v.id} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, padding: "7px 8px", borderRadius: 6, background: ver?.id === v.id ? "#EEF2F8" : "transparent", borderBottom: `1px solid ${BG}` }}>
+              <div style={{ fontSize: 13 }}>
+                <b>{rotulo(v)}</b>
+                <div style={{ fontSize: 11, color: MUTED }}>{fmtDataBR(v.criado_em)}{v.criado_por_nome ? ` · ${v.criado_por_nome}` : ""} · {brl(v.valor)}</div>
+              </div>
+              {ver?.id === v.id ? <span style={{ fontSize: 11, color: NAVY, fontWeight: 700 }}>aberta</span>
+                : <button onClick={() => abrir(v)} disabled={!!abrindo} style={btnGhostSmall}>{abrindo === v.id ? "..." : "Consultar"}</button>}
+            </div>
+          ))}
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, padding: "7px 8px", borderRadius: 6, background: !ver ? "#EEF2F8" : "transparent" }}>
+            <div style={{ fontSize: 13 }}><b>Versão {atualN} · atual</b><div style={{ fontSize: 11, color: MUTED }}>a que está sendo editada</div></div>
+            {ver ? <button onClick={() => { setVer(null); setAberto(false); }} style={btnGhostSmall}>Abrir</button> : <span style={{ fontSize: 11, color: NAVY, fontWeight: 700 }}>aberta</span>}
+          </div>
+          {!ver && (
+            <div style={{ borderTop: `1px solid ${BORDER}`, marginTop: 8, paddingTop: 10 }}>
+              <div style={{ fontSize: 12, color: TEXT, marginBottom: 6 }}>Guardar uma cópia de como o orçamento está <b>agora</b> (salve a composição antes). Depois continue alterando normalmente.</div>
+              <div style={{ display: "flex", gap: 6 }}>
+                <input value={desc} onChange={(e) => setDesc(e.target.value)} placeholder={versoes.length ? "Nome da versão (ex.: após reunião 15/12)" : "Original"} style={{ ...inputStyle, flex: 1, fontSize: 13, padding: "7px 9px" }} />
+                <button onClick={guardar} disabled={gravando} style={btnPrimary}>{gravando ? "Guardando..." : `Guardar versão ${atualN}`}</button>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+
+  if (ver) return <ComposicaoOrcamentoBase key={`v-${ver.id}`} orcamentoId={orcamentoId} session={session} setErro={setErro} onVoltar={() => setVer(null)} versao={ver} barra={barra} />;
+  return <ComposicaoOrcamentoBase key="atual" orcamentoId={orcamentoId} session={session} setErro={setErro} onVoltar={onVoltar} barra={barra} />;
+}
+
+function ComposicaoOrcamentoBase({ orcamentoId, session, setErro, onVoltar, versao, barra }) {
   const [carregando, setCarregando] = useState(true);
   const [salvando, setSalvando] = useState(false);
   const [salvo, setSalvo] = useState(false);
@@ -4087,11 +4161,12 @@ function ComposicaoOrcamentoView({ orcamentoId, session, setErro, onVoltar }) {
 
   useEffect(() => {
     setCarregando(true);
-    Promise.all([
+    // versão guardada: tudo vem da cópia congelada
+    (versao ? Promise.resolve([[versao.dados.orcamento], versao.dados.itens || [], versao.dados.cliente_itens || []]) : Promise.all([
       sbRequest(`orcamentos?select=*,clientes:pessoas(nome,documento,contato,telefone,celular,email,end_logradouro,end_numero,end_complemento,end_bairro,end_cidade)&id=eq.${orcamentoId}`, session),
       sbRequest(`orcamento_itens?select=*&orcamento_id=eq.${orcamentoId}&order=ordem.asc`, session),
       sbRequest(`orcamento_cliente_itens?select=*&orcamento_id=eq.${orcamentoId}&order=ordem.asc`, session).catch(() => []),
-    ])
+    ]))
       .then(([o, its, gs]) => {
         const unico = (gs || []).find((g) => g.tipo === "unico");
         if (unico) setItemUnico({ id: unico.id, titulo: unico.titulo || "", descricao: unico.descricao || "" });
@@ -4186,6 +4261,7 @@ function ComposicaoOrcamentoView({ orcamentoId, session, setErro, onVoltar }) {
   }
 
   async function handleSalvar() {
+    if (versao) return;
     setSalvando(true);
     setErro("");
     try {
@@ -4251,7 +4327,7 @@ function ComposicaoOrcamentoView({ orcamentoId, session, setErro, onVoltar }) {
     finally { setSalvando(false); }
   }
 
-  const travado = orc?.status === "faturado";
+  const travado = orc?.status === "faturado" || !!versao;
   async function gravarTextosCliente() {
     const body = { obs_cliente: obsCliente.trim() || null, responsavel: atendimento.trim() || null };
     if (obsCatalogo.length || obsPadrao.length) body.obs_padrao = obsPadrao;
@@ -4267,6 +4343,7 @@ function ComposicaoOrcamentoView({ orcamentoId, session, setErro, onVoltar }) {
     setSalvoTextos(true);
   }
   async function salvarTextosCliente() {
+    if (versao) return;
     setSalvandoTextos(true); setErro("");
     try { await gravarTextosCliente(); } catch (e) { setErro(msgSupabase(e)); }
     finally { setSalvandoTextos(false); }
@@ -4402,17 +4479,26 @@ function ComposicaoOrcamentoView({ orcamentoId, session, setErro, onVoltar }) {
   return (
     <div>
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 14, flexWrap: "wrap", gap: 10 }}>
-        <button onClick={onVoltar} style={btnGhostSmall}>← Voltar aos orçamentos</button>
-        <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+        <button onClick={onVoltar} style={btnGhostSmall}>{versao ? "← Voltar para a versão atual" : "← Voltar aos orçamentos"}</button>
+        <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+          {barra}
           <button onClick={() => abrirPdf("interno")} style={btnGhostSmall} title="Layout da planilha, com custos e margem">PDF interno (custos)</button>
           <button onClick={abrirOrcamentoCliente} style={{ ...btnGhostSmall, borderColor: GOLD, color: GOLD, fontWeight: 600 }} title="Documento para o cliente: um item por centro de resultado, com descrição e valor">Orçamento para cliente</button>
-          <button onClick={handleSalvar} disabled={salvando || travado} style={btnPrimary}>
-            <Save size={15} /> {salvando ? "Salvando..." : salvo ? "Salvo ✓" : "Salvar composição"}
-          </button>
+          {!versao && (
+            <button onClick={handleSalvar} disabled={salvando || travado} style={btnPrimary}>
+              <Save size={15} /> {salvando ? "Salvando..." : salvo ? "Salvo ✓" : "Salvar composição"}
+            </button>
+          )}
         </div>
       </div>
 
-      {travado && (
+      {versao && (
+        <div style={{ background: "#FFF4E0", border: `1px solid ${GOLD}`, color: "#6B4E12", padding: "10px 12px", borderRadius: 8, marginBottom: 14, fontSize: 13 }}>
+          <b>📑 Versão {versao.versao}{versao.descricao ? ` · ${versao.descricao}` : ""}</b> — guardada em {fmtDataBR(versao.criado_em)}{versao.criado_por_nome ? ` por ${versao.criado_por_nome}` : ""}. Somente consulta; os PDFs saem como estavam nesta versão.
+          <div style={{ marginTop: 4 }}>Valor nesta versão: <b>{brl(versao.valor)}</b></div>
+        </div>
+      )}
+      {travado && !versao && (
         <div style={{ background: "#EAF0F8", color: NAVY, padding: 10, borderRadius: 8, marginBottom: 14, fontSize: 13, fontWeight: 600 }}>
           🔒 Orçamento faturado: a composição está somente para consulta. Os PDFs continuam disponíveis.
         </div>
@@ -4720,8 +4806,8 @@ function ComposicaoOrcamentoView({ orcamentoId, session, setErro, onVoltar }) {
               onChange={(e) => { setSalvo(false); setSalvoTextos(false); setObsCliente(e.target.value); }} />
           </Field>
           <div style={{ display: "flex", justifyContent: "flex-end", alignItems: "center", gap: 10, marginTop: 8 }}>
-            <span style={{ fontSize: 12, color: MUTED }}>{travado ? "Pode ser alterado mesmo com o orçamento faturado." : "Também é gravado ao clicar em Salvar composição."}</span>
-            <button type="button" onClick={salvarTextosCliente} disabled={salvandoTextos} style={btnGhostSmall}>{salvandoTextos ? "Salvando..." : salvoTextos ? "Salvo ✓" : "Salvar atendimento e observação"}</button>
+            <span style={{ fontSize: 12, color: MUTED }}>{versao ? "" : travado ? "Pode ser alterado mesmo com o orçamento faturado." : "Também é gravado ao clicar em Salvar composição."}</span>
+            {!versao && <button type="button" onClick={salvarTextosCliente} disabled={salvandoTextos} style={btnGhostSmall}>{salvandoTextos ? "Salvando..." : salvoTextos ? "Salvo ✓" : "Salvar atendimento e observação"}</button>}
           </div>
         </div>
       </div>
