@@ -6305,22 +6305,29 @@ const fmtPR = (n) => { const t = String(n || "").trim(); return !t ? "" : /^PR/i
 const fimMesISO = (iso) => { const d = new Date(Number(iso.slice(0, 4)), Number(iso.slice(5, 7)), 0); return `${iso.slice(0, 8)}${String(d.getDate()).padStart(2, "0")}`; };
 const fmtNumBR = (v) => (v === null || v === undefined || v === "" ? "" : Number(v).toLocaleString("pt-BR", { minimumFractionDigits: 2, maximumFractionDigits: 2 }));
 
-// cadastro de pessoas (fornecedores/clientes) — carregado uma vez por sessão
+// cadastro de pessoas (fornecedores/clientes): mostra o que já tem na memória e sempre busca de novo ao abrir a tela,
+// e recarrega quando alguém salva um cadastro (assim quem foi cadastrado agora já aparece na lista)
 let _cachePessoasFin = null;
+async function buscarPessoasFin(session) {
+  let todas = [];
+  for (let off = 0; off < 20000; off += 1000) {
+    const pg = (await sbRequest(`pessoas?select=id,nome,documento,cliente,fornecedor&ativo=eq.true&order=nome.asc&limit=1000&offset=${off}`, session).catch(() => null));
+    if (pg === null) return null;
+    todas = todas.concat(pg || []);
+    if ((pg || []).length < 1000) break;
+  }
+  _cachePessoasFin = todas;
+  return todas;
+}
+const avisarPessoasMudaram = () => { try { window.dispatchEvent(new Event("psv-pessoas-mudou")); } catch { /* nada */ } };
 function usePessoasFin(session) {
   const [pessoas, setPessoas] = useState(_cachePessoasFin || []);
   useEffect(() => {
-    if (_cachePessoasFin) return;
-    (async () => {
-      let todas = [];
-      for (let off = 0; off < 20000; off += 1000) {
-        const pg = (await sbRequest(`pessoas?select=id,nome,documento,cliente,fornecedor&ativo=eq.true&order=nome.asc&limit=1000&offset=${off}`, session).catch(() => [])) || [];
-        todas = todas.concat(pg);
-        if (pg.length < 1000) break;
-      }
-      _cachePessoasFin = todas;
-      setPessoas(todas);
-    })();
+    let vivo = true;
+    const atualizar = () => buscarPessoasFin(session).then((t) => { if (vivo && t) setPessoas(t); });
+    atualizar();
+    window.addEventListener("psv-pessoas-mudou", atualizar);
+    return () => { vivo = false; window.removeEventListener("psv-pessoas-mudou", atualizar); };
   }, []); // eslint-disable-line
   return pessoas;
 }
@@ -6355,6 +6362,17 @@ function FormLancamento({ session, setErro, centros, valorInicial, ehNovo, onSal
   const restanteRateio = r2(totalRateio - somaRateio);
   const rateioOk = !f.rateio || (Math.abs(restanteRateio) < 0.01 && f.rateio.every((pt) => numDigitado(pt.valorTxt) > 0 && pt.centroCustoId));
 
+  const [cadastrando, setCadastrando] = useState(false);
+  async function salvarNoCadastro() {
+    const nome = f.fornecedorCliente.trim();
+    if (!nome) return;
+    setCadastrando(true); setErro("");
+    try {
+      const id = await sbRequest("rpc/cadastrar_pessoa_rapida", session, { method: "POST", body: { p_nome: nome, p_documento: f.cnpj.trim() || null, p_tipo: f.tipo === "receber" ? "cliente" : "fornecedor" } });
+      setF((x) => ({ ...x, pessoaId: id }));
+      avisarPessoasMudaram();
+    } catch (e) { setErro(msgSupabase(e)); } finally { setCadastrando(false); }
+  }
   function escolherPessoa(nome) {
     const p = pessoas.find((x) => x.nome.trim().toUpperCase() === nome.trim().toUpperCase());
     setF((x) => ({ ...x, fornecedorCliente: nome, pessoaId: p ? p.id : null, cnpj: p && !x.cnpj ? (p.documento || "") : x.cnpj }));
@@ -6389,7 +6407,12 @@ function FormLancamento({ session, setErro, centros, valorInicial, ehNovo, onSal
         <Field label={f.tipo === "receber" ? "Cliente" : "Fornecedor / favorecido"}>
           <input list={listaId} value={f.fornecedorCliente} onChange={(e) => escolherPessoa(e.target.value)} style={inputStyle} placeholder="digite para buscar no cadastro" />
           <datalist id={listaId}>{candidatos.slice(0, 3000).map((p) => <option key={p.id} value={p.nome}>{p.documento || ""}</option>)}</datalist>
-          <div style={{ fontSize: 11, marginTop: 3, color: f.pessoaId ? "#2E7D5B" : MUTED }}>{f.pessoaId ? "✓ do cadastro" : f.fornecedorCliente ? "não está no cadastro (fica só o nome)" : ""}</div>
+          <div style={{ fontSize: 11, marginTop: 3, color: f.pessoaId ? "#2E7D5B" : MUTED, display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+            {f.pessoaId ? "✓ do cadastro" : f.fornecedorCliente.trim() ? <>
+              <span>não está no cadastro</span>
+              <button type="button" onClick={salvarNoCadastro} disabled={cadastrando} style={{ ...btnGhostSmall, padding: "2px 8px", fontSize: 11, color: NAVY, borderColor: NAVY }}>{cadastrando ? "Salvando..." : `+ Salvar no cadastro${f.cnpj.trim() ? " (com CNPJ/CPF)" : ""}`}</button>
+            </> : ""}
+          </div>
         </Field>
         <Field label="CNPJ / CPF"><input value={f.cnpj} onChange={(e) => set("cnpj", e.target.value)} style={inputStyle} /></Field>
         <Field label="Histórico"><input value={f.historico} onChange={(e) => set("historico", e.target.value)} style={inputStyle} /></Field>
@@ -9760,9 +9783,22 @@ function BotaoFoto({ onArquivo, enviando, rotulo = "📷 Foto" }) {
 // campo de equipe: nomes em "chips", com sugestões dos funcionários
 // na escala aparece só o primeiro nome, em maiúsculas (ALEX, FABIO…); a lista mostra o nome completo para escolher
 const primeiroNome = (n) => { const t = String(n || "").trim(); return t.toLowerCase() === "todos" ? "TODOS" : (t.split(/\s+/)[0] || "").toUpperCase(); };
+// nome como fica na equipe: nome completo de funcionário → 1º nome; nome da escala (já curto, em maiúsculas, ex.: JOÃO VYTOR) fica igual
+const nomeEquipe = (n) => { const t = String(n || "").trim(); return t && t === t.toUpperCase() && t.toLowerCase() !== "todos" ? t : primeiroNome(t); };
 function OpcoesNomes({ nomes }) {
   const vistos = new Set();
-  return nomes.map((n) => { const c = primeiroNome(n); if (!c || vistos.has(c)) return null; vistos.add(c); return <option key={n} value={c}>{n}</option>; });
+  return nomes.map((n) => { const c = nomeEquipe(n); if (!c || vistos.has(c)) return null; vistos.add(c); return <option key={n} value={c}>{c === n ? `${n} (prestador)` : n}</option>; });
+}
+// funcionários ativos + pessoas da escala semanal (prestadores/freelas), para os campos de equipe
+async function carregarNomesEquipe(session) {
+  const [fs, eq] = await Promise.all([
+    sbRequest("funcionarios?select=nome&ativo=eq.true&order=nome.asc", session).catch(() => []),
+    sbRequest("escala_equipe?select=nome,origem&ativo=eq.true&order=ordem.asc", session).catch(() => []),
+  ]);
+  const func = (fs || []).map((f) => f.nome);
+  const primeiros = new Set(func.map(primeiroNome));
+  const extras = (eq || []).filter((e) => e.origem !== "funcionario" && !primeiros.has(e.nome)).map((e) => String(e.nome).toUpperCase());
+  return [...func, ...extras];
 }
 // freelancers contratados de uma empresa (fornecedor) + quantidade, sem nomes
 const totalFreelas = (lista) => (lista || []).reduce((a, f) => a + (Number(f.qtd) || 0), 0);
@@ -9791,13 +9827,18 @@ function CampoFreelas({ label, valor, onChange, fornecedores, listaId }) {
 
 function CampoEquipe({ label, valor, onChange, sugestoes, listaId }) {
   const [txt, setTxt] = useState("");
-  const add = () => { const t = primeiroNome(txt); if (t && !valor.map(primeiroNome).includes(t)) onChange([...valor, t]); setTxt(""); };
+  const add = () => {
+    const bruto = txt.trim().toUpperCase();
+    // nome da lista que já é curto (prestador da escala, ex.: JOÃO VYTOR) fica inteiro; o resto vira 1º nome
+    const t = (sugestoes || []).some((n) => n === n.toUpperCase() && n.toUpperCase() === bruto) ? bruto : primeiroNome(txt);
+    if (t && !valor.map(nomeEquipe).includes(t)) onChange([...valor, t]); setTxt("");
+  };
   return (
     <Field label={label}>
       <div style={{ display: "flex", flexWrap: "wrap", gap: 6, alignItems: "center", border: `1px solid ${BORDER}`, borderRadius: 8, padding: 6, background: "#fff", minHeight: 40 }}>
         {valor.map((n) => (
           <span key={n} style={{ background: "#EEF2F8", color: NAVY, borderRadius: 999, padding: "3px 10px", fontSize: 12, fontWeight: 600 }}>
-            {primeiroNome(n)} <button type="button" onClick={() => onChange(valor.filter((x) => x !== n))} style={{ border: "none", background: "none", cursor: "pointer", color: MUTED, padding: 0, marginLeft: 4 }}>×</button>
+            {nomeEquipe(n)} <button type="button" onClick={() => onChange(valor.filter((x) => x !== n))} style={{ border: "none", background: "none", cursor: "pointer", color: MUTED, padding: 0, marginLeft: 4 }}>×</button>
           </span>
         ))}
         <input list={listaId} value={txt} onChange={(e) => setTxt(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); add(); } }} onBlur={add}
@@ -9995,7 +10036,7 @@ function FormOS({ session, setErro, osId, orcamentoInicial, copiarDeOsId, acaoNu
   const setIt = (k, campo, v) => setItens((xs) => xs.map((x) => (x._k === k ? { ...x, [campo]: v } : x)));
 
   useEffect(() => {
-    sbRequest("funcionarios?select=nome&ativo=eq.true&order=nome.asc", session).then((r) => setNomesEquipe((r || []).map((f) => f.nome))).catch(() => {});
+    carregarNomesEquipe(session).then(setNomesEquipe).catch(() => {});
     sbRequest("ordens_servico?select=veiculos&order=criado_em.desc&limit=300", session)
       .then((r) => setVeiculosConhecidos([...new Set((r || []).flatMap((o) => (o.veiculos || []).filter((v) => !v.terceiro && v.veiculo).map((v) => v.veiculo)))].sort()))
       .catch(() => {});
@@ -10209,8 +10250,10 @@ function FormOS({ session, setErro, osId, orcamentoInicial, copiarDeOsId, acaoNu
         <div>
           <CampoEquipe label="Desmontagem" valor={os.equipe_desmontagem || []} onChange={(v) => set("equipe_desmontagem", v)} sugestoes={nomesEquipe} listaId="eq-desm" />
           <CampoFreelas label="Desmontagem" valor={os.freelas_desmontagem} onChange={(v) => set("freelas_desmontagem", v)} fornecedores={fornecedores} listaId="fr-desm" />
-          {(os.equipe_montagem || []).length > 0 && !(os.equipe_desmontagem || []).length && (
-            <button type="button" onClick={() => set("equipe_desmontagem", [...os.equipe_montagem])} style={{ ...btnGhostSmall, fontSize: 11, marginTop: 4 }}>copiar a equipe da montagem</button>
+          {((os.equipe_montagem || []).length > 0 || totalFreelas(os.freelas_montagem) > 0) && (
+            <button type="button" title="Copia a equipe e os freelancers da montagem para a desmontagem (substitui o que estiver aqui)"
+              onClick={() => { set("equipe_desmontagem", [...(os.equipe_montagem || [])]); set("freelas_desmontagem", (os.freelas_montagem || []).map((f) => ({ ...f }))); }}
+              style={{ ...btnGhostSmall, fontSize: 11, marginTop: 4 }}>copiar equipe e freelancers da montagem</button>
           )}
         </div>
       </div>
@@ -10410,7 +10453,7 @@ function LogisticaView({ session, setErro }) {
   const [soPendentes, setSoPendentes] = useState(false);
   const [origem, setOrigem] = useState("todas"); // todas | comercial | sem
   useEffect(() => {
-    sbRequest("funcionarios?select=nome&ativo=eq.true&order=nome.asc", session).then((r) => setNomesEquipe((r || []).map((f) => f.nome))).catch(() => {});
+    carregarNomesEquipe(session).then(setNomesEquipe).catch(() => {});
   }, []); // eslint-disable-line
 
   async function carregar() {
@@ -12554,6 +12597,7 @@ function PessoasCadView({ session, setErro }) {
     try {
       if (editando?.id) await sbRequest(`pessoas?id=eq.${editando.id}`, session, { method: "PATCH", body: payload });
       else await sbRequest("pessoas", session, { method: "POST", body: payload });
+      avisarPessoasMudaram();
       setEditando(null); setVersao((v) => v + 1);
     } catch (e) { setErro(msgSupabase(e)); }
     finally { setSalvando(false); }
