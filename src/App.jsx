@@ -11081,9 +11081,24 @@ function FeriasFolgasLogistica({ session }) {
 const PREFIXO_ESCALA = { montagem: "Mont.", desmontagem: "Desm.", evento: "Evento", carregamento: "Carregar", viagem: "Viagem", visita: "Visita", entrega: "Entrega", retirada: "Retirada", tarefa: "" };
 const lugarEscala = (s) => String(s || "").toLowerCase().replace(/^chega junto\s*[—–-]\s*/, "").replace(/tv vit[oó]ria\s*[—–-]?\s*/g, "").replace(/\(.*?\)/g, "").replace(/\s+/g, " ").trim();
 const chaveEquipe = (n) => String(n || "").trim().toUpperCase();
+// região do lugar: fora da Grande Vitória por cidade; o resto (Vitória, Vila Velha, Serra, Cariacica, Viana, empresa) = "gv"
+const REGIOES_LONGE = [
+  ["Guarapari", /guarapari|mea[ií]pe|peracanga|praia do morro|praias do centro|enseada azul|setiba|muquiçaba|muquicaba/],
+  ["Anchieta / Iriri", /anchieta|iriri|ubu\b|parati/],
+  ["Piúma", /pi[uú]ma/],
+  ["Marataízes / Itapemirim", /marata[ií]zes|itapemirim|itaoca/],
+  ["Linhares / Pontal", /linhares|pontal|regen[cç]ia/],
+  ["São Mateus / Guriri", /guriri|s[aã]o mateus|ita[uú]nas|concei[cç][aã]o da barra/],
+  ["Aracruz", /aracruz|santa cruz|barra do sahy|coqueiral/],
+  ["Montanhas", /pedra azul|domingos martins|venda nova|santa teresa|marechal floriano/],
+  ["Cachoeiro", /cachoeiro/],
+  ["Colatina", /colatina/],
+  ["Norte do estado", /\bnorte\b/],
+];
+const regiaoEscala = (s) => { const t = String(s || "").toLowerCase(); const r = REGIOES_LONGE.find(([, re]) => re.test(t)); return r ? r[0] : "gv"; };
 // nome curto da pessoa na escala: funcionário = 1º nome; freela = dois primeiros nomes (maiúsculas)
 const nomeNaEscala = (nome, freela) => { const ps = String(nome || "").trim().split(/\s+/).filter(Boolean); return (freela ? ps.slice(0, 2) : ps.slice(0, 1)).join(" ").toUpperCase(); };
-const formAtivVazio = (data, pessoas, campanha) => ({ id: null, data, tipo: "montagem", evento: "", descricao: "", hora: "", obs: "", equipe: pessoas || [], campanha: campanha || "" });
+const formAtivVazio = (data, pessoas, campanha) => ({ id: null, data, tipo: "montagem", evento: "", descricao: "", hora: "", obs: "", equipe: pessoas || [], freelas: 0, campanha: campanha || "" });
 function EscalaSemanalLogistica({ session, setErro, lista }) {
   const hoje = diaISO(new Date());
   const [inicioSemana, setInicioSemana] = useState(() => { try { return localStorage.getItem("psv_escala_ini") || "sexta"; } catch { return "sexta"; } });
@@ -11107,6 +11122,8 @@ function EscalaSemanalLogistica({ session, setErro, lista }) {
   const [excluir, setExcluir] = useState(null);
   const meuNome = useMeuNome(session);
   const aus = useAusencias(session, ini, fim, true);
+  const [nomesSug, setNomesSug] = useState([]); // funcionários + prestadores (o mesmo da agenda)
+  useEffect(() => { carregarNomesEquipe(session).then(setNomesSug).catch(() => {}); }, [versao]); // eslint-disable-line
 
   useEffect(() => {
     sbRequest("escala_equipe?select=*&ativo=eq.true&order=ordem.asc", session).then((r) => setEquipe(r || [])).catch(() => setEquipe([]));
@@ -11145,7 +11162,9 @@ function EscalaSemanalLogistica({ session, setErro, lista }) {
   const campanhas = [...new Set([...ativs.map((a) => a.campanha).filter(Boolean), "Verão 2027"])].sort();
   const visiveis = ativs.filter((a) => campanha === "todas" || a.campanha === campanha);
   const ORDEM_TIPO = { carregamento: 0, viagem: 1, montagem: 2, evento: 3, desmontagem: 4 };
-  visiveis.sort((a, b) => a.data.localeCompare(b.data) || (ORDEM_TIPO[a.tipo] ?? 5) - (ORDEM_TIPO[b.tipo] ?? 5) || (a.hora || "99").localeCompare(b.hora || "99"));
+  const temHora = (x) => x.hora && x.hora !== "00:00";
+  // no mesmo dia: pela hora quando as duas têm hora; senão pela ordem natural (carregar, viagem, montagem, evento, desmontagem)
+  visiveis.sort((a, b) => a.data.localeCompare(b.data) || (temHora(a) && temHora(b) ? a.hora.localeCompare(b.hora) : 0) || (ORDEM_TIPO[a.tipo] ?? 5) - (ORDEM_TIPO[b.tipo] ?? 5) || (a.hora || "99").localeCompare(b.hora || "99"));
 
   const porPessoaDia = {};
   visiveis.forEach((a) => a.equipe.forEach((n) => { const k = chaveEquipe(n); if (!k) return; ((porPessoaDia[k] = porPessoaDia[k] || {})[a.data] = porPessoaDia[k][a.data] || []).push(a); }));
@@ -11214,7 +11233,7 @@ function EscalaSemanalLogistica({ session, setErro, lista }) {
     setForm({ ...form, evento: v, descricao });
   }
   function abrirForm(t, d, pessoas) {
-    if (t) setForm({ id: t.id, data: t.data, tipo: t.tipo, evento: t.os_id ? `os:${t.os_id}` : t.orcamento_id ? `orc:${t.orcamento_id}` : "", descricao: t.descricao || "", hora: t.hora ? t.hora.slice(0, 5) : "", obs: t.obs || "", equipe: t.equipe || [], campanha: t.campanha || "" });
+    if (t) setForm({ id: t.id, data: t.data, tipo: t.tipo, evento: t.os_id ? `os:${t.os_id}` : t.orcamento_id ? `orc:${t.orcamento_id}` : "", descricao: t.descricao || "", hora: t.hora ? t.hora.slice(0, 5) : "", obs: t.obs || "", equipe: t.equipe || [], freelas: t.freelas || 0, campanha: t.campanha || "" });
     else setForm(formAtivVazio(d || ini, pessoas, campanha !== "todas" ? campanha : ""));
   }
   async function salvarForm() {
@@ -11222,14 +11241,14 @@ function EscalaSemanalLogistica({ session, setErro, lista }) {
     if (!f.descricao.trim()) { setErro("Escolha o evento ou escreva o local / descrição."); return; }
     setSalvando(true); setErro("");
     const [tipoRef, refId] = (f.evento || "").split(":");
-    const corpo = { data: f.data, tipo: f.tipo, descricao: f.descricao.trim(), hora: f.hora || null, obs: f.obs.trim() || null, equipe: f.equipe, campanha: f.campanha.trim() || null, os_id: tipoRef === "os" ? refId : null, orcamento_id: tipoRef === "orc" ? refId : null };
+    const corpo = { data: f.data, tipo: f.tipo, descricao: f.descricao.trim(), hora: f.hora || null, obs: f.obs.trim() || null, equipe: f.equipe, freelas: Math.max(0, Math.round(Number(f.freelas) || 0)), campanha: f.campanha.trim() || null, os_id: tipoRef === "os" ? refId : null, orcamento_id: tipoRef === "orc" ? refId : null };
     try {
       if (f.id) await sbRequest(`agenda_tarefas?id=eq.${f.id}`, session, { method: "PATCH", body: corpo });
       else {
         // mesma atividade no mesmo dia: só junta as pessoas
         const igual = tarefas.find((t) => t.data === f.data && t.tipo === f.tipo && String(t.descricao || "").trim().toLowerCase() === corpo.descricao.toLowerCase());
-        if (igual) await sbRequest(`agenda_tarefas?id=eq.${igual.id}`, session, { method: "PATCH", body: { equipe: [...new Set([...(igual.equipe || []), ...f.equipe])] } });
-        else await sbRequest("agenda_tarefas", session, { method: "POST", body: { ...corpo, freelas: 0, criado_por_nome: meuNome || null } });
+        if (igual) await sbRequest(`agenda_tarefas?id=eq.${igual.id}`, session, { method: "PATCH", body: { equipe: [...new Set([...(igual.equipe || []), ...f.equipe])], freelas: Math.max(igual.freelas || 0, Number(f.freelas) || 0) } });
+        else await sbRequest("agenda_tarefas", session, { method: "POST", body: { ...corpo, criado_por_nome: meuNome || null } });
       }
       setForm(null); recarregar();
     } catch (e) { setErro(/orcamento_id|viagem|campanha/.test(e.message) ? "Falta atualizar o banco para a escala editável." : msgSupabase(e)); }
@@ -11240,25 +11259,36 @@ function EscalaSemanalLogistica({ session, setErro, lista }) {
     catch (e) { setErro(msgSupabase(e)); }
   }
 
+  // conflito (laranja): folga/férias, ou lugares em regiões diferentes (ex.: Vila Velha × Marataízes).
+  // atenção (amarelo): lugares diferentes na mesma região (ex.: dois pontos da Grande Vitória) — dá para fazer um depois do outro.
   function conflito(k, d, itens) {
-    if (!itens.length) return "";
-    if (folgaDe(k, d)) return "Escalado no dia de folga";
-    const a = ausDe(k, d); if (a && a.tipo !== "folga") return `Escalado de ${TIPOS_AUSENCIA[a.tipo].label.toLowerCase()}`;
-    const eventos = new Set(itens.filter((x) => x.tipo === "evento").map((x) => lugarEscala(x.descricao)));
-    if (eventos.size >= 2) return "Dois eventos em lugares diferentes";
-    if (eventos.size === 1 && itens.some((x) => ["montagem", "viagem", "carregamento"].includes(x.tipo) && !eventos.has(lugarEscala(x.descricao)))) return "Evento e outra atividade em lugares diferentes";
-    return "";
+    if (!itens.length) return null;
+    if (folgaDe(k, d)) return { nivel: "conflito", msg: "Escalado no dia de folga" };
+    const a = ausDe(k, d); if (a && a.tipo !== "folga") return { nivel: "conflito", msg: `Escalado de ${TIPOS_AUSENCIA[a.tipo].label.toLowerCase()}` };
+    const evs = itens.filter((x) => x.tipo === "evento");
+    const lugaresEv = new Set(evs.map((x) => lugarEscala(x.descricao)));
+    const outros = itens.filter((x) => ["montagem", "viagem", "carregamento"].includes(x.tipo) && !lugaresEv.has(lugarEscala(x.descricao)));
+    let pares = [];
+    if (lugaresEv.size >= 2) pares = evs;
+    else if (lugaresEv.size === 1 && outros.length) pares = [...evs, ...outros];
+    if (!pares.length) return null;
+    const regioes = new Set(pares.map((x) => (x.tipo === "carregamento" ? "gv" : regiaoEscala(x.descricao)))); // carregar é na empresa
+    const quais = [...regioes].map((r) => (r === "gv" ? "Grande Vitória" : r)).join(" × ");
+    if (regioes.size >= 2) return { nivel: "conflito", msg: `Lugares distantes no mesmo dia (${quais})` };
+    return { nivel: "atencao", msg: `Atenção: dois lugares no mesmo dia (${quais}) — confira os horários` };
   }
   const textoAtiv = (a) => `${PREFIXO_ESCALA[a.tipo] ? PREFIXO_ESCALA[a.tipo] + " " : ""}${a.descricao}${a.hora && a.hora !== "00:00" ? ` (${a.hora})` : ""}`;
-  const nConflitos = linhas.reduce((s, k) => s + dias.filter((d) => conflito(k, d, (porPessoaDia[k] || {})[d] || [])).length, 0);
-  const VERDE = "#C6EFCE", LARANJA = "#FFC7A0", VERMELHO = "#F8D0D0";
+  const contaNivel = (nv) => linhas.reduce((s, k) => s + dias.filter((d) => conflito(k, d, (porPessoaDia[k] || {})[d] || [])?.nivel === nv).length, 0);
+  const nConflitos = contaNivel("conflito"), nAtencao = contaNivel("atencao");
+  const VERDE = "#C6EFCE", LARANJA = "#FFC7A0", VERMELHO = "#F8D0D0", AMARELO = "#FFF1B8";
+  const corConflito = (c) => (c?.nivel === "conflito" ? LARANJA : AMARELO);
   const cabDia = (d) => { const wd = new Date(`${d}T12:00:00`).getDay(); return `${DIAS_SEMANA[wd]} ${d.slice(8, 10)}/${d.slice(5, 7)}`; };
 
   function imprimir() {
     const e = (v) => String(v ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
     const grade = linhas.map((k) => `<tr><th class="n">${e(k)}</th>${dias.map((d) => {
       const it = (porPessoaDia[k] || {})[d] || []; const c = conflito(k, d, it); const fol = folgaDe(k, d); const a = ausDe(k, d);
-      const bg = c ? LARANJA : fol ? VERDE : a && a.tipo !== "folga" ? VERMELHO : "#fff";
+      const bg = c ? corConflito(c) : fol ? VERDE : a && a.tipo !== "folga" ? VERMELHO : "#fff";
       const txt = it.length ? it.map(textoAtiv).map(e).join("<br>") : fol ? "FOLGA" : a ? e(TIPOS_AUSENCIA[a.tipo].label.toUpperCase()) : "";
       return `<td style="background:${bg}">${txt}</td>`;
     }).join("")}</tr>`).join("");
@@ -11269,7 +11299,7 @@ function EscalaSemanalLogistica({ session, setErro, lista }) {
       table { width: 100%; border-collapse: collapse; } th, td { border: 1px solid #999; padding: 4px 5px; vertical-align: top; text-align: left; } th { background: #1F3864; color: #fff; } th.n { background: #D9E1F2; color: #111; width: 90px; }
       tr { page-break-inside: avoid; }</style></head><body>
       <h1>ESCALA – ${e(fmtDataBR(ini))} a ${e(fmtDataBR(fim))}${campanha !== "todas" ? " · " + e(campanha) : ""}</h1>
-      <div class="sub">Verde = folga · Laranja = conflito (pessoa em dois lugares ao mesmo tempo) · Vermelho = férias/atestado</div>
+      <div class="sub">Verde = folga · Amarelo = atenção (dois lugares na mesma região, conferir horário) · Laranja = conflito (lugares distantes, ou escalado de folga) · Vermelho = férias/atestado</div>
       <table><tr><th>Equipe</th>${dias.map((d) => `<th>${e(cabDia(d))}</th>`).join("")}</tr>${grade}</table>
       <h2>ATIVIDADES DA SEMANA</h2><table><tr><th>Data</th><th>Dia</th><th>Tipo</th><th>Local</th><th>Equipe</th><th>Obs. / Horário</th></tr>${lst}</table>
       <script>window.onload = () => window.print();<\/script></body></html>`;
@@ -11336,14 +11366,15 @@ function EscalaSemanalLogistica({ session, setErro, lista }) {
           <Field label="Campanha"><input list="dl-campanhas-esc" value={f.campanha} onChange={(e) => setForm({ ...f, campanha: e.target.value })} style={inputStyle} placeholder="Verão 2027" /><datalist id="dl-campanhas-esc">{campanhas.map((c) => <option key={c} value={c} />)}</datalist></Field>
         </div>
         <div style={{ marginTop: 10 }}>
-          <div style={{ fontSize: 12, color: MUTED, marginBottom: 4 }}>Equipe (clique para escalar / tirar)</div>
-          <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-            {sugestoes.map((n) => { const on = f.equipe.map(chaveEquipe).includes(n); const fol = folgaDe(n, f.data); const a = ausDe(n, f.data); return (
-              <button key={n} type="button" onClick={() => setForm({ ...f, equipe: on ? f.equipe.filter((x) => chaveEquipe(x) !== n) : [...f.equipe, n] })}
-                style={{ padding: "4px 10px", borderRadius: 999, fontSize: 12, fontWeight: 700, cursor: "pointer", border: `1px solid ${on ? NAVY : BORDER}`, background: on ? NAVY : fol ? VERDE : a && a.tipo !== "folga" ? VERMELHO : "#fff", color: on ? "#fff" : TEXT }}
-                title={fol ? "de folga neste dia" : a ? TIPOS_AUSENCIA[a.tipo].label : ""}>{on ? "✓ " : ""}{n}{origemDe(n) === "freela" ? " · freela" : ""}</button>
-            ); })}
+          <div style={{ display: "grid", gridTemplateColumns: "minmax(280px, 1fr) 130px", gap: 10, alignItems: "start" }}>
+            <CampoEquipe label="Equipe (funcionários e prestadores — nome + Enter)" valor={f.equipe} onChange={(v) => setForm({ ...f, equipe: v })}
+              sugestoes={[...new Set([...nomesSug, ...sugestoes.filter((n) => n !== "FREELANCER")])]} listaId="esc-eq" />
+            <Field label="Freelas (qtd)"><input type="number" min="0" value={f.freelas || 0} onChange={(e) => setForm({ ...f, freelas: e.target.value })} style={inputStyle} /></Field>
           </div>
+          {(() => {
+            const fora = f.equipe.map(chaveEquipe).map((n) => ({ n, fol: folgaDe(n, f.data), a: ausDe(n, f.data) })).filter((x) => x.fol || (x.a && x.a.tipo !== "folga"));
+            return fora.length > 0 && <div style={{ fontSize: 12, color: "#B35A00", fontWeight: 700, marginTop: 6 }}>⚠ {fora.map((x) => `${x.n} (${x.fol ? "folga" : TIPOS_AUSENCIA[x.a.tipo].label.toLowerCase()})`).join(", ")} neste dia</div>;
+          })()}
         </div>
         <div style={{ display: "flex", gap: 8, marginTop: 12, alignItems: "center", flexWrap: "wrap" }}>
           <button onClick={salvarForm} disabled={salvando} style={btnPrimary}><Save size={14} /> {salvando ? "Salvando..." : "Salvar"}</button>
@@ -11408,9 +11439,11 @@ function EscalaSemanalLogistica({ session, setErro, lista }) {
       <div style={{ display: "flex", gap: 14, fontSize: 12, color: MUTED, marginBottom: 8, flexWrap: "wrap", alignItems: "center" }}>
         <span>Clique num quadro para escalar, editar ou marcar folga.</span>
         <span><span style={{ display: "inline-block", width: 12, height: 12, background: VERDE, borderRadius: 2, verticalAlign: "middle" }} /> folga</span>
-        <span><span style={{ display: "inline-block", width: 12, height: 12, background: LARANJA, borderRadius: 2, verticalAlign: "middle" }} /> conflito</span>
+        <span><span style={{ display: "inline-block", width: 12, height: 12, background: AMARELO, borderRadius: 2, verticalAlign: "middle" }} /> atenção (mesma região)</span>
+        <span><span style={{ display: "inline-block", width: 12, height: 12, background: LARANJA, borderRadius: 2, verticalAlign: "middle" }} /> conflito (lugares distantes ou de folga)</span>
         <span><span style={{ display: "inline-block", width: 12, height: 12, background: VERMELHO, borderRadius: 2, verticalAlign: "middle" }} /> férias / atestado</span>
-        {nConflitos > 0 && <b style={{ color: "#B35A00" }}>⚠ {nConflitos} conflito(s) nesta semana</b>}
+        {nConflitos > 0 && <b style={{ color: "#B35A00" }}>⚠ {nConflitos} conflito(s)</b>}
+        {nAtencao > 0 && <b style={{ color: "#8A6D1F" }}>● {nAtencao} atenção</b>}
       </div>
 
       {painelPessoa()}
@@ -11442,15 +11475,15 @@ function EscalaSemanalLogistica({ session, setErro, lista }) {
                   const fol = folgaDe(k, d);
                   const a = ausDe(k, d);
                   const aberto = cel && cel.k === k && cel.d === d;
-                  const bg = c ? LARANJA : fol ? VERDE : a && a.tipo !== "folga" ? VERMELHO : "#fff";
+                  const bg = c ? corConflito(c) : fol ? VERDE : a && a.tipo !== "folga" ? VERMELHO : "#fff";
                   return (
-                    <td key={d} title={c || "Clique para editar"} onClick={() => { setCel({ k, d }); setForm(null); }}
+                    <td key={d} title={c?.msg || "Clique para editar"} onClick={() => { setCel({ k, d }); setForm(null); }}
                       style={{ padding: "6px 7px", fontSize: 12, verticalAlign: "top", background: bg, borderLeft: `1px solid ${BORDER}`, lineHeight: 1.35, cursor: "pointer", outline: aberto ? `2px solid ${NAVY}` : "none", outlineOffset: -2, minHeight: 34 }}>
-                      {it.map((x) => <div key={x.chave} style={{ marginBottom: 3 }} title={x.obs ? `Obs.: ${x.obs}` : undefined}><b style={{ color: tipoTarefa(x.tipo).cor }}>{PREFIXO_ESCALA[x.tipo]}</b> {x.descricao}{x.hora && x.hora !== "00:00" ? <span style={{ color: MUTED }}> ({x.hora})</span> : null}{x.obs ? <span style={{ marginLeft: 3 }}>📝</span> : null}</div>)}
+                      {it.map((x) => <div key={x.chave} style={{ marginBottom: 3 }} title={x.obs ? `Obs.: ${x.obs}` : undefined}><b style={{ color: tipoTarefa(x.tipo).cor }}>{PREFIXO_ESCALA[x.tipo]}</b> {x.descricao}{x.hora && x.hora !== "00:00" ? <span style={{ color: MUTED }}> ({x.hora})</span> : null}{x.freelas > 0 ? <span style={{ color: MUTED }}> · +{x.freelas} freela{x.freelas > 1 ? "s" : ""}</span> : null}{x.obs ? <span style={{ marginLeft: 3 }}>📝</span> : null}</div>)}
                       {!it.length && fol && <b style={{ color: OK }}>FOLGA</b>}
                       {!it.length && !fol && a && <b style={{ color: "#C62828" }}>{TIPOS_AUSENCIA[a.tipo].label.toUpperCase()}</b>}
                       {!it.length && !fol && !a && <span style={{ color: "#D0D5DD" }}>+</span>}
-                      {c && <div style={{ fontSize: 10, color: "#8A4200", fontWeight: 700 }}>⚠ {c}</div>}
+                      {c && <div style={{ fontSize: 10, color: c.nivel === "conflito" ? "#8A4200" : "#7A6200", fontWeight: 700 }}>{c.nivel === "conflito" ? "⚠" : "●"} {c.msg}</div>}
                     </td>
                   );
                 })}
