@@ -4131,7 +4131,10 @@ function calcularComposicao(itens, p, ajuste) {
   // lucro em R$ e em % sobre (custos + BV + Simples + comissão) — o "markup sobre o custo"
   const lucroR = precoFinal - (total6 + bvR + simplesR + comissaoR);
   const lucroSobreCusto = precoFinal - lucroR > 0 ? lucroR / (precoFinal - lucroR) : 0;
-  return { totalLona, totalOutros, totalSub, total3, total4, total6, divisor, precoVenda, precoFinal, bvR, simplesR, comissaoR, margemR, lucroPct, lucroR, lucroSobreCusto };
+  // markup (demonstrativo): preço de venda final ÷ total de custos (Total 6)
+  const markupMult = total6 > 0 ? precoFinal / total6 : 0;
+  const markupPct = total6 > 0 ? markupMult - 1 : 0;
+  return { totalLona, totalOutros, totalSub, total3, total4, total6, divisor, precoVenda, precoFinal, bvR, simplesR, comissaoR, margemR, lucroPct, lucroR, lucroSobreCusto, markupMult, markupPct };
 }
 
 function itemFromRow(r) {
@@ -4260,7 +4263,7 @@ function gerarPdfComposicao({ orc, itens, calc, params, ajuste, numeroOr, modo, 
       ${linhaR(`BV (${num(params.bv * 100)}%)`, brlR(calc.bvR))}
       ${linhaR(`Simples (${num(params.simples * 100)}%)`, brlR(calc.simplesR))}
       ${linhaR(`Comissão (${num(params.comissao * 100)}%)`, brlR(calc.comissaoR))}
-      ${linhaR(params.modo === "custo" ? `Margem de contribuição — markup ${num((params.markup || 0) * 100)}% sobre custo + impostos` : `Margem de contribuição (${num(params.margem * 100)}% da venda)`, brlR(calc.margemR))}
+      ${linhaR(`Margem de contribuição (${num(params.margem * 100)}% da venda)`, brlR(calc.margemR))}
     </tbody></table>
     <div class="faixa" style="background:#ED1C24">VALOR FINAL</div>
     <table class="resumo"><tbody>
@@ -4269,7 +4272,8 @@ function gerarPdfComposicao({ orc, itens, calc, params, ajuste, numeroOr, modo, 
       ${descontoFinal > 0 ? linhaR("Desconto final ao cliente", "− " + brlR(descontoFinal)) : ""}
       ${linhaR("PREÇO DE VENDA FINAL", brlR(calc.precoFinal), true)}
       ${linhaR("MARGEM DE CONTRIBUIÇÃO (% da venda)", `${(calc.lucroPct * 100).toFixed(2).replace(".", ",")}%`, true)}
-      ${linhaR("MARKUP REALIZADO (sobre custo + impostos)", `${(calc.lucroSobreCusto * 100).toFixed(2).replace(".", ",")}%`, true)}
+      ${linhaR("MARKUP MULTIPLICADOR (preço ÷ custos)", calc.markupMult > 0 ? `${calc.markupMult.toFixed(2).replace(".", ",")}×` : "—", true)}
+      ${linhaR("% MARKUP (sobre os custos)", calc.markupMult > 0 ? `${(calc.markupPct * 100).toFixed(2).replace(".", ",")}%` : "—", true)}
     </tbody></table>`;
 
   const totalCliente = `<div class="total-cliente"><span>VALOR TOTAL</span><b>${esc(brlR(calc.precoFinal))}</b></div>`;
@@ -4514,9 +4518,9 @@ function ComposicaoOrcamentoBase({ orcamentoId, session, setErro, onVoltar, vers
   const [bv, setBv] = useState("0");
   const [simples, setSimples] = useState("12");
   const [comissao, setComissao] = useState("0");
-  const [margem, setMargem] = useState("55,5");
+  const [margem, setMargem] = useState("37,5"); // = markup de 60% sobre custos + impostos (meta)
   // como o lucro é informado: "custo" = markup sobre (custos + impostos); "venda" = % do preço de venda (modo antigo)
-  const [modoMargem, setModoMargem] = useState("custo");
+  const [modoMargem] = useState("venda"); // preço sempre pela margem de contribuição; markup só demonstrativo
   const [markup, setMarkup] = useState("60");
   const [ajuste, setAjuste] = useState("0");
   const [catalogo, setCatalogo] = useState([]);
@@ -4591,8 +4595,8 @@ function ComposicaoOrcamentoBase({ orcamentoId, session, setErro, onVoltar, vers
           const pct = (f) => String(Math.round(Number(f || 0) * 10000) / 100).replace(".", ",");
           setBv(pct(row.bv_pct)); setSimples(pct(row.simples_pct)); setComissao(pct(row.comissao_pct)); setMargem(pct(row.margem_pct));
           // orçamentos antigos ficam como foram salvos (% da venda); composição nova já abre em markup sobre o custo
-          if (row.margem_modo === "custo") { setModoMargem("custo"); setMarkup(pct(row.markup_pct)); }
-          else if (row.tem_composicao) setModoMargem("venda");
+          // o preço é sempre formado pela margem de contribuição; orçamento salvo em markup abre com a margem equivalente (mesmo preço)
+          if (row.margem_modo === "custo" && row.markup_pct != null) { const m = Number(row.markup_pct); setMargem(pct(m > -1 ? m / (1 + m) : 0)); }
           setAjuste(String(Number(row.ajuste || 0)).replace(".", ","));
           setDescontoFinal(Number(row.desconto_final) ? String(Number(row.desconto_final)).replace(".", ",") : "");
           setMostrarDesc(!!row.mostrar_desconto);
@@ -4610,12 +4614,6 @@ function ComposicaoOrcamentoBase({ orcamentoId, session, setErro, onVoltar, vers
     modo: modoMargem, markup: modoMargem === "custo" ? markupF : null };
   // troca de modo mantendo o mesmo preço
   const fmtPct = (f) => String(Math.round(f * 10000) / 100).replace(".", ",");
-  const trocarModoMargem = (novo) => {
-    if (novo === modoMargem) return;
-    if (novo === "custo") { const m = numBR(margem) / 100; setMarkup(fmtPct(m < 1 ? m / (1 - m) : 0)); }
-    else setMargem(fmtPct(params.margem));
-    setModoMargem(novo); setSalvo(false);
-  };
   const descFinalR = (() => { const v = numDigitado(descontoFinal); return isNaN(v) ? 0 : Math.max(0, Math.round(v * 100) / 100); })();
   // preço antes do desconto final (o que já estava fechado) e preço final já com o desconto
   const calcSemDesc = useMemo(() => calcularComposicao(itens, params, numBR(ajuste)), [itens, bv, simples, comissao, margem, ajuste, modoMargem, markup]); // eslint-disable-line
@@ -4970,26 +4968,10 @@ function ComposicaoOrcamentoBase({ orcamentoId, session, setErro, onVoltar, vers
               <LinhaPct rotulo="BV" valor={bv} setValor={setBv} valorR={calc.bvR} onEdit={() => setSalvo(false)} />
               <LinhaPct rotulo="Simples" valor={simples} setValor={setSimples} valorR={calc.simplesR} onEdit={() => setSalvo(false)} />
               <LinhaPct rotulo="Comissão" valor={comissao} setValor={setComissao} valorR={calc.comissaoR} onEdit={() => setSalvo(false)} />
-              <tr>
-                <td colSpan={3} style={{ padding: "8px 12px 2px", fontSize: 12 }}>
-                  <span style={{ color: MUTED, marginRight: 8 }}>Formar o preço por:</span>
-                  {[["custo", "markup sobre o custo"], ["venda", "margem de contribuição (% da venda)"]].map(([k, rot]) => (
-                    <label key={k} style={{ marginRight: 12, cursor: "pointer", fontWeight: modoMargem === k ? 700 : 400 }}>
-                      <input type="radio" name="modoMargem" checked={modoMargem === k} onChange={() => trocarModoMargem(k)} /> {rot}
-                    </label>
-                  ))}
-                </td>
-              </tr>
-              {modoMargem === "custo" ? (
-                <LinhaPct rotulo="Markup (sobre custo + impostos)" valor={markup} setValor={setMarkup} valorR={calc.margemR} verde onEdit={() => setSalvo(false)} />
-              ) : (
-                <LinhaPct rotulo="Margem de contribuição (% da venda)" valor={margem} setValor={setMargem} valorR={calc.margemR} verde onEdit={() => setSalvo(false)} />
-              )}
+              <LinhaPct rotulo="Margem de contribuição (% da venda)" valor={margem} setValor={setMargem} valorR={calc.margemR} verde onEdit={() => setSalvo(false)} />
               <tr>
                 <td colSpan={3} style={{ padding: "2px 12px 8px", fontSize: 11, color: MUTED, textAlign: "right" }}>
-                  {modoMargem === "custo"
-                    ? `Margem de contribuição = ${markup || 0}% em cima de custos + BV + Simples + comissão (equivale a ${fmtPct(params.margem)}% do preço de venda). Ainda não desconta o custo fixo.`
-                    : `Equivale a markup de ${fmtPct(params.margem < 1 ? params.margem / (1 - params.margem) : 0)}% sobre custos + impostos. Ainda não desconta o custo fixo.`}
+                  Equivale a markup de {calc.markupMult > 0 ? `${calc.markupMult.toFixed(2).replace(".", ",")}× (${(calc.markupPct * 100).toFixed(1).replace(".", ",")}%)` : "—"} sobre os custos. Ainda não desconta o custo fixo.
                 </td>
               </tr>
             </tbody>
@@ -5038,8 +5020,12 @@ function ComposicaoOrcamentoBase({ orcamentoId, session, setErro, onVoltar, vers
               <td style={{ ...CELULA_CALCULADA, width: 220, background: "#DD0806", color: "#fff", fontWeight: 700 }}>{(calc.lucroPct * 100).toFixed(2).replace(".", ",")}%</td>
             </tr>
             <tr>
-              <td style={{ padding: "8px 12px", textAlign: "right", fontWeight: 700 }}>% MARKUP REALIZADO<div style={{ fontSize: 11, fontWeight: 400, color: MUTED }}>em cima de custos + BV + Simples + comissão · {brl(calc.lucroR)}</div></td>
-              <td style={{ ...CELULA_CALCULADA, width: 220, background: "#2E7D5B", color: "#fff", fontWeight: 700 }}>{(calc.lucroSobreCusto * 100).toFixed(2).replace(".", ",")}%</td>
+              <td style={{ padding: "8px 12px", textAlign: "right", fontWeight: 700 }}>MARKUP MULTIPLICADOR<div style={{ fontSize: 11, fontWeight: 400, color: MUTED }}>demonstrativo · preço de venda final ÷ total de custos ({brl(calc.total6)})</div></td>
+              <td style={{ ...CELULA_CALCULADA, width: 220, background: "#2E7D5B", color: "#fff", fontWeight: 700 }}>{calc.markupMult > 0 ? `${calc.markupMult.toFixed(2).replace(".", ",")}×` : "—"}</td>
+            </tr>
+            <tr>
+              <td style={{ padding: "8px 12px", textAlign: "right", fontWeight: 700 }}>% MARKUP<div style={{ fontSize: 11, fontWeight: 400, color: MUTED }}>demonstrativo · quanto o preço está acima do total de custos</div></td>
+              <td style={{ ...CELULA_CALCULADA, width: 220, background: "#2E7D5B", color: "#fff", fontWeight: 700 }}>{calc.markupMult > 0 ? `${(calc.markupPct * 100).toFixed(2).replace(".", ",")}%` : "—"}</td>
             </tr>
           </tbody>
         </table>
