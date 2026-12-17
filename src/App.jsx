@@ -11438,11 +11438,14 @@ function EscalaSemanalLogistica({ session, setErro, lista }) {
   }
 
   // impressão individual: uma folha por colaborador, letras grandes, para entregar à pessoa
+  const [impPessoa, setImpPessoa] = useState("todos");
   const temAlgoNaSemana = (k) => dias.some((d) => ((porPessoaDia[k] || {})[d] || []).length || folgaDe(k, d) || ausDe(k, d));
   function imprimirPorPessoa(quem) {
     const e = (v) => String(v ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
-    const pessoas = quem === "todos" ? linhas.filter(temAlgoNaSemana) : [quem];
-    if (!pessoas.length) { setErro("Ninguém tem atividade, folga ou férias nesta semana."); return; }
+    const pessoas = quem === "todos" ? linhas.filter(temAlgoNaSemana) : linhas.includes(quem) ? [quem] : [];
+    if (!pessoas.length) { alert("Ninguém tem atividade, folga ou férias nesta semana."); return; }
+    const w = window.open("", "_blank");
+    if (!w) { alert("O navegador bloqueou a janela de impressão. Libere pop-ups para este site e tente de novo."); return; }
     const folhas = pessoas.map((k) => {
       const celulas = dias.map((d) => {
         const it = (porPessoaDia[k] || {})[d] || []; const fol = folgaDe(k, d); const a = ausDe(k, d);
@@ -11477,7 +11480,6 @@ function EscalaSemanalLogistica({ session, setErro, lista }) {
       .rod { display: flex; justify-content: space-between; font-size: 14px; margin-top: 10px; color: #333; }
       * { -webkit-print-color-adjust: exact; print-color-adjust: exact; }</style></head><body>${folhas}
       <script>window.onload = () => window.print();<\/script></body></html>`;
-    const w = window.open("", "_blank"); if (!w) { setErro("O navegador bloqueou a janela de impressão."); return; }
     w.document.write(html); w.document.close();
   }
 
@@ -11608,11 +11610,13 @@ function EscalaSemanalLogistica({ session, setErro, lista }) {
             <option value="segunda">Segunda a domingo</option>
           </select>
           <button onClick={imprimir} style={btnGhostSmall}>🖨 Imprimir</button>
-          <select value="" onChange={(ev) => { if (ev.target.value) imprimirPorPessoa(ev.target.value); }} style={{ ...selStyle, width: "auto" }} title="Uma folha por colaborador, com letras grandes, para entregar">
-            <option value="">🖨 Por colaborador…</option>
-            <option value="todos">Todos com escala na semana ({linhas.filter(temAlgoNaSemana).length})</option>
-            {linhas.map((k) => <option key={k} value={k}>{k}</option>)}
-          </select>
+          <span style={{ display: "inline-flex", border: `1px solid ${BORDER}`, borderRadius: 7, overflow: "hidden" }} title="Uma folha por colaborador, com letras grandes, para entregar">
+            <select value={impPessoa} onChange={(ev) => setImpPessoa(ev.target.value)} style={{ ...selStyle, width: "auto", border: "none", borderRadius: 0 }}>
+              <option value="todos">Todos com escala ({linhas.filter(temAlgoNaSemana).length})</option>
+              {linhas.map((k) => <option key={k} value={k}>{k}</option>)}
+            </select>
+            <button onClick={() => imprimirPorPessoa(impPessoa)} style={{ ...btnGhostSmall, border: "none", borderLeft: `1px solid ${BORDER}`, borderRadius: 0 }}>🖨 Por colaborador</button>
+          </span>
         </div>
       </div>
       <div style={{ display: "flex", gap: 14, fontSize: 12, color: MUTED, marginBottom: 8, flexWrap: "wrap", alignItems: "center" }}>
