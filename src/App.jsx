@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useMemo, useRef } from "react";
+import { createPortal } from "react-dom";
 import { Users, Clock, FileBarChart, Plus, Trash2, Upload, X, Save, Briefcase, LogOut, Loader2, Search, TrendingUp, UserCog, Wallet, Wrench, Truck, Eye, EyeOff } from "lucide-react";
 
 // =========================================================
@@ -11439,13 +11440,13 @@ function EscalaSemanalLogistica({ session, setErro, lista }) {
 
   // impressão individual: uma folha por colaborador, letras grandes, para entregar à pessoa
   const [impPessoa, setImpPessoa] = useState("todos");
+  const [previa, setPrevia] = useState(null); // html das folhas individuais
   const temAlgoNaSemana = (k) => dias.some((d) => ((porPessoaDia[k] || {})[d] || []).length || folgaDe(k, d) || ausDe(k, d));
+  // monta as folhas (uma por pessoa); mostra numa prévia na própria tela — sem janela nova, que o iPhone bloqueia
   function imprimirPorPessoa(quem) {
     const e = (v) => String(v ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
     const pessoas = quem === "todos" ? linhas.filter(temAlgoNaSemana) : linhas.includes(quem) ? [quem] : [];
     if (!pessoas.length) { alert("Ninguém tem atividade, folga ou férias nesta semana."); return; }
-    const w = window.open("", "_blank");
-    if (!w) { alert("O navegador bloqueou a janela de impressão. Libere pop-ups para este site e tente de novo."); return; }
     const folhas = pessoas.map((k) => {
       const celulas = dias.map((d) => {
         const it = (porPessoaDia[k] || {})[d] || []; const fol = folgaDe(k, d); const a = ausDe(k, d);
@@ -11453,35 +11454,47 @@ function EscalaSemanalLogistica({ session, setErro, lista }) {
         const conteudo = it.length
           ? it.map((x) => {
               const junto = x.equipe.filter((n) => chaveEquipe(n) !== k);
-              return `<div class="at"><div class="tp" style="color:${tipoTarefa(x.tipo).cor}">${e(tipoTarefa(x.tipo).label.toUpperCase())}${x.hora && x.hora !== "00:00" ? ` · ${e(x.hora)}` : ""}</div>`
-                + `<div class="ds">${e(x.descricao)}</div>`
-                + (x.obs ? `<div class="ob">${e(x.obs)}</div>` : "")
-                + (junto.length || x.freelas ? `<div class="jt">Com: ${e(junto.join(", "))}${x.freelas ? `${junto.length ? " + " : ""}${x.freelas} freela(s)` : ""}</div>` : "")
+              return `<div class="psvp-at"><div class="psvp-tp" style="color:${tipoTarefa(x.tipo).cor}">${e(tipoTarefa(x.tipo).label.toUpperCase())}${x.hora && x.hora !== "00:00" ? ` · ${e(x.hora)}` : ""}</div>`
+                + `<div class="psvp-ds">${e(x.descricao)}</div>`
+                + (x.obs ? `<div class="psvp-ob">${e(x.obs)}</div>` : "")
+                + (junto.length || x.freelas ? `<div class="psvp-jt">Com: ${e(junto.join(", "))}${x.freelas ? `${junto.length ? " + " : ""}${x.freelas} freela(s)` : ""}</div>` : "")
                 + `</div>`;
             }).join("")
-          : `<div class="vz">${fol ? "FOLGA" : a ? e(TIPOS_AUSENCIA[a.tipo].label.toUpperCase()) : "—"}</div>`;
+          : `<div class="psvp-vz">${fol ? "FOLGA" : a ? e(TIPOS_AUSENCIA[a.tipo].label.toUpperCase()) : "—"}</div>`;
         return `<td style="background:${bg}">${conteudo}</td>`;
       }).join("");
-      return `<section class="folha"><div class="topo"><div><div class="nome">${e(k)}</div><div class="sem">Escala de ${e(fmtDataBR(ini))} a ${e(fmtDataBR(fim))}${campanha !== "todas" ? " · " + e(campanha) : ""}</div></div><div class="marca">PROSIGN</div></div>
+      return `<section class="psvp-folha"><div class="psvp-topo"><div><div class="psvp-nome">${e(k)}</div><div class="psvp-sem">Escala de ${e(fmtDataBR(ini))} a ${e(fmtDataBR(fim))}${campanha !== "todas" ? " · " + e(campanha) : ""}</div></div><div class="psvp-marca">PROSIGN</div></div>
         <table><tr>${dias.map((d) => `<th>${e(cabDia(d))}</th>`).join("")}</tr><tr>${celulas}</tr></table>
-        <div class="rod"><span>Verde = folga · Vermelho = férias / atestado</span><span>Recebi: _______________________________ &nbsp; Data: ___/___/______</span></div></section>`;
+        <div class="psvp-rod"><span>Verde = folga · Vermelho = férias / atestado</span><span>Recebi: _______________________________ &nbsp; Data: ___/___/______</span></div></section>`;
     }).join("");
-    const html = `<!doctype html><html lang="pt-BR"><head><meta charset="utf-8"><title>Escala individual ${e(fmtDataBR(ini))}</title><style>
-      @page { size: A4 landscape; margin: 10mm; } body { font-family: Arial, sans-serif; color: #111; margin: 0; }
-      .folha { page-break-after: always; break-after: page; } .folha:last-child { page-break-after: auto; break-after: auto; }
-      .topo { display: flex; justify-content: space-between; align-items: flex-end; border-bottom: 4px solid #1F3864; padding-bottom: 6px; margin-bottom: 10px; }
-      .nome { font-size: 40px; font-weight: 800; letter-spacing: 1px; } .sem { font-size: 20px; color: #333; margin-top: 2px; } .marca { font-size: 18px; font-weight: 800; color: #1F3864; }
-      table { width: 100%; border-collapse: collapse; table-layout: fixed; } th, td { border: 2px solid #555; vertical-align: top; text-align: left; padding: 8px; }
-      th { background: #1F3864; color: #fff; font-size: 19px; text-align: center; } td { height: 128mm; }
-      .at { margin-bottom: 12px; padding-bottom: 10px; border-bottom: 1px dashed #999; } .at:last-child { border-bottom: none; }
-      .tp { font-size: 16px; font-weight: 800; } .ds { font-size: 19px; font-weight: 700; line-height: 1.2; margin-top: 3px; }
-      .ob { font-size: 15px; margin-top: 5px; background: #FFF6CC; padding: 3px 4px; } .jt { font-size: 14px; color: #333; margin-top: 5px; }
-      .vz { font-size: 24px; font-weight: 800; text-align: center; margin-top: 40px; color: #333; }
-      .rod { display: flex; justify-content: space-between; font-size: 14px; margin-top: 10px; color: #333; }
-      * { -webkit-print-color-adjust: exact; print-color-adjust: exact; }</style></head><body>${folhas}
-      <script>window.onload = () => window.print();<\/script></body></html>`;
-    w.document.write(html); w.document.close();
+    setPrevia(folhas);
   }
+  const CSS_PREVIA = `
+    #psv-print-overlay { position: fixed; inset: 0; z-index: 99999; background: #E9ECF1; overflow: auto; -webkit-overflow-scrolling: touch; font-family: Arial, sans-serif; color: #111; }
+    #psv-print-overlay .psvp-barra { position: sticky; top: 0; left: 0; display: flex; gap: 10px; align-items: center; padding: 10px 14px; background: #1F3864; color: #fff; z-index: 2; }
+    #psv-print-overlay .psvp-barra button { font-size: 16px; font-weight: 700; padding: 10px 18px; border-radius: 8px; border: none; cursor: pointer; }
+    #psv-print-overlay .psvp-papel { width: 1040px; margin: 14px auto; }
+    #psv-print-overlay .psvp-folha { background: #fff; padding: 14px; margin-bottom: 14px; box-shadow: 0 1px 4px rgba(0,0,0,.15); page-break-after: always; break-after: page; }
+    #psv-print-overlay .psvp-folha:last-child { page-break-after: auto; break-after: auto; }
+    #psv-print-overlay .psvp-topo { display: flex; justify-content: space-between; align-items: flex-end; border-bottom: 4px solid #1F3864; padding-bottom: 6px; margin-bottom: 10px; }
+    #psv-print-overlay .psvp-nome { font-size: 40px; font-weight: 800; letter-spacing: 1px; } #psv-print-overlay .psvp-sem { font-size: 20px; color: #333; margin-top: 2px; } #psv-print-overlay .psvp-marca { font-size: 18px; font-weight: 800; color: #1F3864; }
+    #psv-print-overlay table { width: 100%; border-collapse: collapse; table-layout: fixed; } #psv-print-overlay th, #psv-print-overlay td { border: 2px solid #555; vertical-align: top; text-align: left; padding: 8px; }
+    #psv-print-overlay th { background: #1F3864; color: #fff; font-size: 19px; text-align: center; } #psv-print-overlay td { height: 125mm; }
+    #psv-print-overlay .psvp-at { margin-bottom: 12px; padding-bottom: 10px; border-bottom: 1px dashed #999; } #psv-print-overlay .psvp-at:last-child { border-bottom: none; }
+    #psv-print-overlay .psvp-tp { font-size: 16px; font-weight: 800; } #psv-print-overlay .psvp-ds { font-size: 19px; font-weight: 700; line-height: 1.2; margin-top: 3px; }
+    #psv-print-overlay .psvp-ob { font-size: 15px; margin-top: 5px; background: #FFF6CC; padding: 3px 4px; } #psv-print-overlay .psvp-jt { font-size: 14px; color: #333; margin-top: 5px; }
+    #psv-print-overlay .psvp-vz { font-size: 24px; font-weight: 800; text-align: center; margin-top: 40px; color: #333; }
+    #psv-print-overlay .psvp-rod { display: flex; justify-content: space-between; font-size: 14px; margin-top: 10px; color: #333; }
+    #psv-print-overlay * { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+    @page { size: A4 landscape; margin: 10mm; }
+    @media print {
+      body > *:not(#psv-print-overlay) { display: none !important; }
+      html, body { background: #fff !important; height: auto !important; overflow: visible !important; }
+      #psv-print-overlay { position: static !important; overflow: visible !important; background: #fff !important; }
+      #psv-print-overlay .psvp-barra { display: none !important; }
+      #psv-print-overlay .psvp-papel { width: auto; margin: 0; }
+      #psv-print-overlay .psvp-folha { box-shadow: none; padding: 0; margin: 0; }
+    }`;
 
   // ---- painel da célula
   function painelCelula() {
@@ -11611,7 +11624,7 @@ function EscalaSemanalLogistica({ session, setErro, lista }) {
           </select>
           <button onClick={imprimir} style={btnGhostSmall}>🖨 Imprimir</button>
           <span style={{ display: "inline-flex", border: `1px solid ${BORDER}`, borderRadius: 7, overflow: "hidden" }} title="Uma folha por colaborador, com letras grandes, para entregar">
-            <select value={impPessoa} onChange={(ev) => setImpPessoa(ev.target.value)} style={{ ...selStyle, width: "auto", border: "none", borderRadius: 0 }}>
+            <select value={impPessoa} onChange={(ev) => { setImpPessoa(ev.target.value); imprimirPorPessoa(ev.target.value); }} style={{ ...selStyle, width: "auto", border: "none", borderRadius: 0 }}>
               <option value="todos">Todos com escala ({linhas.filter(temAlgoNaSemana).length})</option>
               {linhas.map((k) => <option key={k} value={k}>{k}</option>)}
             </select>
@@ -11631,6 +11644,18 @@ function EscalaSemanalLogistica({ session, setErro, lista }) {
 
       {painelPessoa()}
       {painelForm()}
+      {previa && createPortal(
+        <div id="psv-print-overlay">
+          <style>{CSS_PREVIA}</style>
+          <div className="psvp-barra">
+            <button onClick={() => window.print()} style={{ background: "#fff", color: "#1F3864" }}>🖨 Imprimir</button>
+            <button onClick={() => setPrevia(null)} style={{ background: "transparent", color: "#fff", border: "1px solid #fff" }}>Fechar</button>
+            <span style={{ fontSize: 13, opacity: 0.85 }}>No celular: Imprimir → escolha a impressora ou "Salvar em PDF / Compartilhar".</span>
+          </div>
+          <div className="psvp-papel" dangerouslySetInnerHTML={{ __html: previa }} />
+        </div>,
+        document.body
+      )}
       {painelCelula()}
 
       <Card style={{ padding: 0, overflowX: "auto", marginBottom: 16 }}>
