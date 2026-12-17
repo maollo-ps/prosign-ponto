@@ -11100,7 +11100,7 @@ function useAusencias(session, ini, fim, semAgenda) {
         });
         (l.folgas_datas || []).forEach((d) => marca(nome, d, "folga", (l.folgas_obs || {})[d]));
       });
-      (esc || []).forEach((e) => { const wd = new Date(`${e.data}T12:00:00`).getDay(); if (wd !== 0 && wd !== 6) marca(nomePor[String(e.funcionario_id)], e.data, "folga", "escala 5x2"); });
+      (esc || []).forEach((e) => { const wd = new Date(`${e.data}T12:00:00`).getDay(); if (wd !== 0) marca(nomePor[String(e.funcionario_id)], e.data, "folga", "escala 5x2"); });
       const porPrimeiro = Object.fromEntries((fs || []).map((f) => [primeiroNome(f.nome), f.nome]));
       (ag || []).forEach((d) => (d.folga || []).forEach((n) => marca(porPrimeiro[primeiroNome(n)] || n, d.data, "folga", "agenda")));
       setRes({ porNome, funcionarios: (fs || []).map((f) => f.nome), afastamentos, carregado: true });
@@ -11356,12 +11356,24 @@ function EscalaSemanalLogistica({ session, setErro, lista }) {
   }
   // eventos do sistema para escolher o nome certo
   const osOpcoes = lista.filter((o) => o.status !== "cancelada" && (o.montagem_inicio || o.evento_inicio) && diaISO(o.montagem_inicio || o.evento_inicio) >= somaDias(ini, -30) && diaISO(o.montagem_inicio || o.evento_inicio) <= somaDias(fim, 45));
+  // equipe que já foi definida na OS para a etapa (evita digitar a mesma equipe duas vezes)
+  const equipeDaOS = (o, tipo) => (o ? ({ montagem: o.equipe_montagem, desmontagem: o.equipe_desmontagem, evento: o.equipe_operacao, carregamento: o.equipe_separacao }[tipo] || []) : []);
   function escolherEvento(v) {
     const [tipoRef, id] = v.split(":");
     let descricao = form.descricao;
-    if (tipoRef === "os") { const o = lista.find((x) => x.id === id); if (o) descricao = `${o.evento}${o.local ? ` — ${o.local}` : ""}`; }
+    let equipe = form.equipe;
+    if (tipoRef === "os") {
+      const o = lista.find((x) => x.id === id);
+      if (o) { descricao = `${o.evento}${o.local ? ` — ${o.local}` : ""}`; if (!(equipe || []).length) equipe = [...equipeDaOS(o, form.tipo)]; }
+    }
     if (tipoRef === "orc") { const o = orcs.find((x) => x.id === id); if (o) descricao = String(o.evento || "").trim(); }
-    setForm({ ...form, evento: v, descricao });
+    setForm({ ...form, evento: v, descricao, equipe });
+  }
+  function mudarTipoAtiv(tipo) {
+    const [tipoRef, id] = String(form.evento || "").split(":");
+    const o = tipoRef === "os" ? lista.find((x) => x.id === id) : null;
+    const equipe = o && !(form.equipe || []).length ? [...equipeDaOS(o, tipo)] : form.equipe;
+    setForm({ ...form, tipo, equipe });
   }
   function abrirForm(t, d, pessoas) {
     if (t) setForm({ id: t.id, data: t.data, tipo: t.tipo, evento: t.os_id ? `os:${t.os_id}` : t.orcamento_id ? `orc:${t.orcamento_id}` : "", descricao: t.descricao || "", hora: t.hora ? t.hora.slice(0, 5) : "", obs: t.obs || "", equipe: t.equipe || [], freelas: t.freelas || 0, campanha: t.campanha || "" });
@@ -11396,6 +11408,8 @@ function EscalaSemanalLogistica({ session, setErro, lista }) {
     if (!itens.length) return null;
     if (folgaDe(k, d)) return { nivel: "conflito", msg: "Escalado no dia de folga" };
     const a = ausDe(k, d); if (a && a.tipo !== "folga") return { nivel: "conflito", msg: `Escalado de ${TIPOS_AUSENCIA[a.tipo].label.toLowerCase()}` };
+    // folga padrão da escala 5x2 (RH) trabalhada: vale como troca se o supervisor marcou outra folga na semana mostrada
+    if (a && a.tipo === "folga" && /escala 5x2/.test(a.obs || "") && !dias.some((d2) => d2 !== d && folgaDe(k, d2))) return { nivel: "atencao", msg: "Trabalha na folga da escala 5x2 — marque a folga de compensação na semana" };
     const evs = itens.filter((x) => x.tipo === "evento");
     const lugaresEv = new Set(evs.map((x) => lugarEscala(x.descricao)));
     const outros = itens.filter((x) => ["montagem", "viagem", "carregamento"].includes(x.tipo) && !lugaresEv.has(lugarEscala(x.descricao)));
@@ -11539,7 +11553,7 @@ function EscalaSemanalLogistica({ session, setErro, lista }) {
         <div style={{ fontWeight: 700, color: NAVY, marginBottom: 10 }}>{f.id ? "Editar atividade" : "Nova atividade"}</div>
         <div style={{ display: "grid", gridTemplateColumns: "150px 170px minmax(260px, 2fr) 110px", gap: 10, alignItems: "end" }}>
           <Field label="Data"><input type="date" value={f.data} onChange={(e) => setForm({ ...f, data: e.target.value })} style={inputStyle} /></Field>
-          <Field label="Tipo"><select value={f.tipo} onChange={(e) => setForm({ ...f, tipo: e.target.value })} style={selStyle}>{TIPOS_TAREFA.map((t) => <option key={t.id} value={t.id}>{t.label}</option>)}</select></Field>
+          <Field label="Tipo"><select value={f.tipo} onChange={(e) => mudarTipoAtiv(e.target.value)} style={selStyle}>{TIPOS_TAREFA.map((t) => <option key={t.id} value={t.id}>{t.label}</option>)}</select></Field>
           <Field label="Evento do sistema (nome certo)">
             <select value={f.evento} onChange={(e) => e.target.value ? escolherEvento(e.target.value) : setForm({ ...f, evento: "" })} style={selStyle}>
               <option value="">— escolher evento —</option>
@@ -11850,7 +11864,11 @@ function AgendaLogistica({ session, setErro, lista, nomesEquipe, onAbrirOS }) {
     const ausentes = ausentesNoDia(ausencias.porNome, d);
     (dia.folga || []).forEach((n) => { if (!ausentes.some((x) => primeiroNome(x.nome) === primeiroNome(n))) ausentes.push({ nome: n, tipo: "folga", obs: "" }); });
     const nomesAusentes = new Set(ausentes.map((x) => primeiroNome(x.nome)));
-    const conflitos = trabalham.filter((n) => nomesAusentes.has(primeiroNome(n)));
+    const ausDoNome = (n) => ausentes.filter((x) => primeiroNome(x.nome) === primeiroNome(n));
+    const soFolga5x2 = (n) => ausDoNome(n).every((x) => x.tipo === "folga" && /escala 5x2/.test(x.obs || ""));
+    const conflitosTodos = trabalham.filter((n) => nomesAusentes.has(primeiroNome(n)));
+    const conflitos = conflitosTodos.filter((n) => !soFolga5x2(n));
+    const trocasFolga = conflitosTodos.filter((n) => soFolga5x2(n));
     const hoje = d === diaISO(new Date());
     return (
       <Card style={{ padding: compacto ? 12 : 18, borderTop: `4px solid ${hoje ? DANGER : NAVY}` }}>
@@ -11868,6 +11886,7 @@ function AgendaLogistica({ session, setErro, lista, nomesEquipe, onAbrirOS }) {
           </div>
         )}
         {conflitos.length > 0 && <div style={{ background: "#FDECEC", color: DANGER, borderRadius: 6, padding: "6px 10px", fontSize: 12, marginBottom: 8 }}>⚠ Escalado(s) mas de folga/férias: <b>{conflitos.join(", ")}</b></div>}
+        {trocasFolga.length > 0 && <div style={{ background: "#FFF8E1", color: "#7A6200", borderRadius: 6, padding: "6px 10px", fontSize: 12, marginBottom: 8 }}>● Trabalha(m) na folga da escala 5x2: <b>{trocasFolga.join(", ")}</b> — lembre de marcar outra folga na semana (2 por semana).</div>}
         {ausentes.length > 0 && (
           <div style={{ marginTop: 4, marginBottom: compacto ? 0 : 6 }}>
             {[["ferias", "🔴", "Férias"], ["folga", "🟢", "Folga"], ["atestado", "🟣", "Atestado"], ["licenca", "🟤", "Licença"]].map(([tipo, bola, rot]) => {
