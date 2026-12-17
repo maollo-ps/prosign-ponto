@@ -4116,6 +4116,9 @@ function custoDoItem(it) {
 // p = { bv, simples, comissao, margem } em fração (0.12 = 12%), ajuste em R$
 // abaixo deste markup multiplicador (preço ÷ custos) o orçamento mostra alerta
 const MARKUP_MINIMO = 2.6;
+// margem de contribuição: mínimo aceitável e ideal (padrão das composições novas)
+const MARGEM_MINIMA = 0.505;
+const MARGEM_IDEAL = 0.6;
 const markupBaixo = (calc) => calc && calc.total6 > 0 && calc.markupMult > 0 && calc.markupMult < MARKUP_MINIMO;
 
 function calcularComposicao(itens, p, ajuste) {
@@ -4523,7 +4526,7 @@ function ComposicaoOrcamentoBase({ orcamentoId, session, setErro, onVoltar, vers
   const [bv, setBv] = useState("0");
   const [simples, setSimples] = useState("12");
   const [comissao, setComissao] = useState("0");
-  const [margem, setMargem] = useState("37,5"); // = markup de 60% sobre custos + impostos (meta)
+  const [margem, setMargem] = useState("60"); // padrão 60% (ideal); mínimo aceitável 50,5%
   // como o lucro é informado: "custo" = markup sobre (custos + impostos); "venda" = % do preço de venda (modo antigo)
   const [modoMargem] = useState("venda"); // preço sempre pela margem de contribuição; markup só demonstrativo
   const [markup, setMarkup] = useState("60");
@@ -4974,6 +4977,11 @@ function ComposicaoOrcamentoBase({ orcamentoId, session, setErro, onVoltar, vers
               <LinhaPct rotulo="Simples" valor={simples} setValor={setSimples} valorR={calc.simplesR} onEdit={() => setSalvo(false)} />
               <LinhaPct rotulo="Comissão" valor={comissao} setValor={setComissao} valorR={calc.comissaoR} onEdit={() => setSalvo(false)} />
               <LinhaPct rotulo="Margem de contribuição (% da venda)" valor={margem} setValor={setMargem} valorR={calc.margemR} verde onEdit={() => setSalvo(false)} />
+              {numBR(margem) / 100 < MARGEM_MINIMA - 1e-9 ? (
+                <tr><td colSpan={3} style={{ padding: "6px 12px", fontSize: 12, fontWeight: 700, color: DANGER, background: "#FDECEC", textAlign: "right" }}>⚠️ Margem abaixo do mínimo de 50,5% (ideal: 60%).</td></tr>
+              ) : numBR(margem) / 100 < MARGEM_IDEAL - 1e-9 ? (
+                <tr><td colSpan={3} style={{ padding: "6px 12px", fontSize: 12, fontWeight: 600, color: "#7A5200", background: "#FFF1B8", textAlign: "right" }}>Margem acima do mínimo (50,5%), mas abaixo do ideal de 60%.</td></tr>
+              ) : null}
               <tr>
                 <td colSpan={3} style={{ padding: "2px 12px 8px", fontSize: 11, color: markupBaixo(calc) ? DANGER : MUTED, fontWeight: markupBaixo(calc) ? 700 : 400, textAlign: "right" }}>
                   {markupBaixo(calc) ? "⚠️ " : ""}Equivale a markup de {calc.markupMult > 0 ? `${calc.markupMult.toFixed(2).replace(".", ",")}× (${(calc.markupPct * 100).toFixed(1).replace(".", ",")}%)` : "—"} sobre os custos. Ainda não desconta o custo fixo.
