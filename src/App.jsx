@@ -4114,6 +4114,10 @@ function custoDoItem(it) {
 }
 
 // p = { bv, simples, comissao, margem } em fração (0.12 = 12%), ajuste em R$
+// abaixo deste markup multiplicador (preço ÷ custos) o orçamento mostra alerta
+const MARKUP_MINIMO = 2.6;
+const markupBaixo = (calc) => calc && calc.total6 > 0 && calc.markupMult > 0 && calc.markupMult < MARKUP_MINIMO;
+
 function calcularComposicao(itens, p, ajuste) {
   const soma = (cat) => itens.filter((i) => i.categoria === cat).reduce((s, i) => s + custoDoItem(i), 0);
   const totalLona = soma("lona_adesivo");
@@ -4274,7 +4278,8 @@ function gerarPdfComposicao({ orc, itens, calc, params, ajuste, numeroOr, modo, 
       ${linhaR("MARGEM DE CONTRIBUIÇÃO (% da venda)", `${(calc.lucroPct * 100).toFixed(2).replace(".", ",")}%`, true)}
       ${linhaR("MARKUP MULTIPLICADOR (preço ÷ custos)", calc.markupMult > 0 ? `${calc.markupMult.toFixed(2).replace(".", ",")}×` : "—", true)}
       ${linhaR("% MARKUP (sobre os custos)", calc.markupMult > 0 ? `${(calc.markupPct * 100).toFixed(2).replace(".", ",")}%` : "—", true)}
-    </tbody></table>`;
+    </tbody></table>
+    ${markupBaixo(calc) ? `<div style="background:#FFF1B8;color:#7A5200;border:1px solid #E8C547;padding:8px 10px;margin-top:8px;font-weight:600;font-size:12px">⚠️ Markup multiplicador abaixo do mínimo de ${MARKUP_MINIMO.toFixed(1).replace(".", ",")}× — preço final mínimo para ${MARKUP_MINIMO.toFixed(1).replace(".", ",")}×: ${esc(brlR(calc.total6 * MARKUP_MINIMO))}</div>` : ""}`;
 
   const totalCliente = `<div class="total-cliente"><span>VALOR TOTAL</span><b>${esc(brlR(calc.precoFinal))}</b></div>`;
 
@@ -4970,8 +4975,8 @@ function ComposicaoOrcamentoBase({ orcamentoId, session, setErro, onVoltar, vers
               <LinhaPct rotulo="Comissão" valor={comissao} setValor={setComissao} valorR={calc.comissaoR} onEdit={() => setSalvo(false)} />
               <LinhaPct rotulo="Margem de contribuição (% da venda)" valor={margem} setValor={setMargem} valorR={calc.margemR} verde onEdit={() => setSalvo(false)} />
               <tr>
-                <td colSpan={3} style={{ padding: "2px 12px 8px", fontSize: 11, color: MUTED, textAlign: "right" }}>
-                  Equivale a markup de {calc.markupMult > 0 ? `${calc.markupMult.toFixed(2).replace(".", ",")}× (${(calc.markupPct * 100).toFixed(1).replace(".", ",")}%)` : "—"} sobre os custos. Ainda não desconta o custo fixo.
+                <td colSpan={3} style={{ padding: "2px 12px 8px", fontSize: 11, color: markupBaixo(calc) ? DANGER : MUTED, fontWeight: markupBaixo(calc) ? 700 : 400, textAlign: "right" }}>
+                  {markupBaixo(calc) ? "⚠️ " : ""}Equivale a markup de {calc.markupMult > 0 ? `${calc.markupMult.toFixed(2).replace(".", ",")}× (${(calc.markupPct * 100).toFixed(1).replace(".", ",")}%)` : "—"} sobre os custos. Ainda não desconta o custo fixo.
                 </td>
               </tr>
             </tbody>
@@ -4984,6 +4989,11 @@ function ComposicaoOrcamentoBase({ orcamentoId, session, setErro, onVoltar, vers
         {calc.divisor <= 0 && (
           <div style={{ background: "#FDECEC", color: DANGER, padding: 10, fontSize: 12 }}>
             A soma de margem + BV + Simples + comissão chegou a 100% ou mais (ou o markup ficou alto demais para os impostos) — não dá pra calcular o preço de venda.
+          </div>
+        )}
+        {markupBaixo(calc) && (
+          <div style={{ background: "#FFF1B8", color: "#7A5200", padding: "10px 12px", fontSize: 13, fontWeight: 600, borderBottom: "1px solid #E8C547" }}>
+            ⚠️ Atenção: markup multiplicador de {calc.markupMult.toFixed(2).replace(".", ",")}× está abaixo do mínimo de {MARKUP_MINIMO.toFixed(1).replace(".", ",")}×. Para chegar a {MARKUP_MINIMO.toFixed(1).replace(".", ",")}×, o preço final deveria ser de pelo menos {brl(calc.total6 * MARKUP_MINIMO)}.
           </div>
         )}
         <table style={{ width: "100%", borderCollapse: "collapse" }}>
@@ -5021,7 +5031,7 @@ function ComposicaoOrcamentoBase({ orcamentoId, session, setErro, onVoltar, vers
             </tr>
             <tr>
               <td style={{ padding: "8px 12px", textAlign: "right", fontWeight: 700 }}>MARKUP MULTIPLICADOR<div style={{ fontSize: 11, fontWeight: 400, color: MUTED }}>demonstrativo · preço de venda final ÷ total de custos ({brl(calc.total6)})</div></td>
-              <td style={{ ...CELULA_CALCULADA, width: 220, background: "#2E7D5B", color: "#fff", fontWeight: 700 }}>{calc.markupMult > 0 ? `${calc.markupMult.toFixed(2).replace(".", ",")}×` : "—"}</td>
+              <td style={{ ...CELULA_CALCULADA, width: 220, background: markupBaixo(calc) ? DANGER : "#2E7D5B", color: "#fff", fontWeight: 700 }}>{calc.markupMult > 0 ? `${markupBaixo(calc) ? "⚠️ " : ""}${calc.markupMult.toFixed(2).replace(".", ",")}×` : "—"}</td>
             </tr>
             <tr>
               <td style={{ padding: "8px 12px", textAlign: "right", fontWeight: 700 }}>% MARKUP<div style={{ fontSize: 11, fontWeight: 400, color: MUTED }}>demonstrativo · quanto o preço está acima do total de custos</div></td>
