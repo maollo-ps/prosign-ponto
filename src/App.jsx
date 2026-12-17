@@ -483,11 +483,38 @@ async function sbUploadFoto(file, path, session) {
 function cargoFromRow(r) { return { id: r.id, funcao: r.funcao, cbo: r.cbo, salario: Number(r.salario_base) }; }
 function cargoToRow(c) { return { funcao: c.funcao, cbo: c.cbo, salario_base: c.salario }; }
 
+// dados pessoais do cadastro (coluna do banco ↔ campo na tela)
+const CAMPOS_PESSOAIS_FUNC = {
+  cpf: "cpf", rg: "rg", data_nascimento: "nascimento", pis: "pis", ctps: "ctps",
+  cnh_numero: "cnhNumero", cnh_categoria: "cnhCategoria", cnh_validade: "cnhValidade",
+  telefone: "telefone", email: "email", cep: "cep", end_logradouro: "logradouro", end_numero: "numero",
+  end_complemento: "complemento", end_bairro: "bairro", end_cidade: "cidade", end_uf: "uf",
+  emergencia_nome: "emergenciaNome", emergencia_telefone: "emergenciaTelefone", pix: "pix", observacoes: "observacoes",
+};
 function funcionarioFromRow(r) {
-  return { id: r.id, codigo: r.codigo, nome: r.nome, cargoId: r.cargo_id, gratificacao: Number(r.gratificacao || 0), admissao: r.admissao, fotoUrl: r.foto_url || "", escalaFds: !!r.escala_fds };
+  const base = { id: r.id, codigo: r.codigo, nome: r.nome, cargoId: r.cargo_id, gratificacao: Number(r.gratificacao || 0), admissao: r.admissao, demissao: r.demissao || "", ativo: r.ativo !== false, fotoUrl: r.foto_url || "", escalaFds: !!r.escala_fds };
+  Object.entries(CAMPOS_PESSOAIS_FUNC).forEach(([col, k]) => { base[k] = r[col] ?? ""; });
+  // cadastros antigos tinham o endereço num campo só
+  if (!base.logradouro && r.endereco) base.logradouro = r.endereco;
+  return base;
 }
 function funcionarioToRow(f) {
-  return { codigo: f.codigo, nome: f.nome, cargo_id: f.cargoId, gratificacao: f.gratificacao || 0, admissao: f.admissao || null, foto_url: f.fotoUrl || null };
+  const row = { codigo: f.codigo, nome: f.nome, cargo_id: f.cargoId, gratificacao: f.gratificacao || 0, admissao: f.admissao || null, demissao: f.demissao || null, foto_url: f.fotoUrl || null };
+  Object.entries(CAMPOS_PESSOAIS_FUNC).forEach(([col, k]) => { const v = typeof f[k] === "string" ? f[k].trim() : f[k]; row[col] = v === "" || v == null ? null : v; });
+  if (row.end_uf) row.end_uf = String(row.end_uf).toUpperCase().slice(0, 2);
+  row.endereco = [row.end_logradouro, row.end_numero, row.end_complemento, row.end_bairro, row.end_cidade && `${row.end_cidade}${row.end_uf ? "/" + row.end_uf : ""}`].filter(Boolean).join(", ") || null;
+  // demitido com data já passada sai das listas de equipe
+  if (f.demissao && f.demissao <= new Date().toISOString().slice(0, 10)) row.ativo = false;
+  return row;
+}
+const soDigitos = (v) => String(v || "").replace(/\D/g, "");
+function mascaraCPF(v) { const d = soDigitos(v).slice(0, 11); return d.replace(/(\d{3})(\d)/, "$1.$2").replace(/(\d{3})(\d)/, "$1.$2").replace(/(\d{3})(\d{1,2})$/, "$1-$2"); }
+function mascaraFone(v) { const d = soDigitos(v).slice(0, 11); if (d.length <= 2) return d; if (d.length <= 6) return `(${d.slice(0, 2)}) ${d.slice(2)}`; if (d.length <= 10) return `(${d.slice(0, 2)}) ${d.slice(2, 6)}-${d.slice(6)}`; return `(${d.slice(0, 2)}) ${d.slice(2, 7)}-${d.slice(7)}`; }
+function mascaraCEP(v) { const d = soDigitos(v).slice(0, 8); return d.length > 5 ? `${d.slice(0, 5)}-${d.slice(5)}` : d; }
+function cpfValido(v) {
+  const d = soDigitos(v); if (d.length !== 11 || /^(\d)\1+$/.test(d)) return false;
+  const dig = (n) => { let s = 0; for (let i = 0; i < n; i++) s += Number(d[i]) * (n + 1 - i); const r = (s * 10) % 11; return r === 10 ? 0 : r; };
+  return dig(9) === Number(d[9]) && dig(10) === Number(d[10]);
 }
 
 function registroFromRow(r) {
@@ -925,7 +952,7 @@ export default function App() {
             {tab === "producao" && <ProducaoView session={session} setErro={setErro} />}
             {tab === "logistica" && <LogisticaView session={session} setErro={setErro} />}
             {tab === "cadastros" && podeVerAba("cadastros") && (
-              <CadastrosView session={session} setErro={setErro} />
+              <CadastrosView session={session} setErro={setErro} isAdmin={isAdmin} />
             )}
             {tab === "resultados" && podeVerAba("resultados") && (
               <ResultadosAdminView session={session} setErro={setErro} />
@@ -1878,7 +1905,7 @@ function FuncionariosView({ funcionarios, setFuncionarios, cargos, session, setE
       }
       setShowForm(false);
       setEditing(null);
-    } catch (e) { setErro(e.message); }
+    } catch (e) { setErro(/funcionarios_cpf_unico/.test(e.message) ? "Já existe outro funcionário com este CPF." : e.message); }
     finally { setSalvando(false); }
   }
   async function handleDelete(id) {
@@ -1918,6 +1945,8 @@ function FuncionariosView({ funcionarios, setFuncionarios, cargos, session, setE
                   <div style={{ fontSize: 12, color: MUTED }}>{f.codigo} · {cargo?.funcao || "sem cargo"}</div>
                 </div>
               </div>
+              {(f.telefone || f.cidade) && <div style={{ marginTop: 8, fontSize: 12, color: MUTED }}>{f.telefone ? `📞 ${f.telefone}` : ""}{f.telefone && f.cidade ? " · " : ""}{f.cidade ? `${f.bairro ? f.bairro + ", " : ""}${f.cidade}` : ""}</div>}
+              {f.demissao && <div style={{ marginTop: 4, fontSize: 12, color: DANGER }}>Demissão {f.demissao.split("-").reverse().join("/")}</div>}
               <div style={{ marginTop: 10, fontSize: 12, color: MUTED, fontFamily: FONT_MONO }}>
                 Admissão {f.admissao} · {brl(salarioTotal)}
                 {f.gratificacao > 0 && <span style={{ color: GOLD }}> (+{brl(f.gratificacao)} grat.)</span>}
@@ -1936,7 +1965,23 @@ function FuncionariosView({ funcionarios, setFuncionarios, cargos, session, setE
 }
 
 function FuncionarioForm({ initial, onCancel, onSave, cargos, salvando }) {
-  const [f, setF] = useState(initial || { codigo: "", nome: "", cargoId: cargos[0]?.id || "", gratificacao: 0, admissao: "", fotoUrl: "" });
+  const [f, setF] = useState(() => ({ ...Object.fromEntries(Object.values(CAMPOS_PESSOAIS_FUNC).map((k) => [k, ""])), codigo: "", nome: "", cargoId: cargos[0]?.id || "", gratificacao: 0, admissao: "", demissao: "", fotoUrl: "", ...(initial || {}) }));
+  const [buscandoCep, setBuscandoCep] = useState(false);
+  const [avisoCep, setAvisoCep] = useState("");
+  const set = (k, v) => setF((s) => ({ ...s, [k]: v }));
+  const txt = (k, rot, extra = {}) => <Field label={rot}><input style={inputStyle} value={f[k] || ""} onChange={(e) => set(k, extra.mask ? extra.mask(e.target.value) : e.target.value)} placeholder={extra.ph} inputMode={extra.inputMode} type={extra.type} onBlur={extra.onBlur} /></Field>;
+  const cpfRuim = f.cpf && soDigitos(f.cpf).length > 0 && !cpfValido(f.cpf);
+  async function buscarCep(v) {
+    const d = soDigitos(v); if (d.length !== 8) return;
+    setBuscandoCep(true); setAvisoCep("");
+    try {
+      const r = await fetch(`https://viacep.com.br/ws/${d}/json/`).then((x) => x.json());
+      if (r.erro) setAvisoCep("CEP não encontrado.");
+      else setF((s) => ({ ...s, logradouro: s.logradouro || r.logradouro || "", bairro: s.bairro || r.bairro || "", cidade: r.localidade || s.cidade, uf: r.uf || s.uf }));
+    } catch (e) { setAvisoCep("Não consegui buscar o CEP agora — preencha à mão."); }
+    finally { setBuscandoCep(false); }
+  }
+  const secao = (t) => <div style={{ gridColumn: "1 / -1", marginTop: 8, paddingTop: 10, borderTop: `1px solid ${BORDER}`, fontSize: 12, fontWeight: 700, color: NAVY, textTransform: "uppercase", letterSpacing: 0.4 }}>{t}</div>;
   const [preview, setPreview] = useState(initial?.fotoUrl || "");
   const fileRef = useRef();
 
@@ -1961,7 +2006,8 @@ function FuncionarioForm({ initial, onCancel, onSave, cargos, salvando }) {
           <input type="file" accept="image/*" ref={fileRef} onChange={handleFoto} style={{ display: "none" }} />
           <div style={{ fontSize: 11, color: MUTED, textAlign: "center", marginTop: 6 }}>Foto</div>
         </div>
-        <div style={{ flex: 1, display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
+        <div style={{ flex: 1, display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(200px, 1fr))", gap: 12 }}>
+          {secao("Contrato")}
           <Field label="Código"><input style={inputStyle} value={f.codigo} onChange={(e) => setF({ ...f, codigo: e.target.value })} /></Field>
           <Field label="Nome completo"><input style={inputStyle} value={f.nome} onChange={(e) => setF({ ...f, nome: e.target.value })} /></Field>
           <Field label="Cargo">
@@ -1972,11 +2018,55 @@ function FuncionarioForm({ initial, onCancel, onSave, cargos, salvando }) {
           </Field>
           <Field label="Admissão"><input type="date" style={inputStyle} value={f.admissao} onChange={(e) => setF({ ...f, admissao: e.target.value })} /></Field>
           <Field label="Gratificação (R$)"><input type="number" step="0.01" style={inputStyle} value={f.gratificacao} onChange={(e) => setF({ ...f, gratificacao: parseFloat(e.target.value) || 0 })} /></Field>
+          {txt("demissao", "Demissão", { type: "date" })}
+
+          {secao("Documentos")}
+          <Field label="CPF">
+            <input style={{ ...inputStyle, borderColor: cpfRuim ? DANGER : BORDER }} value={f.cpf || ""} inputMode="numeric" placeholder="000.000.000-00" onChange={(e) => set("cpf", mascaraCPF(e.target.value))} />
+            {cpfRuim && <div style={{ fontSize: 11, color: DANGER, marginTop: 3 }}>CPF inválido — confira os números.</div>}
+          </Field>
+          {txt("rg", "RG")}
+          {txt("nascimento", "Data de nascimento", { type: "date" })}
+          {txt("pis", "PIS / NIS", { inputMode: "numeric" })}
+          {txt("ctps", "CTPS (número / série)")}
+          {txt("cnhNumero", "CNH (número)", { inputMode: "numeric" })}
+          <Field label="CNH (categoria)">
+            <select style={inputStyle} value={f.cnhCategoria || ""} onChange={(e) => set("cnhCategoria", e.target.value)}>
+              <option value="">—</option>
+              {["A", "B", "AB", "C", "AC", "D", "AD", "E", "AE"].map((c) => <option key={c}>{c}</option>)}
+            </select>
+          </Field>
+          <Field label="CNH (validade)">
+            <input type="date" style={inputStyle} value={f.cnhValidade || ""} onChange={(e) => set("cnhValidade", e.target.value)} />
+            {f.cnhValidade && f.cnhValidade < new Date().toISOString().slice(0, 10) && <div style={{ fontSize: 11, color: DANGER, marginTop: 3 }}>CNH vencida.</div>}
+          </Field>
+
+          {secao("Contato e endereço")}
+          {txt("telefone", "Telefone / WhatsApp", { mask: mascaraFone, inputMode: "tel", ph: "(27) 99999-9999" })}
+          {txt("email", "E-mail", { type: "email" })}
+          <Field label={buscandoCep ? "CEP (buscando...)" : "CEP"}>
+            <input style={inputStyle} value={f.cep || ""} inputMode="numeric" placeholder="00000-000" onChange={(e) => { const v = mascaraCEP(e.target.value); set("cep", v); if (soDigitos(v).length === 8) buscarCep(v); }} />
+            {avisoCep && <div style={{ fontSize: 11, color: MUTED, marginTop: 3 }}>{avisoCep}</div>}
+          </Field>
+          {txt("logradouro", "Rua / avenida")}
+          {txt("numero", "Número")}
+          {txt("complemento", "Complemento")}
+          {txt("bairro", "Bairro")}
+          {txt("cidade", "Cidade")}
+          {txt("uf", "UF", { mask: (v) => v.toUpperCase().slice(0, 2), ph: "ES" })}
+
+          {secao("Emergência e pagamento")}
+          {txt("emergenciaNome", "Contato de emergência (nome)")}
+          {txt("emergenciaTelefone", "Telefone de emergência", { mask: mascaraFone, inputMode: "tel" })}
+          {txt("pix", "Chave PIX")}
+          <div style={{ gridColumn: "1 / -1" }}>
+            <Field label="Observações"><textarea style={{ ...inputStyle, width: "100%", minHeight: 60, boxSizing: "border-box" }} value={f.observacoes || ""} onChange={(e) => set("observacoes", e.target.value)} /></Field>
+          </div>
         </div>
       </div>
       <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 18 }}>
         <button onClick={onCancel} style={btnGhostSmall}>Cancelar</button>
-        <button onClick={() => onSave(f)} disabled={salvando} style={btnPrimary}><Save size={15} /> {salvando ? "Salvando..." : "Salvar"}</button>
+        <button onClick={() => onSave(f)} disabled={salvando || cpfRuim} title={cpfRuim ? "Corrija o CPF antes de salvar" : ""} style={{ ...btnPrimary, opacity: cpfRuim ? 0.6 : 1 }}><Save size={15} /> {salvando ? "Salvando..." : "Salvar"}</button>
       </div>
     </Card>
   );
@@ -4118,11 +4208,36 @@ function custoDoItem(it) {
 // margem de contribuição: mínimo aceitável e ideal (padrão das composições novas).
 // O markup mínimo NÃO é fixo: é o markup equivalente à margem mínima com os impostos (BV+Simples+comissão)
 // do orçamento — assim o alerta de margem e o de markup sempre batem.
-const MARGEM_MINIMA = 0.505;
-const MARGEM_IDEAL = 0.6;
+// Os valores vêm de config_sistema (Cadastros › Configurações, só administradores). Estes são o padrão até carregar.
+const CFG_MARGEM = { min: 0.505, ideal: 0.6, teto: 0.85, diverg: 0.15 };
+const CHAVES_CFG_MARGEM = { margem_minima: "min", margem_ideal: "ideal", margem_teto_alerta: "teto", margem_divergencia_real: "diverg" };
+let cfgMargemPromise = null;
+function carregarCfgMargem(session, forcar) {
+  if (cfgMargemPromise && !forcar) return cfgMargemPromise;
+  cfgMargemPromise = sbRequest(`config_sistema?select=chave,valor&chave=in.(${Object.keys(CHAVES_CFG_MARGEM).join(",")})`, session)
+    .then((rows) => {
+      (rows || []).forEach((r) => { const k = CHAVES_CFG_MARGEM[r.chave]; const v = Number(r.valor); if (k && Number.isFinite(v)) CFG_MARGEM[k] = v; });
+      try { window.dispatchEvent(new Event("psv-cfg-margem")); } catch (e) { /* sem window */ }
+      return CFG_MARGEM;
+    })
+    .catch(() => { cfgMargemPromise = null; return CFG_MARGEM; });
+  return cfgMargemPromise;
+}
+// re-renderiza o componente quando a configuração de margens carrega ou muda
+function useCfgMargem(session) {
+  const [, setV] = useState(0);
+  useEffect(() => {
+    const h = () => setV((x) => x + 1);
+    window.addEventListener("psv-cfg-margem", h);
+    carregarCfgMargem(session).then(h);
+    return () => window.removeEventListener("psv-cfg-margem", h);
+  }, []); // eslint-disable-line
+  return CFG_MARGEM;
+}
+const fmtPctM = (f) => `${(Math.round(f * 1000) / 10).toString().replace(".", ",")}%`;
 const markupDaMargem = (m, impostos) => (1 - impostos - m > 0 ? 1 / (1 - impostos - m) : 0);
-const markupBaixo = (calc) => calc && calc.total6 > 0 && calc.precoFinal > 0 && calc.lucroPct < MARGEM_MINIMA - 1e-9;
-const markupAbaixoIdeal = (calc) => calc && calc.total6 > 0 && calc.precoFinal > 0 && calc.lucroPct < MARGEM_IDEAL - 1e-9;
+const markupBaixo = (calc) => calc && calc.total6 > 0 && calc.precoFinal > 0 && calc.lucroPct < CFG_MARGEM.min - 1e-9;
+const markupAbaixoIdeal = (calc) => calc && calc.total6 > 0 && calc.precoFinal > 0 && calc.lucroPct < CFG_MARGEM.ideal - 1e-9;
 const fmtX = (v) => `${v.toFixed(2).replace(".", ",")}×`;
 
 function calcularComposicao(itens, p, ajuste) {
@@ -4146,8 +4261,8 @@ function calcularComposicao(itens, p, ajuste) {
   const markupMult = total6 > 0 ? precoFinal / total6 : 0;
   const markupPct = total6 > 0 ? markupMult - 1 : 0;
   const impostosPct = p.bv + p.simples + p.comissao;
-  const markupMin = markupDaMargem(MARGEM_MINIMA, impostosPct);
-  const markupIdeal = markupDaMargem(MARGEM_IDEAL, impostosPct);
+  const markupMin = markupDaMargem(CFG_MARGEM.min, impostosPct);
+  const markupIdeal = markupDaMargem(CFG_MARGEM.ideal, impostosPct);
   return { markupMin, markupIdeal, impostosPct, totalLona, totalOutros, totalSub, total3, total4, total6, divisor, precoVenda, precoFinal, bvR, simplesR, comissaoR, margemR, lucroPct, lucroR, lucroSobreCusto, markupMult, markupPct };
 }
 
@@ -4289,7 +4404,7 @@ function gerarPdfComposicao({ orc, itens, calc, params, ajuste, numeroOr, modo, 
       ${linhaR("MARKUP MULTIPLICADOR (preço ÷ custos)", calc.markupMult > 0 ? `${calc.markupMult.toFixed(2).replace(".", ",")}×` : "—", true)}
       ${linhaR("% MARKUP (sobre os custos)", calc.markupMult > 0 ? `${(calc.markupPct * 100).toFixed(2).replace(".", ",")}%` : "—", true)}
     </tbody></table>
-    ${markupBaixo(calc) ? `<div style="background:#FFF1B8;color:#7A5200;border:1px solid #E8C547;padding:8px 10px;margin-top:8px;font-weight:600;font-size:12px">⚠️ Abaixo do mínimo: margem ${(calc.lucroPct * 100).toFixed(1).replace(".", ",")}% (mín. 50,5%) · markup ${fmtX(calc.markupMult)} (mín. ${fmtX(calc.markupMin)}) — preço final mínimo: ${esc(brlR(calc.total6 * calc.markupMin))}</div>` : ""}`;
+    ${markupBaixo(calc) ? `<div style="background:#FFF1B8;color:#7A5200;border:1px solid #E8C547;padding:8px 10px;margin-top:8px;font-weight:600;font-size:12px">⚠️ Abaixo do mínimo: margem ${(calc.lucroPct * 100).toFixed(1).replace(".", ",")}% (mín. ${fmtPctM(CFG_MARGEM.min)}) · markup ${fmtX(calc.markupMult)} (mín. ${fmtX(calc.markupMin)}) — preço final mínimo: ${esc(brlR(calc.total6 * calc.markupMin))}</div>` : ""}`;
 
   const totalCliente = `<div class="total-cliente"><span>VALOR TOTAL</span><b>${esc(brlR(calc.precoFinal))}</b></div>`;
 
@@ -4533,7 +4648,8 @@ function ComposicaoOrcamentoBase({ orcamentoId, session, setErro, onVoltar, vers
   const [bv, setBv] = useState("0");
   const [simples, setSimples] = useState("12");
   const [comissao, setComissao] = useState("0");
-  const [margem, setMargem] = useState("60"); // padrão 60% (ideal); mínimo aceitável 50,5%
+  useCfgMargem(session);
+  const [margem, setMargem] = useState(() => String(Math.round(CFG_MARGEM.ideal * 1000) / 10).replace(".", ",")); // padrão = margem ideal da configuração
   // como o lucro é informado: "custo" = markup sobre (custos + impostos); "venda" = % do preço de venda (modo antigo)
   const [modoMargem] = useState("venda"); // preço sempre pela margem de contribuição; markup só demonstrativo
   const [markup, setMarkup] = useState("60");
@@ -4608,7 +4724,10 @@ function ComposicaoOrcamentoBase({ orcamentoId, session, setErro, onVoltar, vers
           setEmpresaFat(row.empresa === "vs" ? "vs" : "prosign");
           setAtendimento(row.responsavel || "");
           const pct = (f) => String(Math.round(Number(f || 0) * 10000) / 100).replace(".", ",");
-          setBv(pct(row.bv_pct)); setSimples(pct(row.simples_pct)); setComissao(pct(row.comissao_pct)); setMargem(pct(row.margem_pct));
+          setBv(pct(row.bv_pct)); setSimples(pct(row.simples_pct)); setComissao(pct(row.comissao_pct));
+          // composição nova (ainda sem itens salvos) abre com a margem ideal da configuração
+          if (row.tem_composicao || versao) setMargem(pct(row.margem_pct));
+          else carregarCfgMargem(session).then((c) => setMargem(pct(c.ideal)));
           // orçamentos antigos ficam como foram salvos (% da venda); composição nova já abre em markup sobre o custo
           // o preço é sempre formado pela margem de contribuição; orçamento salvo em markup abre com a margem equivalente (mesmo preço)
           if (row.margem_modo === "custo" && row.markup_pct != null) { const m = Number(row.markup_pct); setMargem(pct(m > -1 ? m / (1 + m) : 0)); }
@@ -4985,9 +5104,9 @@ function ComposicaoOrcamentoBase({ orcamentoId, session, setErro, onVoltar, vers
               <LinhaPct rotulo="Comissão" valor={comissao} setValor={setComissao} valorR={calc.comissaoR} onEdit={() => setSalvo(false)} />
               <LinhaPct rotulo="Margem de contribuição (% da venda)" valor={margem} setValor={setMargem} valorR={calc.margemR} verde onEdit={() => setSalvo(false)} />
               {markupBaixo(calc) ? (
-                <tr><td colSpan={3} style={{ padding: "6px 12px", fontSize: 12, fontWeight: 700, color: DANGER, background: "#FDECEC", textAlign: "right" }}>⚠️ Margem abaixo do mínimo: 50,5% = markup {fmtX(calc.markupMin)} (ideal: 60% = {fmtX(calc.markupIdeal)}).</td></tr>
+                <tr><td colSpan={3} style={{ padding: "6px 12px", fontSize: 12, fontWeight: 700, color: DANGER, background: "#FDECEC", textAlign: "right" }}>⚠️ Margem abaixo do mínimo: {fmtPctM(CFG_MARGEM.min)} = markup {fmtX(calc.markupMin)} (ideal: {fmtPctM(CFG_MARGEM.ideal)} = {fmtX(calc.markupIdeal)}).</td></tr>
               ) : markupAbaixoIdeal(calc) ? (
-                <tr><td colSpan={3} style={{ padding: "6px 12px", fontSize: 12, fontWeight: 600, color: "#7A5200", background: "#FFF1B8", textAlign: "right" }}>Margem acima do mínimo (50,5% = {fmtX(calc.markupMin)}), mas abaixo do ideal de 60% = {fmtX(calc.markupIdeal)}.</td></tr>
+                <tr><td colSpan={3} style={{ padding: "6px 12px", fontSize: 12, fontWeight: 600, color: "#7A5200", background: "#FFF1B8", textAlign: "right" }}>Margem acima do mínimo ({fmtPctM(CFG_MARGEM.min)} = {fmtX(calc.markupMin)}), mas abaixo do ideal de {fmtPctM(CFG_MARGEM.ideal)} = {fmtX(calc.markupIdeal)}.</td></tr>
               ) : null}
               <tr>
                 <td colSpan={3} style={{ padding: "2px 12px 8px", fontSize: 11, color: markupBaixo(calc) ? DANGER : MUTED, fontWeight: markupBaixo(calc) ? 700 : 400, textAlign: "right" }}>
@@ -5008,7 +5127,7 @@ function ComposicaoOrcamentoBase({ orcamentoId, session, setErro, onVoltar, vers
         )}
         {markupBaixo(calc) && (
           <div style={{ background: "#FFF1B8", color: "#7A5200", padding: "10px 12px", fontSize: 13, fontWeight: 600, borderBottom: "1px solid #E8C547" }}>
-            ⚠️ Atenção: margem de {(calc.lucroPct * 100).toFixed(1).replace(".", ",")}% / markup {fmtX(calc.markupMult)} — abaixo do mínimo de 50,5% / {fmtX(calc.markupMin)}. O preço final deveria ser de pelo menos {brl(calc.total6 * calc.markupMin)} (ideal 60%: {brl(calc.total6 * calc.markupIdeal)}).
+            ⚠️ Atenção: margem de {(calc.lucroPct * 100).toFixed(1).replace(".", ",")}% / markup {fmtX(calc.markupMult)} — abaixo do mínimo de {fmtPctM(CFG_MARGEM.min)} / {fmtX(calc.markupMin)}. O preço final deveria ser de pelo menos {brl(calc.total6 * calc.markupMin)} (ideal {fmtPctM(CFG_MARGEM.ideal)}: {brl(calc.total6 * calc.markupIdeal)}).
           </div>
         )}
         <table style={{ width: "100%", borderCollapse: "collapse" }}>
@@ -13302,9 +13421,9 @@ function ImportarCadastrosView({ session, setErro }) {
   );
 }
 
-function CadastrosView({ session, setErro }) {
+function CadastrosView({ session, setErro, isAdmin }) {
   const [subtab, setSubtab] = useState("pessoas");
-  const SUBABAS = [{ id: "pessoas", label: "Clientes / Fornecedores" }, { id: "itens", label: "Itens" }, { id: "centros", label: "Centros de resultado" }, { id: "observacoes", label: "Observações" }, { id: "importar", label: "Importar planilhas" }];
+  const SUBABAS = [{ id: "pessoas", label: "Clientes / Fornecedores" }, { id: "itens", label: "Itens" }, { id: "centros", label: "Centros de resultado" }, { id: "observacoes", label: "Observações" }, { id: "importar", label: "Importar planilhas" }, ...(isAdmin ? [{ id: "config", label: "⚙️ Configurações" }] : [])];
   return (
     <div>
       <h2 style={{ margin: "0 0 18px", fontSize: 18, fontWeight: 700 }}>Cadastros</h2>
@@ -13321,6 +13440,278 @@ function CadastrosView({ session, setErro }) {
       {subtab === "centros" && <CentrosResultadoCadView session={session} setErro={setErro} />}
       {subtab === "observacoes" && <ObservacoesCadView session={session} setErro={setErro} />}
       {subtab === "importar" && <ImportarCadastrosView session={session} setErro={setErro} />}
+      {subtab === "config" && isAdmin && <ConfigMargensView session={session} setErro={setErro} />}
+    </div>
+  );
+}
+
+// =========================================================
+// Configurações do sistema (somente administradores) · margens e alertas
+// =========================================================
+function ConfigMargensView({ session, setErro }) {
+  const cfg = useCfgMargem(session);
+  const toTxt = (f) => String(Math.round(f * 1000) / 10).replace(".", ",");
+  const [f, setF] = useState(null);
+  const [salvando, setSalvando] = useState(false);
+  const [ok, setOk] = useState("");
+  const [simplesEx, setSimplesEx] = useState("12");
+  useEffect(() => { carregarCfgMargem(session, true).then((c) => setF({ min: toTxt(c.min), ideal: toTxt(c.ideal), teto: toTxt(c.teto), diverg: toTxt(c.diverg) })); }, []); // eslint-disable-line
+  if (!f) return <div style={{ color: MUTED, fontSize: 13 }}>Carregando...</div>;
+  const v = { min: numBR(f.min) / 100, ideal: numBR(f.ideal) / 100, teto: numBR(f.teto) / 100, diverg: numBR(f.diverg) / 100 };
+  const imp = numBR(simplesEx) / 100;
+  const problema = !(v.min > 0 && v.min < 1) ? "A margem mínima precisa ficar entre 0 e 100%."
+    : v.ideal < v.min ? "A margem ideal não pode ser menor que a mínima."
+    : v.teto <= v.ideal ? "O teto de alerta precisa ser maior que a margem ideal."
+    : v.teto + imp >= 1 ? "O teto + impostos chegou a 100% — diminua o teto." : "";
+  async function salvar() {
+    if (problema) return;
+    setSalvando(true); setOk("");
+    try {
+      const agora = new Date().toISOString();
+      await sbRequest("config_sistema?on_conflict=chave", session, {
+        method: "POST",
+        body: [["margem_minima", v.min], ["margem_ideal", v.ideal], ["margem_teto_alerta", v.teto], ["margem_divergencia_real", v.diverg]].map(([chave, valor]) => ({ chave, valor: String(valor), atualizado_em: agora })),
+        extraHeaders: { Prefer: "resolution=merge-duplicates,return=minimal" },
+      });
+      await carregarCfgMargem(session, true);
+      setOk("Configuração salva. Os alertas dos orçamentos e a análise de margens já usam os novos valores.");
+    } catch (e) { setErro(msgSupabase(e)); }
+    finally { setSalvando(false); }
+  }
+  const campo = (k, rotulo, ajuda) => (
+    <tr style={{ borderTop: `1px solid ${BORDER}` }}>
+      <td style={{ ...tdS, fontWeight: 600 }}>{rotulo}<div style={{ fontSize: 11, fontWeight: 400, color: MUTED }}>{ajuda}</div></td>
+      <td style={{ ...tdS, width: 110 }}><div style={{ display: "flex", alignItems: "center", gap: 4 }}><input style={{ ...inputStyle, width: 70, textAlign: "right" }} inputMode="decimal" value={f[k]} onChange={(e) => { setOk(""); setF({ ...f, [k]: e.target.value }); }} />%</div></td>
+      <td style={{ ...tdS, textAlign: "right", fontFamily: FONT_MONO, color: MUTED, width: 150 }}>{k === "diverg" ? "" : `markup ${fmtX(markupDaMargem(v[k], imp))}`}</td>
+    </tr>
+  );
+  return (
+    <div style={{ maxWidth: 760 }}>
+      <Card>
+        <div style={{ fontWeight: 700, color: NAVY, marginBottom: 4 }}>Margens e alertas dos orçamentos</div>
+        <p style={{ margin: "0 0 12px", fontSize: 13, color: MUTED }}>
+          Só administradores alteram. Vale para os alertas da composição, para a margem padrão de composições novas e para a análise de margens em Resultados.
+          O markup mínimo não é digitado: é sempre o equivalente à margem, calculado com os impostos (BV + Simples + comissão) de cada orçamento.
+        </p>
+        <table style={{ width: "100%", borderCollapse: "collapse" }}>
+          <tbody>
+            {campo("min", "Margem mínima", "abaixo disso: alerta vermelho (\"abaixo do mínimo\")")}
+            {campo("ideal", "Margem ideal", "padrão das composições novas; entre a mínima e a ideal: alerta amarelo")}
+            {campo("teto", "Teto de alerta (margem alta demais)", "acima disso a análise aponta como incoerência — normalmente falta custo na composição")}
+            {campo("diverg", "Diferença real × prevista", "a análise aponta quando a margem real (custos lançados) fica esses pontos abaixo da prevista")}
+          </tbody>
+        </table>
+        <div style={{ fontSize: 12, color: MUTED, marginTop: 10, display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+          Markups acima calculados com impostos de
+          <input style={{ ...inputStyle, width: 56, padding: "4px 6px", textAlign: "right", fontSize: 12 }} inputMode="decimal" value={simplesEx} onChange={(e) => setSimplesEx(e.target.value)} />% (só para conferência, não é salvo).
+        </div>
+        {problema && <div style={{ background: "#FDECEC", color: DANGER, padding: 10, borderRadius: 8, fontSize: 13, marginTop: 12 }}>{problema}</div>}
+        {ok && <div style={{ background: "#E8F3EC", color: OK, padding: 10, borderRadius: 8, fontSize: 13, marginTop: 12 }}>{ok}</div>}
+        <div style={{ marginTop: 14 }}><button onClick={salvar} disabled={salvando || !!problema} style={{ ...btnPrimary, opacity: salvando || problema ? 0.6 : 1 }}>{salvando ? "Salvando..." : "Salvar configuração"}</button></div>
+        <div style={{ fontSize: 11, color: MUTED, marginTop: 10 }}>Em uso agora: mínima {fmtPctM(cfg.min)} · ideal {fmtPctM(cfg.ideal)} · teto {fmtPctM(cfg.teto)} · diferença real {fmtPctM(cfg.diverg)}.</div>
+      </Card>
+    </div>
+  );
+}
+
+// =========================================================
+// Resultados · Análise de margens por orçamento
+// =========================================================
+const FAIXAS_MARGEM = [
+  { id: "abaixo", label: "Abaixo do mínimo", cor: DANGER, fundo: "#FDECEC" },
+  { id: "atencao", label: "Entre mínimo e ideal", cor: "#7A5200", fundo: "#FFF1B8" },
+  { id: "boa", label: "Boas (ideal ou mais)", cor: "#2E7D5B", fundo: "#E8F3EC" },
+  { id: "alta", label: "Acima do teto", cor: "#1D6FA5", fundo: "#E6F0F8" },
+  { id: "sem", label: "Sem custo para medir", cor: MUTED, fundo: "#F1F1F1" },
+];
+function faixaDaMargem(m, temCusto) {
+  if (!temCusto || m == null) return "sem";
+  if (m < CFG_MARGEM.min - 1e-9) return "abaixo";
+  if (m < CFG_MARGEM.ideal - 1e-9) return "atencao";
+  if (m > CFG_MARGEM.teto + 1e-9) return "alta";
+  return "boa";
+}
+async function buscarEmLotes(ids, montar, session, tam = 80) {
+  const out = [];
+  for (let i = 0; i < ids.length; i += tam) out.push(...((await sbRequest(montar(ids.slice(i, i + tam).join(",")), session)) || []));
+  return out;
+}
+
+function AnaliseMargensView({ session, setErro, centros, onAbrirEvento }) {
+  useCfgMargem(session);
+  const hoje = new Date();
+  const [modoPer, setModoPer] = useState("ano"); // ano | mes
+  const [ano, setAno] = useState(String(hoje.getFullYear()));
+  const [mes, setMes] = useState(MESES[hoje.getMonth()]);
+  const [empresa, setEmpresa] = useState("todas");
+  const [base, setBase] = useState("prevista"); // prevista (composição) | real (custos lançados)
+  const [faixa, setFaixa] = useState("todas");
+  const [dados, setDados] = useState(null);
+  const [carregando, setCarregando] = useState(false);
+  const [verInc, setVerInc] = useState(true);
+
+  useEffect(() => {
+    let vivo = true;
+    (async () => {
+      setCarregando(true);
+      try {
+        const ini = modoPer === "ano" ? `${ano}-01-01` : `${ano}-${mes}-01`;
+        const fim = modoPer === "ano" ? `${ano}-12-31` : `${ano}-${mes}-31`;
+        const orcs = (await sbRequest(`orcamentos?select=id,evento,numero_or,valor,status,mes_ref,empresa,tem_composicao,bv_pct,simples_pct,comissao_pct,margem_pct,margem_modo,markup_pct,ajuste,desconto_final,clientes:pessoas(nome)&status=in.(${STATUS_VENDA.join(",")})&mes_ref=gte.${ini}&mes_ref=lte.${fim}&order=mes_ref.asc&limit=3000`, session)) || [];
+        const ids = orcs.map((o) => o.id);
+        const [itens, lancs] = ids.length ? await Promise.all([
+          buscarEmLotes(ids.filter((id) => orcs.find((o) => o.id === id)?.tem_composicao), (l) => `orcamento_itens?select=orcamento_id,categoria,largura,altura,qtd,diaria,valor_custo,centro_resultado_id,descricao&orcamento_id=in.(${l})&limit=5000`, session),
+          buscarEmLotes(ids, (l) => `lancamentos_fin?select=orcamento_id,valor,centro_custo_id&tipo=eq.pagar&orcamento_id=in.(${l})&limit=5000`, session),
+        ]) : [[], []];
+        const cfgInt = await sbRequest("config_sistema?select=valor&chave=eq.integracao_fin_inicio", session).catch(() => []);
+        if (vivo) setDados({ orcs, itens, lancs, inicioInteg: String(cfgInt?.[0]?.valor || "9999").slice(0, 7) });
+      } catch (e) { setErro(msgSupabase(e)); }
+      finally { if (vivo) setCarregando(false); }
+    })();
+    return () => { vivo = false; };
+  }, [modoPer, ano, mes]); // eslint-disable-line
+
+  const porCentro = useMemo(() => Object.fromEntries((centros || []).map((c) => [c.id, c])), [centros]);
+
+  const linhas = useMemo(() => {
+    if (!dados) return [];
+    const itensPor = {}, custoRealPor = {};
+    dados.itens.forEach((r) => { (itensPor[r.orcamento_id] = itensPor[r.orcamento_id] || []).push(itemFromRow(r)); });
+    dados.lancs.forEach((l) => { if (porCentro[l.centro_custo_id]?.classificacao === "fixo") return; custoRealPor[l.orcamento_id] = (custoRealPor[l.orcamento_id] || 0) + Number(l.valor || 0); });
+    const mesAtual = `${hoje.getFullYear()}-${MESES[hoje.getMonth()]}`;
+    return dados.orcs
+      .filter((o) => empresa === "todas" || (o.empresa || "prosign") === empresa)
+      .map((o) => {
+        const venda = Number(o.valor || 0);
+        const imp = Number(o.bv_pct || 0) + Number(o.simples_pct || 0) + Number(o.comissao_pct || 0);
+        const its = itensPor[o.id] || [];
+        const comp = o.tem_composicao && its.length ? calcularComposicao(its, { bv: Number(o.bv_pct || 0), simples: Number(o.simples_pct || 0), comissao: Number(o.comissao_pct || 0), margem: o.margem_modo === "custo" && o.markup_pct != null && Number(o.markup_pct) > -1 ? Number(o.markup_pct) / (1 + Number(o.markup_pct)) : Number(o.margem_pct || 0) }, Number(o.ajuste || 0) - Number(o.desconto_final || 0)) : null;
+        const custoPrev = comp ? comp.total6 : null;
+        const custoReal = custoRealPor[o.id] || 0;
+        const medir = (custo) => (custo > 0 && venda > 0 ? { margem: 1 - imp - custo / venda, mult: venda / custo } : null);
+        const prev = custoPrev != null ? medir(custoPrev) : null;
+        const real = medir(custoReal);
+        const usado = base === "real" ? real : prev;
+        const custo = base === "real" ? custoReal : custoPrev;
+        // incoerências
+        const inc = [];
+        if (!o.tem_composicao || !its.length) inc.push({ t: "semcomp", msg: "Vendido sem composição de custos" });
+        else {
+          if (custoPrev <= 0) inc.push({ t: "semcusto", msg: "Composição sem nenhum custo" });
+          if (comp && Math.abs(comp.precoFinal - venda) > Math.max(1, venda * 0.01)) inc.push({ t: "valor", msg: `Valor do orçamento (${brl(venda)}) diferente do preço da composição (${brl(comp.precoFinal)})` });
+          const semCentro = its.filter((i) => i.categoria !== "servico_nao_gera_lucro" && i.categoria !== "lona_adesivo" && !i.centroId);
+          const vSem = semCentro.reduce((s, i) => s + custoDoItem(i), 0);
+          if (semCentro.length && vSem > 0) inc.push({ t: "centro", msg: `${semCentro.length} item(ns) sem centro de resultado (${brl(vSem)} de custo)` });
+          if (Number(o.simples_pct || 0) === 0) inc.push({ t: "imposto", msg: "Simples zerado na composição" });
+          if (prev && prev.margem < 0) inc.push({ t: "negativa", msg: "Margem prevista negativa" });
+          if (prev && prev.margem > CFG_MARGEM.teto) inc.push({ t: "alta", msg: `Margem prevista acima do teto (${fmtPctM(CFG_MARGEM.teto)}) — pode faltar custo` });
+          const mesO = String(o.mes_ref || "").slice(0, 7);
+          if (custoPrev > 0 && custoReal === 0 && o.status === "faturado" && mesO < mesAtual && mesO >= dados.inicioInteg) inc.push({ t: "semreal", msg: "Faturado sem nenhum custo lançado no Financeiro" });
+          if (prev && real && prev.margem - real.margem > CFG_MARGEM.diverg) inc.push({ t: "diverg", msg: `Margem real ${fmtPctM(real.margem)} bem abaixo da prevista ${fmtPctM(prev.margem)} (custo real ${brl(custoReal)} × previsto ${brl(custoPrev)})` });
+        }
+        return { o, venda, imp, custo, prev, real, usado, faixa: faixaDaMargem(usado?.margem, !!usado), inc };
+      });
+  }, [dados, base, empresa, porCentro]); // eslint-disable-line
+
+  const resumo = useMemo(() => {
+    const r = Object.fromEntries(FAIXAS_MARGEM.map((f) => [f.id, { n: 0, venda: 0 }]));
+    linhas.forEach((l) => { r[l.faixa].n++; r[l.faixa].venda += l.venda; });
+    const med = linhas.filter((l) => l.usado);
+    const vendaMed = med.reduce((s, l) => s + l.venda, 0);
+    const margemPond = vendaMed > 0 ? med.reduce((s, l) => s + l.usado.margem * l.venda, 0) / vendaMed : null;
+    const custoMed = med.reduce((s, l) => s + l.custo, 0);
+    return { r, margemPond, multMed: custoMed > 0 ? vendaMed / custoMed : null };
+  }, [linhas]);
+
+  const visiveis = linhas.filter((l) => faixa === "todas" || l.faixa === faixa).sort((a, b) => (a.usado?.margem ?? 9) - (b.usado?.margem ?? 9));
+  const comInc = linhas.filter((l) => l.inc.some((i) => i.t !== "semcomp"));
+  const nSemComp = linhas.filter((l) => l.inc.some((i) => i.t === "semcomp")).length;
+  const anos = []; for (let a = hoje.getFullYear() + 1; a >= 2024; a--) anos.push(String(a));
+  const pctTxt = (v) => (v == null ? "—" : `${(v * 100).toFixed(1).replace(".", ",")}%`);
+  const sel = { ...inputStyle, padding: "6px 8px", fontSize: 13 };
+
+  return (
+    <div>
+      <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center", marginBottom: 12 }}>
+        <select style={sel} value={modoPer} onChange={(e) => setModoPer(e.target.value)}><option value="ano">Ano</option><option value="mes">Mês</option></select>
+        {modoPer === "mes" && <select style={sel} value={mes} onChange={(e) => setMes(e.target.value)}>{MESES.map((m, i) => <option key={m} value={m}>{MESES_ABREV[i]}</option>)}</select>}
+        <select style={sel} value={ano} onChange={(e) => setAno(e.target.value)}>{anos.map((a) => <option key={a}>{a}</option>)}</select>
+        <select style={sel} value={empresa} onChange={(e) => setEmpresa(e.target.value)}><option value="todas">Prosign + VS</option><option value="prosign">Prosign</option><option value="vs">VS</option></select>
+        <div style={{ display: "flex", border: `1px solid ${BORDER}`, borderRadius: 8, overflow: "hidden" }}>
+          {[["prevista", "Prevista (composição)"], ["real", "Real (custos lançados)"]].map(([id, rot]) => (
+            <button key={id} onClick={() => setBase(id)} style={{ padding: "6px 12px", border: "none", background: base === id ? NAVY : "#fff", color: base === id ? "#fff" : TEXT, fontSize: 12, fontWeight: 600, cursor: "pointer" }}>{rot}</button>
+          ))}
+        </div>
+        <span style={{ fontSize: 11, color: MUTED }}>Mínimo {fmtPctM(CFG_MARGEM.min)} · ideal {fmtPctM(CFG_MARGEM.ideal)} · teto {fmtPctM(CFG_MARGEM.teto)} (Cadastros › Configurações)</span>
+      </div>
+
+      {carregando || !dados ? <div style={{ color: MUTED, fontSize: 13 }}>Carregando...</div> : (<>
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))", gap: 8, marginBottom: 12 }}>
+          <button onClick={() => setFaixa("todas")} style={{ textAlign: "left", padding: 10, borderRadius: 8, border: `2px solid ${faixa === "todas" ? NAVY : BORDER}`, background: "#fff", cursor: "pointer" }}>
+            <div style={{ fontSize: 11, color: MUTED, fontWeight: 600 }}>TODAS · margem média</div>
+            <div style={{ fontSize: 18, fontWeight: 700, color: NAVY }}>{pctTxt(resumo.margemPond)}</div>
+            <div style={{ fontSize: 11, color: MUTED }}>{linhas.length} vendas · markup {resumo.multMed ? fmtX(resumo.multMed) : "—"}</div>
+          </button>
+          {FAIXAS_MARGEM.map((fx) => (
+            <button key={fx.id} onClick={() => setFaixa(fx.id)} style={{ textAlign: "left", padding: 10, borderRadius: 8, border: `2px solid ${faixa === fx.id ? fx.cor : BORDER}`, background: fx.fundo, cursor: "pointer" }}>
+              <div style={{ fontSize: 11, color: fx.cor, fontWeight: 700 }}>{fx.label.toUpperCase()}</div>
+              <div style={{ fontSize: 18, fontWeight: 700, color: fx.cor }}>{resumo.r[fx.id].n}</div>
+              <div style={{ fontSize: 11, color: MUTED }}>{brl(resumo.r[fx.id].venda)}</div>
+            </button>
+          ))}
+        </div>
+
+        <Card style={{ padding: 0, overflowX: "auto", marginBottom: 14 }}>
+          <table style={{ width: "100%", borderCollapse: "collapse" }}>
+            <thead><tr style={{ background: "#F7F7F5" }}>
+              <th style={thS}>Mês</th><th style={thS}>Orçamento</th><th style={{ ...thS, textAlign: "right" }}>Venda</th>
+              <th style={{ ...thS, textAlign: "right" }}>Margem</th><th style={{ ...thS, textAlign: "right" }}>Markup ×</th><th style={{ ...thS, textAlign: "right" }}>Markup %</th><th style={thS}>Faixa</th>
+            </tr></thead>
+            <tbody>
+              {visiveis.length === 0 && <tr><td colSpan={7} style={{ ...tdS, color: MUTED, textAlign: "center" }}>Nenhum orçamento nesta faixa.</td></tr>}
+              {visiveis.map((l) => {
+                const fx = FAIXAS_MARGEM.find((x) => x.id === l.faixa);
+                return (
+                  <tr key={l.o.id} style={{ borderTop: `1px solid ${BORDER}` }}>
+                    <td style={{ ...tdS, whiteSpace: "nowrap", color: MUTED }}>{String(l.o.mes_ref || "").slice(5, 7)}/{String(l.o.mes_ref || "").slice(2, 4)}</td>
+                    <td style={tdS}>
+                      <span onClick={() => onAbrirEvento && onAbrirEvento(l.o.id)} style={{ cursor: "pointer", color: NAVY, fontWeight: 600 }}>{l.o.numero_or ? `${l.o.numero_or} · ` : ""}{l.o.evento}</span>
+                      <div style={{ fontSize: 11, color: MUTED }}>{l.o.clientes?.nome || ""}{(l.o.empresa || "prosign") === "vs" ? " · VS" : ""}{l.inc.some((i) => i.t !== "semcomp") ? " · ⚠️ incoerência" : ""}</div>
+                    </td>
+                    <td style={{ ...tdS, textAlign: "right", fontFamily: FONT_MONO }}>{brl(l.venda)}</td>
+                    <td style={{ ...tdS, textAlign: "right", fontFamily: FONT_MONO, fontWeight: 700, color: fx.cor }}>{pctTxt(l.usado?.margem)}</td>
+                    <td style={{ ...tdS, textAlign: "right", fontFamily: FONT_MONO }}>{l.usado ? fmtX(l.usado.mult) : "—"}</td>
+                    <td style={{ ...tdS, textAlign: "right", fontFamily: FONT_MONO }}>{l.usado ? pctTxt(l.usado.mult - 1) : "—"}</td>
+                    <td style={tdS}><span style={{ fontSize: 11, fontWeight: 700, color: fx.cor, background: fx.fundo, padding: "2px 8px", borderRadius: 10, whiteSpace: "nowrap" }}>{fx.label}</span></td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </Card>
+
+        <Card>
+          <div onClick={() => setVerInc(!verInc)} style={{ display: "flex", justifyContent: "space-between", cursor: "pointer" }}>
+            <div style={{ fontWeight: 700, color: NAVY }}>⚠️ Incoerências nos orçamentos ({comInc.length})</div>
+            <span style={{ color: MUTED, fontSize: 12 }}>{verInc ? "ocultar ▲" : "mostrar ▼"}</span>
+          </div>
+          {nSemComp > 0 && <div style={{ fontSize: 12, color: MUTED, marginTop: 6 }}>Além disso, {nSemComp} venda(s) do período não têm composição de custos — a margem prevista delas não pode ser medida (filtre "Sem custo para medir").</div>}
+          {verInc && (
+            <div style={{ marginTop: 10 }}>
+              {comInc.length === 0 && <div style={{ fontSize: 13, color: OK }}>Nenhuma incoerência encontrada no período.</div>}
+              {comInc.map((l) => (
+                <div key={l.o.id} style={{ borderTop: `1px solid ${BORDER}`, padding: "8px 0" }}>
+                  <span onClick={() => onAbrirEvento && onAbrirEvento(l.o.id)} style={{ cursor: "pointer", color: NAVY, fontWeight: 600, fontSize: 13 }}>{l.o.numero_or ? `${l.o.numero_or} · ` : ""}{l.o.evento}</span>
+                  <span style={{ fontSize: 12, color: MUTED }}> · {brl(l.venda)}</span>
+                  <ul style={{ margin: "4px 0 0", paddingLeft: 18, fontSize: 12, color: TEXT }}>
+                    {l.inc.filter((i) => i.t !== "semcomp").map((i, k) => <li key={k}>{i.msg}</li>)}
+                  </ul>
+                </div>
+              ))}
+            </div>
+          )}
+        </Card>
+      </>)}
     </div>
   );
 }
@@ -13568,6 +13959,7 @@ function ResultadosAdminView({ session, setErro }) {
   const [carregando, setCarregando] = useState(true);
   const [eventoAberto, setEventoAberto] = useState(null);
   const [apresentando, setApresentando] = useState(false);
+  const [visao, setVisao] = useState("mensal"); // mensal | margens
   useEffect(() => {
     sbRequest("centros_custo?select=*&order=codigo.asc&limit=1000", session)
       .then((rows) => setCentros(rows || []))
@@ -13582,8 +13974,13 @@ function ResultadosAdminView({ session, setErro }) {
         <h2 style={{ margin: "0 0 6px", fontSize: 18, fontWeight: 700 }}>Resultados</h2>
         <button onClick={() => setApresentando(true)} style={btnPrimary}>📊 Apresentação (mês, trimestre, ano)</button>
       </div>
-      <p style={{ margin: "0 0 16px", color: MUTED, fontSize: 13 }}>Análise mensal por competência. Clique no nome de um evento para ver os custos reais e o rateio dos fixos.</p>
-      {carregando ? <div style={{ color: MUTED, fontSize: 13 }}>Carregando...</div> : <ResultadoFinView session={session} setErro={setErro} centros={centros} onAbrirEvento={setEventoAberto} />}
+      <div style={{ display: "flex", gap: 6, margin: "6px 0 12px" }}>
+        {[["mensal", "Resultado mensal"], ["margens", "Margens dos orçamentos"]].map(([id, rot]) => (
+          <button key={id} onClick={() => setVisao(id)} style={{ padding: "8px 16px", borderRadius: 8, border: `1px solid ${visao === id ? GOLD : BORDER}`, background: visao === id ? GOLD : "#fff", color: visao === id ? "#fff" : TEXT, fontSize: 13, fontWeight: 600, cursor: "pointer" }}>{rot}</button>
+        ))}
+      </div>
+      <p style={{ margin: "0 0 16px", color: MUTED, fontSize: 13 }}>{visao === "mensal" ? "Análise mensal por competência. Clique no nome de um evento para ver os custos reais e o rateio dos fixos." : "Margem, markup multiplicador e % markup de cada venda, por faixa, e as incoerências encontradas. Clique no orçamento para abrir os custos."}</p>
+      {carregando ? <div style={{ color: MUTED, fontSize: 13 }}>Carregando...</div> : visao === "mensal" ? <ResultadoFinView session={session} setErro={setErro} centros={centros} onAbrirEvento={setEventoAberto} /> : <AnaliseMargensView session={session} setErro={setErro} centros={centros} onAbrirEvento={setEventoAberto} />}
     </div>
   );
 }
