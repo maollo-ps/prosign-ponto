@@ -11437,6 +11437,50 @@ function EscalaSemanalLogistica({ session, setErro, lista }) {
     w.document.write(html); w.document.close();
   }
 
+  // impressão individual: uma folha por colaborador, letras grandes, para entregar à pessoa
+  const temAlgoNaSemana = (k) => dias.some((d) => ((porPessoaDia[k] || {})[d] || []).length || folgaDe(k, d) || ausDe(k, d));
+  function imprimirPorPessoa(quem) {
+    const e = (v) => String(v ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+    const pessoas = quem === "todos" ? linhas.filter(temAlgoNaSemana) : [quem];
+    if (!pessoas.length) { setErro("Ninguém tem atividade, folga ou férias nesta semana."); return; }
+    const folhas = pessoas.map((k) => {
+      const celulas = dias.map((d) => {
+        const it = (porPessoaDia[k] || {})[d] || []; const fol = folgaDe(k, d); const a = ausDe(k, d);
+        const bg = it.length ? "#fff" : fol ? VERDE : a && a.tipo !== "folga" ? VERMELHO : a ? VERDE : "#fff";
+        const conteudo = it.length
+          ? it.map((x) => {
+              const junto = x.equipe.filter((n) => chaveEquipe(n) !== k);
+              return `<div class="at"><div class="tp" style="color:${tipoTarefa(x.tipo).cor}">${e(tipoTarefa(x.tipo).label.toUpperCase())}${x.hora && x.hora !== "00:00" ? ` · ${e(x.hora)}` : ""}</div>`
+                + `<div class="ds">${e(x.descricao)}</div>`
+                + (x.obs ? `<div class="ob">${e(x.obs)}</div>` : "")
+                + (junto.length || x.freelas ? `<div class="jt">Com: ${e(junto.join(", "))}${x.freelas ? `${junto.length ? " + " : ""}${x.freelas} freela(s)` : ""}</div>` : "")
+                + `</div>`;
+            }).join("")
+          : `<div class="vz">${fol ? "FOLGA" : a ? e(TIPOS_AUSENCIA[a.tipo].label.toUpperCase()) : "—"}</div>`;
+        return `<td style="background:${bg}">${conteudo}</td>`;
+      }).join("");
+      return `<section class="folha"><div class="topo"><div><div class="nome">${e(k)}</div><div class="sem">Escala de ${e(fmtDataBR(ini))} a ${e(fmtDataBR(fim))}${campanha !== "todas" ? " · " + e(campanha) : ""}</div></div><div class="marca">PROSIGN</div></div>
+        <table><tr>${dias.map((d) => `<th>${e(cabDia(d))}</th>`).join("")}</tr><tr>${celulas}</tr></table>
+        <div class="rod"><span>Verde = folga · Vermelho = férias / atestado</span><span>Recebi: _______________________________ &nbsp; Data: ___/___/______</span></div></section>`;
+    }).join("");
+    const html = `<!doctype html><html lang="pt-BR"><head><meta charset="utf-8"><title>Escala individual ${e(fmtDataBR(ini))}</title><style>
+      @page { size: A4 landscape; margin: 10mm; } body { font-family: Arial, sans-serif; color: #111; margin: 0; }
+      .folha { page-break-after: always; break-after: page; } .folha:last-child { page-break-after: auto; break-after: auto; }
+      .topo { display: flex; justify-content: space-between; align-items: flex-end; border-bottom: 4px solid #1F3864; padding-bottom: 6px; margin-bottom: 10px; }
+      .nome { font-size: 40px; font-weight: 800; letter-spacing: 1px; } .sem { font-size: 20px; color: #333; margin-top: 2px; } .marca { font-size: 18px; font-weight: 800; color: #1F3864; }
+      table { width: 100%; border-collapse: collapse; table-layout: fixed; } th, td { border: 2px solid #555; vertical-align: top; text-align: left; padding: 8px; }
+      th { background: #1F3864; color: #fff; font-size: 19px; text-align: center; } td { height: 128mm; }
+      .at { margin-bottom: 12px; padding-bottom: 10px; border-bottom: 1px dashed #999; } .at:last-child { border-bottom: none; }
+      .tp { font-size: 16px; font-weight: 800; } .ds { font-size: 19px; font-weight: 700; line-height: 1.2; margin-top: 3px; }
+      .ob { font-size: 15px; margin-top: 5px; background: #FFF6CC; padding: 3px 4px; } .jt { font-size: 14px; color: #333; margin-top: 5px; }
+      .vz { font-size: 24px; font-weight: 800; text-align: center; margin-top: 40px; color: #333; }
+      .rod { display: flex; justify-content: space-between; font-size: 14px; margin-top: 10px; color: #333; }
+      * { -webkit-print-color-adjust: exact; print-color-adjust: exact; }</style></head><body>${folhas}
+      <script>window.onload = () => window.print();<\/script></body></html>`;
+    const w = window.open("", "_blank"); if (!w) { setErro("O navegador bloqueou a janela de impressão."); return; }
+    w.document.write(html); w.document.close();
+  }
+
   // ---- painel da célula
   function painelCelula() {
     if (!cel) return null;
@@ -11564,6 +11608,11 @@ function EscalaSemanalLogistica({ session, setErro, lista }) {
             <option value="segunda">Segunda a domingo</option>
           </select>
           <button onClick={imprimir} style={btnGhostSmall}>🖨 Imprimir</button>
+          <select value="" onChange={(ev) => { if (ev.target.value) imprimirPorPessoa(ev.target.value); }} style={{ ...selStyle, width: "auto" }} title="Uma folha por colaborador, com letras grandes, para entregar">
+            <option value="">🖨 Por colaborador…</option>
+            <option value="todos">Todos com escala na semana ({linhas.filter(temAlgoNaSemana).length})</option>
+            {linhas.map((k) => <option key={k} value={k}>{k}</option>)}
+          </select>
         </div>
       </div>
       <div style={{ display: "flex", gap: 14, fontSize: 12, color: MUTED, marginBottom: 8, flexWrap: "wrap", alignItems: "center" }}>
