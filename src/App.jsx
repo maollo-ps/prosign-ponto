@@ -814,6 +814,8 @@ function modoCelularAtivo(pref) {
 
 export default function App() {
   const [session, setSession] = useState(null);
+  // celular do funcionário: continua logado no Meu ponto entre uma abertura e outra
+  useEffect(() => { recuperarSessaoPonto().then((s) => { if (s) setSession((atual) => atual || s); }); }, []);
   const [tab, setTab] = useState(null);
   const [cargos, setCargos] = useState([]);
   const [funcionarios, setFuncionarios] = useState([]);
@@ -915,6 +917,10 @@ export default function App() {
   if (!session) {
     return <LoginScreen onLogin={setSession} />;
   }
+  // funcionário com login de ponto: só a tela Meu ponto
+  if (perfil?.tipo === "funcionario" && perfil.funcionario_id) {
+    return <MeuPontoApp session={session} perfil={perfil} onLogout={() => { setPerfil(null); setSession(null); }} />;
+  }
 
   return (
     <div style={{ minHeight: "100vh", background: BG, color: TEXT, fontFamily: FONT_BODY }}>
@@ -971,6 +977,613 @@ export default function App() {
   );
 }
 
+// =========================================================
+// MEU PONTO — marcação pelo celular, com localização (trabalho externo e viagens)
+// O funcionário entra com CPF + senha e só vê esta tela. A hora gravada é a do servidor.
+// Nada é apagado: correção é um "ajuste" com justificativa, que o RH aprova.
+// =========================================================
+const DOMINIO_LOGIN_FUNC = "funcionario.psview.app";
+const TIPOS_MARCACAO = [
+  { id: "saida_viagem", label: "Saindo para viagem", curto: "Saída p/ viagem", icone: "🚐", cor: "#1D6FA5" },
+  { id: "chegada_local", label: "Cheguei no local", curto: "Chegada no local", icone: "📍", cor: "#2E7D5B" },
+  { id: "inicio_intervalo", label: "Saída para intervalo", curto: "Início intervalo", icone: "🍽️", cor: "#9A6B12" },
+  { id: "fim_intervalo", label: "Volta do intervalo", curto: "Fim intervalo", icone: "↩️", cor: "#9A6B12" },
+  { id: "fim_trabalho", label: "Terminei o trabalho", curto: "Fim do trabalho", icone: "✅", cor: "#7A5C99" },
+  { id: "chegada_final", label: "Cheguei (empresa ou casa)", curto: "Chegada final", icone: "🏁", cor: "#152A4A" },
+];
+const tipoMarc = (id) => TIPOS_MARCACAO.find((t) => t.id === id) || { label: id, curto: id, icone: "•", cor: MUTED };
+const DESTINOS_MARC = { empresa: "na empresa", casa: "em casa", outro: "outro lugar" };
+// data/hora no fuso de Brasília
+const partesSP = (iso) => new Date(iso).toLocaleString("sv-SE", { timeZone: "America/Sao_Paulo" }); // "2026-12-17 08:05:09"
+const horaSP = (iso) => (iso ? partesSP(iso).slice(11, 16) : "");
+const dataSP = (iso) => (iso ? partesSP(iso).slice(0, 10) : "");
+const hojeSP = () => partesSP(new Date().toISOString()).slice(0, 10);
+const fmtDiaBR = (d) => { const [a, m, dd] = d.split("-"); const sem = ["dom", "seg", "ter", "qua", "qui", "sex", "sáb"][new Date(d + "T12:00:00").getDay()]; return `${sem} ${dd}/${m}${a !== hojeSP().slice(0, 4) ? "/" + a : ""}`; };
+// hora que vale para o ponto: ajuste → hora informada; sem sinal → hora do celular; normal → hora do servidor
+const horaEfetiva = (m) => (m.eh_ajuste ? m.horario_informado : m.offline && m.hora_dispositivo ? m.hora_dispositivo : m.registrado_em);
+// jornada que termina depois da meia-noite: marcações de fim até 5h contam no dia anterior
+const TIPOS_FIM = ["fim_intervalo", "fim_trabalho", "chegada_final"];
+function diaDaJornada(m) {
+  const iso = horaEfetiva(m); const d = dataSP(iso); const h = horaSP(iso);
+  if (h < "05:00" && TIPOS_FIM.includes(m.tipo)) { const x = new Date(d + "T12:00:00"); x.setDate(x.getDate() - 1); return x.toISOString().slice(0, 10); }
+  return d;
+}
+const linkMapa = (m) => (m.lat != null && m.lng != null ? `https://www.google.com/maps?q=${m.lat},${m.lng}` : null);
+function cpfParaEmailLogin(txt) {
+  const t = String(txt || "").trim();
+  if (t.includes("@")) return t;
+  const d = t.replace(/\D/g, "");
+  return d.length === 11 ? `${d}@${DOMINIO_LOGIN_FUNC}` : t;
+}
+function pegarLocalizacao() {
+  return new Promise((ok) => {
+    if (!navigator.geolocation) return ok({ erro: "Este aparelho não informa localização." });
+    navigator.geolocation.getCurrentPosition(
+      (p) => ok({ lat: p.coords.latitude, lng: p.coords.longitude, precisao: Math.round(p.coords.accuracy) }),
+      (e) => ok({ erro: e.code === 1 ? "Permissão de localização negada no celular." : e.code === 3 ? "O GPS demorou demais para responder." : "Não foi possível obter a localização." }),
+      { enableHighAccuracy: true, timeout: 20000, maximumAge: 30000 },
+    );
+  });
+}
+const SESSAO_PONTO_KEY = "psv_sessao_ponto";
+function guardarSessaoPonto(s) { try { if (s) localStorage.setItem(SESSAO_PONTO_KEY, JSON.stringify({ refresh_token: s.refresh_token })); else localStorage.removeItem(SESSAO_PONTO_KEY); } catch { /* sem storage */ } }
+async function recuperarSessaoPonto() {
+  try {
+    const salvo = JSON.parse(localStorage.getItem(SESSAO_PONTO_KEY) || "null");
+    if (!salvo?.refresh_token) return null;
+    const s = { refresh_token: salvo.refresh_token };
+    return (await renovarSessao(s)) && s.access_token ? s : (guardarSessaoPonto(null), null);
+  } catch { return null; }
+}
+
+function MeuPontoApp({ session, perfil, onLogout }) {
+  const fid = perfil.funcionario_id;
+  const FILA_KEY = `psv_ponto_fila_${fid}`;
+  const [aba, setAba] = useState("marcar");
+  const [eu, setEu] = useState(null);
+  const [agora, setAgora] = useState(new Date());
+  const [marcs, setMarcs] = useState([]);
+  const [agenda, setAgenda] = useState([]);
+  const [fila, setFila] = useState(() => { try { return JSON.parse(localStorage.getItem(FILA_KEY) || "[]"); } catch { return []; } });
+  const [evento, setEvento] = useState("");
+  const [eventoLivre, setEventoLivre] = useState("");
+  const [confirmar, setConfirmar] = useState(null); // tipo
+  const [destino, setDestino] = useState("casa");
+  const [obs, setObs] = useState("");
+  const [enviando, setEnviando] = useState("");
+  const [aviso, setAviso] = useState(null); // {tipo:'ok'|'erro'|'info', msg}
+  const [online, setOnline] = useState(typeof navigator === "undefined" ? true : navigator.onLine);
+
+  useEffect(() => { guardarSessaoPonto(session); }, []); // eslint-disable-line
+  useEffect(() => { const t = setInterval(() => setAgora(new Date()), 1000); return () => clearInterval(t); }, []);
+  const salvarFila = (f) => { setFila(f); try { localStorage.setItem(FILA_KEY, JSON.stringify(f)); } catch { /* sem storage */ } };
+
+  async function carregar() {
+    try {
+      const ini = new Date(); ini.setDate(ini.getDate() - 40);
+      const [c, m] = await Promise.all([
+        eu ? Promise.resolve([eu]) : sbRequest("rpc/meu_cadastro", session, { method: "POST", body: {} }),
+        sbRequest(`ponto_externo?select=*&funcionario_id=eq.${fid}&registrado_em=gte.${ini.toISOString()}&order=registrado_em.desc&limit=500`, session),
+      ]);
+      if (!eu && c?.[0]) setEu(c[0]);
+      setMarcs(m || []);
+      const h = hojeSP(); const d1 = new Date(h + "T12:00:00"); d1.setDate(d1.getDate() - 1); const d2 = new Date(h + "T12:00:00"); d2.setDate(d2.getDate() + 1);
+      const ag = await sbRequest("rpc/minha_agenda", session, { method: "POST", body: { p_ini: d1.toISOString().slice(0, 10), p_fim: d2.toISOString().slice(0, 10) } }).catch(() => []);
+      setAgenda(ag || []);
+    } catch (e) { if (!(e instanceof TypeError)) setAviso({ tipo: "erro", msg: e.message }); }
+  }
+  useEffect(() => { carregar(); }, []); // eslint-disable-line
+
+  // envia o que ficou guardado sem sinal
+  async function enviarFila() {
+    let atual; try { atual = JSON.parse(localStorage.getItem(FILA_KEY) || "[]"); } catch { atual = []; }
+    if (!atual.length || !navigator.onLine) return;
+    const resto = [];
+    for (const item of atual) {
+      try { await sbRequest("ponto_externo", session, { method: "POST", body: item }); }
+      catch (e) { if (e instanceof TypeError) resto.push(item); else setAviso({ tipo: "erro", msg: `Uma marcação guardada não foi aceita: ${e.message}` }); }
+    }
+    salvarFila(resto);
+    if (resto.length < atual.length) { setAviso({ tipo: "ok", msg: `${atual.length - resto.length} marcação(ões) guardada(s) sem sinal foram enviadas.` }); carregar(); }
+  }
+  useEffect(() => {
+    const on = () => { setOnline(true); enviarFila(); }; const off = () => setOnline(false);
+    window.addEventListener("online", on); window.addEventListener("offline", off);
+    const t = setInterval(enviarFila, 30000); enviarFila();
+    return () => { window.removeEventListener("online", on); window.removeEventListener("offline", off); clearInterval(t); };
+  }, []); // eslint-disable-line
+
+  const ultima = [...fila.map((f) => ({ ...f, registrado_em: f.hora_dispositivo, pendenteEnvio: true })), ...marcs]
+    .filter((m) => !m.eh_ajuste).sort((a, b) => String(horaEfetiva(b)).localeCompare(String(horaEfetiva(a))))[0];
+  const SUGERIDO = { saida_viagem: "chegada_local", chegada_local: "fim_trabalho", inicio_intervalo: "fim_intervalo", fim_intervalo: "fim_trabalho", fim_trabalho: "chegada_final", chegada_final: "saida_viagem" };
+  const sugerido = ultima && dataSP(horaEfetiva(ultima)) >= (() => { const x = new Date(); x.setHours(x.getHours() - 20); return dataSP(x.toISOString()); })() ? SUGERIDO[ultima.tipo] : "saida_viagem";
+
+  const opcoesEvento = agenda.map((t) => ({ v: t.id, label: `${fmtDiaBR(t.data)} · ${t.descricao}${t.hora && t.hora !== "00:00" ? " · " + t.hora : ""}`, t }));
+
+  async function registrar(tipo) {
+    setConfirmar(null); setAviso(null);
+    setEnviando("Pegando a sua localização...");
+    const loc = await pegarLocalizacao();
+    let motivo = null;
+    if (loc.erro) {
+      const seguir = window.confirm(`${loc.erro}\n\nRegistrar mesmo assim, sem localização?\n(O RH vai ver que a marcação ficou sem local.)`);
+      if (!seguir) { setEnviando(""); setAviso({ tipo: "info", msg: "Marcação cancelada. Libere a localização do navegador nas configurações do celular e tente de novo." }); return; }
+      motivo = loc.erro;
+    }
+    const ev = opcoesEvento.find((o) => o.v === evento);
+    const corpo = {
+      funcionario_id: fid, tipo,
+      lat: loc.lat ?? null, lng: loc.lng ?? null, precisao_m: loc.precisao ?? null, sem_localizacao_motivo: motivo,
+      destino: tipo === "chegada_final" ? destino : null,
+      tarefa_id: ev ? ev.v : null, orcamento_id: ev?.t?.orcamento_id || null,
+      evento_desc: ev ? ev.t.descricao : (evento === "outro" ? eventoLivre.trim() || null : null),
+      obs: obs.trim() || null,
+    };
+    setEnviando("Enviando...");
+    try {
+      if (!navigator.onLine) throw new TypeError("sem rede");
+      await sbRequest("ponto_externo", session, { method: "POST", body: corpo });
+      setAviso({ tipo: "ok", msg: `✔ ${tipoMarc(tipo).label} registrado às ${horaSP(new Date().toISOString())}.` });
+      setObs("");
+      carregar();
+    } catch (e) {
+      if (e instanceof TypeError) {
+        salvarFila([...fila, { ...corpo, offline: true, hora_dispositivo: new Date().toISOString() }]);
+        setAviso({ tipo: "info", msg: `Sem sinal agora. A marcação ficou guardada no celular com a hora ${horaSP(new Date().toISOString())} e será enviada sozinha quando o sinal voltar. Não feche o navegador até enviar.` });
+      } else setAviso({ tipo: "erro", msg: e.message });
+    } finally { setEnviando(""); }
+  }
+
+  async function sair() { guardarSessaoPonto(null); onLogout(); }
+
+  const hoje = hojeSP();
+  const deHoje = [...fila.map((f) => ({ ...f, id: "fila-" + f.hora_dispositivo, registrado_em: f.hora_dispositivo, pendenteEnvio: true })), ...marcs]
+    .filter((m) => diaDaJornada(m) === hoje).sort((a, b) => String(horaEfetiva(a)).localeCompare(String(horaEfetiva(b))));
+  const nome = (eu?.nome || perfil.nome || "").split(" ")[0];
+  const corAviso = { ok: ["#E8F3EC", OK], erro: ["#FDECEC", DANGER], info: ["#FFF6DD", "#7A5200"] };
+
+  return (
+    <div style={{ minHeight: "100vh", background: BG, fontFamily: FONT_BODY, color: TEXT }}>
+      <div style={{ background: NAVY, color: "#fff", padding: "12px 16px", display: "flex", alignItems: "center", gap: 10, position: "sticky", top: 0, zIndex: 5 }}>
+        <img src={LOGO_PROSIGN} alt="Prosign" style={{ height: 30, background: "#fff", borderRadius: 6, padding: "2px 6px" }} />
+        <div style={{ flex: 1, minWidth: 0 }}>
+          <div style={{ fontWeight: 700, fontSize: 16 }}>Meu ponto</div>
+          <div style={{ fontSize: 12, opacity: 0.8, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{eu?.nome || perfil.nome || ""}</div>
+        </div>
+        <button onClick={sair} style={{ background: "transparent", border: "1px solid rgba(255,255,255,.5)", color: "#fff", borderRadius: 8, padding: "6px 10px", fontSize: 13 }}>Sair</button>
+      </div>
+      <div style={{ display: "flex", background: "#fff", borderBottom: `1px solid ${BORDER}` }}>
+        {[["marcar", "Marcar"], ["mes", "Meu mês"], ["ajuste", "Esqueci"], ["senha", "Senha"]].map(([id, rot]) => (
+          <button key={id} onClick={() => { setAba(id); setAviso(null); }} style={{ flex: 1, padding: "12px 4px", border: "none", background: "transparent", fontSize: 14, fontWeight: 700, color: aba === id ? NAVY : MUTED, borderBottom: `3px solid ${aba === id ? GOLD : "transparent"}` }}>{rot}</button>
+        ))}
+      </div>
+      <div style={{ maxWidth: 520, margin: "0 auto", padding: 16 }}>
+        {!online && <div style={{ background: "#FFF6DD", color: "#7A5200", padding: 10, borderRadius: 8, fontSize: 13, marginBottom: 10 }}>📵 Sem internet. Você pode marcar: fica guardado no celular e é enviado quando o sinal voltar.</div>}
+        {fila.length > 0 && <div style={{ background: "#FFF6DD", color: "#7A5200", padding: 10, borderRadius: 8, fontSize: 13, marginBottom: 10, display: "flex", justifyContent: "space-between", gap: 8, alignItems: "center" }}><span>⏳ {fila.length} marcação(ões) aguardando sinal para enviar.</span><button onClick={enviarFila} style={{ ...btnGhostSmall }}>Enviar agora</button></div>}
+        {aviso && <div style={{ background: corAviso[aviso.tipo][0], color: corAviso[aviso.tipo][1], padding: 12, borderRadius: 8, fontSize: 14, marginBottom: 12, fontWeight: 600 }}>{aviso.msg}</div>}
+
+        {aba === "marcar" && (<>
+          <div style={{ textAlign: "center", margin: "6px 0 14px" }}>
+            <div style={{ fontSize: 13, color: MUTED }}>Olá, {nome || "colaborador"} · {fmtDiaBR(hoje)}</div>
+            <div style={{ fontSize: 46, fontWeight: 800, color: NAVY, fontFamily: FONT_MONO, letterSpacing: 1 }}>{agora.toLocaleTimeString("pt-BR", { timeZone: "America/Sao_Paulo" })}</div>
+            <div style={{ fontSize: 12, color: MUTED }}>A hora que vale é a do sistema, registrada no momento do envio.</div>
+          </div>
+          <Card style={{ marginBottom: 12, padding: 12 }}>
+            <div style={{ fontSize: 12, fontWeight: 700, color: MUTED, marginBottom: 6 }}>EVENTO / SERVIÇO (opcional)</div>
+            <select value={evento} onChange={(e) => setEvento(e.target.value)} style={{ ...inputStyle, width: "100%", fontSize: 15 }}>
+              <option value="">— escolha o evento —</option>
+              {opcoesEvento.map((o) => <option key={o.v} value={o.v}>{o.label}</option>)}
+              <option value="outro">Outro (digitar)</option>
+            </select>
+            {evento === "outro" && <input value={eventoLivre} onChange={(e) => setEventoLivre(e.target.value)} placeholder="Onde / qual serviço" style={{ ...inputStyle, width: "100%", marginTop: 8, boxSizing: "border-box", fontSize: 15 }} />}
+          </Card>
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+            {TIPOS_MARCACAO.map((t) => {
+              const sug = t.id === sugerido;
+              return (
+                <button key={t.id} disabled={!!enviando} onClick={() => { setConfirmar(t.id); setDestino("casa"); }}
+                  style={{ padding: "18px 8px", borderRadius: 12, border: `2px solid ${sug ? t.cor : BORDER}`, background: sug ? t.cor : "#fff", color: sug ? "#fff" : t.cor, fontSize: 15, fontWeight: 800, minHeight: 92, boxShadow: sug ? "0 3px 10px rgba(0,0,0,.15)" : "none", opacity: enviando ? 0.6 : 1 }}>
+                  <div style={{ fontSize: 26 }}>{t.icone}</div>{t.label}
+                </button>
+              );
+            })}
+          </div>
+          {enviando && <div style={{ textAlign: "center", marginTop: 12, color: NAVY, fontWeight: 700 }}>{enviando}</div>}
+          {ultima && <div style={{ fontSize: 12, color: MUTED, marginTop: 10, textAlign: "center" }}>Última: {tipoMarc(ultima.tipo).label} · {fmtDiaBR(dataSP(horaEfetiva(ultima)))} às {horaSP(horaEfetiva(ultima))}</div>}
+
+          <Card style={{ marginTop: 16, padding: 12 }}>
+            <div style={{ fontWeight: 700, color: NAVY, marginBottom: 6 }}>Hoje</div>
+            {deHoje.length === 0 && <div style={{ fontSize: 13, color: MUTED }}>Nenhuma marcação ainda.</div>}
+            {deHoje.map((m) => <LinhaMarcacao key={m.id} m={m} />)}
+          </Card>
+        </>)}
+
+        {aba === "mes" && <MeuMesPonto session={session} fid={fid} marcs={marcs} />}
+        {aba === "ajuste" && <AjustePonto session={session} fid={fid} opcoesEvento={opcoesEvento} onFeito={(msg) => { setAviso({ tipo: "ok", msg }); setAba("marcar"); carregar(); }} />}
+        {aba === "senha" && <TrocarSenhaPonto session={session} />}
+      </div>
+
+      {confirmar && (
+        <div style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,.45)", display: "flex", alignItems: "flex-end", justifyContent: "center", zIndex: 20 }} onClick={() => setConfirmar(null)}>
+          <div onClick={(e) => e.stopPropagation()} style={{ background: "#fff", width: "100%", maxWidth: 520, borderRadius: "16px 16px 0 0", padding: 18 }}>
+            <div style={{ fontSize: 13, color: MUTED }}>Confirmar marcação</div>
+            <div style={{ fontSize: 22, fontWeight: 800, color: tipoMarc(confirmar).cor, margin: "4px 0 12px" }}>{tipoMarc(confirmar).icone} {tipoMarc(confirmar).label}</div>
+            {confirmar === "chegada_final" && (
+              <div style={{ marginBottom: 12 }}>
+                <div style={{ fontSize: 13, fontWeight: 700, marginBottom: 6 }}>Onde você chegou?</div>
+                <div style={{ display: "flex", gap: 8 }}>
+                  {Object.entries({ empresa: "Empresa", casa: "Casa", outro: "Outro" }).map(([k, r]) => (
+                    <button key={k} onClick={() => setDestino(k)} style={{ flex: 1, padding: 12, borderRadius: 10, border: `2px solid ${destino === k ? NAVY : BORDER}`, background: destino === k ? NAVY : "#fff", color: destino === k ? "#fff" : TEXT, fontWeight: 700, fontSize: 15 }}>{r}</button>
+                  ))}
+                </div>
+              </div>
+            )}
+            <textarea value={obs} onChange={(e) => setObs(e.target.value)} placeholder="Observação (opcional)" style={{ ...inputStyle, width: "100%", minHeight: 56, boxSizing: "border-box", fontSize: 15 }} />
+            <div style={{ fontSize: 12, color: MUTED, margin: "8px 0 12px" }}>A localização do celular é registrada só neste momento.</div>
+            <div style={{ display: "flex", gap: 10 }}>
+              <button onClick={() => setConfirmar(null)} style={{ flex: 1, padding: 14, borderRadius: 10, border: `1px solid ${BORDER}`, background: "#fff", fontSize: 16, fontWeight: 700 }}>Cancelar</button>
+              <button onClick={() => registrar(confirmar)} style={{ flex: 2, padding: 14, borderRadius: 10, border: "none", background: tipoMarc(confirmar).cor, color: "#fff", fontSize: 16, fontWeight: 800 }}>Registrar agora</button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function LinhaMarcacao({ m, rh, onAprovar, onRecusar }) {
+  const t = tipoMarc(m.tipo); const mapa = linkMapa(m);
+  const st = m.pendenteEnvio ? ["aguardando sinal", "#7A5200", "#FFF6DD"] : m.status === "aprovado" ? ["aprovado", OK, "#E8F3EC"] : m.status === "recusado" ? ["recusado", DANGER, "#FDECEC"] : ["pendente", "#7A5200", "#FFF6DD"];
+  return (
+    <div style={{ display: "flex", gap: 10, padding: "8px 0", borderTop: `1px solid ${BORDER}`, alignItems: "flex-start" }}>
+      <div style={{ fontFamily: FONT_MONO, fontWeight: 800, fontSize: 16, color: NAVY, minWidth: 48 }}>{horaSP(horaEfetiva(m))}</div>
+      <div style={{ flex: 1, minWidth: 0 }}>
+        <div style={{ fontWeight: 700, color: t.cor, fontSize: 14 }}>{t.icone} {t.label}{m.destino ? ` · ${DESTINOS_MARC[m.destino]}` : ""}</div>
+        <div style={{ fontSize: 12, color: MUTED, lineHeight: 1.4 }}>
+          {m.evento_desc && <div>{m.evento_desc}</div>}
+          {m.eh_ajuste && <div style={{ color: "#7A5200" }}>Ajuste: {m.justificativa} <span style={{ opacity: 0.8 }}>(pedido em {dataSP(m.registrado_em).split("-").reverse().join("/")} {horaSP(m.registrado_em)})</span></div>}
+          {m.offline && !m.eh_ajuste && <div style={{ color: "#7A5200" }}>Feita sem sinal · enviada às {horaSP(m.registrado_em)}</div>}
+          {m.obs && <div>Obs.: {m.obs}</div>}
+          {rh && (mapa ? <a href={mapa} target="_blank" rel="noreferrer" style={{ color: NAVY }}>📍 ver no mapa{m.precisao_m ? ` (±${Math.round(m.precisao_m)} m)` : ""}</a> : !m.eh_ajuste && <span style={{ color: DANGER }}>Sem localização{m.sem_localizacao_motivo ? `: ${m.sem_localizacao_motivo}` : ""}</span>)}
+          {m.status === "recusado" && m.motivo_recusa && <div style={{ color: DANGER }}>Motivo: {m.motivo_recusa}</div>}
+          {rh && m.lancado_em && <div style={{ color: OK }}>Lançado no ponto em {dataSP(m.lancado_em).split("-").reverse().join("/")}</div>}
+        </div>
+      </div>
+      <div style={{ display: "flex", flexDirection: "column", alignItems: "flex-end", gap: 4 }}>
+        <span style={{ fontSize: 11, fontWeight: 700, color: st[1], background: st[2], padding: "2px 8px", borderRadius: 10, whiteSpace: "nowrap" }}>{st[0]}</span>
+        {rh && m.status === "pendente" && (
+          <div style={{ display: "flex", gap: 4 }}>
+            <button onClick={() => onAprovar(m)} title="Aprovar" style={{ ...btnGhostSmall, color: OK, padding: "3px 8px" }}>✓</button>
+            <button onClick={() => onRecusar(m)} title="Recusar" style={{ ...btnGhostSmall, color: DANGER, padding: "3px 8px" }}>✕</button>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function MeuMesPonto({ session, fid, marcs }) {
+  const [mes, setMes] = useState(hojeSP().slice(0, 7));
+  const [espelho, setEspelho] = useState([]);
+  const [ciencia, setCiencia] = useState(null);
+  const [div, setDiv] = useState("");
+  const [msg, setMsg] = useState("");
+  const ini = `${mes}-01`; const fimD = new Date(Number(mes.slice(0, 4)), Number(mes.slice(5, 7)), 0).getDate(); const fim = `${mes}-${String(fimD).padStart(2, "0")}`;
+  useEffect(() => {
+    sbRequest("rpc/meu_espelho", session, { method: "POST", body: { p_ini: ini, p_fim: fim } }).then((r) => setEspelho(r || [])).catch(() => setEspelho([]));
+    sbRequest(`ponto_ciencia?select=*&funcionario_id=eq.${fid}&mes=eq.${ini}`, session).then((r) => setCiencia(r?.[0] || null)).catch(() => {});
+  }, [mes]); // eslint-disable-line
+  const doMes = marcs.filter((m) => diaDaJornada(m).slice(0, 7) === mes);
+  const dias = [...new Set([...doMes.map(diaDaJornada), ...espelho.map((r) => r.data)])].sort().reverse();
+  const mesFechado = mes < hojeSP().slice(0, 7);
+  async function darCiencia() {
+    try {
+      const [r] = await sbRequest("ponto_ciencia", session, { method: "POST", body: { funcionario_id: fid, mes: ini, divergencia: div.trim() || null } });
+      setCiencia(r); setMsg("Ciência registrada. Obrigado!");
+    } catch (e) { setMsg(e.message); }
+  }
+  const meses = []; for (let i = 0; i < 6; i++) { const d = new Date(); d.setDate(1); d.setMonth(d.getMonth() - i); meses.push(d.toISOString().slice(0, 7)); }
+  return (
+    <div>
+      <select value={mes} onChange={(e) => setMes(e.target.value)} style={{ ...inputStyle, width: "100%", fontSize: 15, marginBottom: 12 }}>
+        {meses.map((m) => <option key={m} value={m}>{NOMES_MESES_EXTENSO[Number(m.slice(5, 7)) - 1]} de {m.slice(0, 4)}</option>)}
+      </select>
+      {dias.length === 0 && <div style={{ color: MUTED, fontSize: 13 }}>Nada registrado neste mês.</div>}
+      {dias.map((d) => {
+        const r = espelho.find((x) => x.data === d);
+        const ms = doMes.filter((m) => diaDaJornada(m) === d).sort((a, b) => String(horaEfetiva(a)).localeCompare(String(horaEfetiva(b))));
+        return (
+          <Card key={d} style={{ marginBottom: 10, padding: 12 }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline" }}>
+              <div style={{ fontWeight: 800, color: NAVY }}>{fmtDiaBR(d)}</div>
+              {r && <div style={{ fontSize: 13, fontFamily: FONT_MONO }}>Ponto: {(r.hora_entrada || "").slice(0, 5)}–{(r.hora_saida || "").slice(0, 5)}{r.hora_entrada_2 ? ` · ${(r.hora_entrada_2 || "").slice(0, 5)}–${(r.hora_saida_2 || "").slice(0, 5)}` : ""}</div>}
+            </div>
+            {ms.map((m) => <LinhaMarcacao key={m.id} m={m} />)}
+          </Card>
+        );
+      })}
+      {mesFechado && dias.length > 0 && (
+        <Card style={{ padding: 12, marginTop: 6 }}>
+          <div style={{ fontWeight: 700, color: NAVY, marginBottom: 6 }}>Ciência do mês</div>
+          {ciencia ? <div style={{ fontSize: 13, color: OK }}>Você deu ciência em {dataSP(ciencia.ciente_em).split("-").reverse().join("/")}.{ciencia.divergencia ? ` Divergência informada: ${ciencia.divergencia}` : ""}</div> : (<>
+            <div style={{ fontSize: 13, color: MUTED, marginBottom: 6 }}>Confira as marcações acima. Se algo estiver errado, escreva abaixo antes de confirmar.</div>
+            <textarea value={div} onChange={(e) => setDiv(e.target.value)} placeholder="Divergência (opcional)" style={{ ...inputStyle, width: "100%", minHeight: 50, boxSizing: "border-box" }} />
+            <button onClick={darCiencia} style={{ ...btnPrimary, width: "100%", justifyContent: "center", marginTop: 8 }}>Conferi e estou ciente</button>
+          </>)}
+          {msg && <div style={{ fontSize: 13, marginTop: 6 }}>{msg}</div>}
+        </Card>
+      )}
+    </div>
+  );
+}
+
+function AjustePonto({ session, fid, opcoesEvento, onFeito }) {
+  const [f, setF] = useState({ tipo: "chegada_final", data: hojeSP(), hora: "", justificativa: "", evento: "", destino: "casa" });
+  const [erro, setErro] = useState("");
+  const [salvando, setSalvando] = useState(false);
+  async function enviar() {
+    setErro("");
+    if (!f.hora) return setErro("Informe a hora.");
+    if (f.justificativa.trim().length < 5) return setErro("Explique o motivo do ajuste.");
+    const quando = new Date(`${f.data}T${f.hora}:00-03:00`);
+    if (quando > new Date(Date.now() + 5 * 60000)) return setErro("O horário não pode ser no futuro.");
+    setSalvando(true);
+    try {
+      const ev = opcoesEvento.find((o) => o.v === f.evento);
+      await sbRequest("ponto_externo", session, { method: "POST", body: {
+        funcionario_id: fid, tipo: f.tipo, eh_ajuste: true, horario_informado: quando.toISOString(), justificativa: f.justificativa.trim(),
+        destino: f.tipo === "chegada_final" ? f.destino : null, tarefa_id: ev?.v || null, orcamento_id: ev?.t?.orcamento_id || null, evento_desc: ev?.t?.descricao || null,
+      } });
+      onFeito("Pedido de ajuste enviado. O RH vai analisar.");
+    } catch (e) { setErro(e instanceof TypeError ? "Sem internet. Tente de novo quando tiver sinal." : e.message); }
+    finally { setSalvando(false); }
+  }
+  const lbl = { fontSize: 13, fontWeight: 700, marginBottom: 4, display: "block" };
+  const inp = { ...inputStyle, width: "100%", boxSizing: "border-box", fontSize: 15 };
+  return (
+    <Card style={{ padding: 14 }}>
+      <div style={{ fontWeight: 800, color: NAVY, marginBottom: 4 }}>Esqueci de marcar</div>
+      <div style={{ fontSize: 13, color: MUTED, marginBottom: 12 }}>Informe o horário certo e o motivo. O RH aprova ou recusa. As marcações já feitas não são apagadas.</div>
+      <label style={lbl}>O que você esqueceu de marcar</label>
+      <select value={f.tipo} onChange={(e) => setF({ ...f, tipo: e.target.value })} style={inp}>{TIPOS_MARCACAO.map((t) => <option key={t.id} value={t.id}>{t.label}</option>)}</select>
+      {f.tipo === "chegada_final" && (<><label style={{ ...lbl, marginTop: 10 }}>Onde chegou</label>
+        <select value={f.destino} onChange={(e) => setF({ ...f, destino: e.target.value })} style={inp}><option value="casa">Casa</option><option value="empresa">Empresa</option><option value="outro">Outro</option></select></>)}
+      <div style={{ display: "flex", gap: 10, marginTop: 10 }}>
+        <div style={{ flex: 1 }}><label style={lbl}>Dia</label><input type="date" value={f.data} max={hojeSP()} onChange={(e) => setF({ ...f, data: e.target.value })} style={inp} /></div>
+        <div style={{ flex: 1 }}><label style={lbl}>Hora</label><input type="time" value={f.hora} onChange={(e) => setF({ ...f, hora: e.target.value })} style={inp} /></div>
+      </div>
+      <label style={{ ...lbl, marginTop: 10 }}>Evento (opcional)</label>
+      <select value={f.evento} onChange={(e) => setF({ ...f, evento: e.target.value })} style={inp}><option value="">—</option>{opcoesEvento.map((o) => <option key={o.v} value={o.v}>{o.label}</option>)}</select>
+      <label style={{ ...lbl, marginTop: 10 }}>Motivo</label>
+      <textarea value={f.justificativa} onChange={(e) => setF({ ...f, justificativa: e.target.value })} placeholder="Ex.: celular descarregou na volta de Aracruz" style={{ ...inp, minHeight: 70 }} />
+      {erro && <div style={{ color: DANGER, fontSize: 13, marginTop: 8 }}>{erro}</div>}
+      <button onClick={enviar} disabled={salvando} style={{ ...btnPrimary, width: "100%", justifyContent: "center", marginTop: 12, padding: 14, fontSize: 15 }}>{salvando ? "Enviando..." : "Enviar pedido de ajuste"}</button>
+    </Card>
+  );
+}
+
+function TrocarSenhaPonto({ session }) {
+  const [s1, setS1] = useState(""); const [s2, setS2] = useState(""); const [msg, setMsg] = useState(null);
+  async function trocar() {
+    if (s1.length < 6) return setMsg(["erro", "A senha precisa ter pelo menos 6 caracteres."]);
+    if (s1 !== s2) return setMsg(["erro", "As duas senhas não são iguais."]);
+    try {
+      if (session.expires_at && Date.now() / 1000 > Number(session.expires_at) - 120) await renovarSessao(session);
+      const r = await fetch(`${SUPABASE_URL}/auth/v1/user`, { method: "PUT", headers: { apikey: SUPABASE_ANON_KEY, Authorization: `Bearer ${session.access_token}`, "Content-Type": "application/json" }, body: JSON.stringify({ password: s1 }) });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(j.msg || j.error_description || "Não foi possível trocar a senha.");
+      setS1(""); setS2(""); setMsg(["ok", "Senha trocada."]);
+    } catch (e) { setMsg(["erro", e.message]); }
+  }
+  const inp = { ...inputStyle, width: "100%", boxSizing: "border-box", fontSize: 15, marginBottom: 10 };
+  return (
+    <Card style={{ padding: 14 }}>
+      <div style={{ fontWeight: 800, color: NAVY, marginBottom: 10 }}>Trocar minha senha</div>
+      <input type="password" placeholder="Nova senha" value={s1} onChange={(e) => setS1(e.target.value)} style={inp} />
+      <input type="password" placeholder="Repita a nova senha" value={s2} onChange={(e) => setS2(e.target.value)} style={inp} />
+      {msg && <div style={{ color: msg[0] === "ok" ? OK : DANGER, fontSize: 13, marginBottom: 8 }}>{msg[1]}</div>}
+      <button onClick={trocar} style={{ ...btnPrimary, width: "100%", justifyContent: "center" }}>Salvar nova senha</button>
+    </Card>
+  );
+}
+
+// =========================================================
+// RH · Ponto externo: acessos dos funcionários + aprovação das marcações + lançar no ponto
+// =========================================================
+function PontoExternoRHView({ session, setErro, funcionarios }) {
+  const [mes, setMes] = useState(hojeSP().slice(0, 7));
+  const [filtroFunc, setFiltroFunc] = useState("todos");
+  const [soPend, setSoPend] = useState(false);
+  const [marcs, setMarcs] = useState([]);
+  const [registros, setRegistros] = useState([]);
+  const [perfisFunc, setPerfisFunc] = useState([]);
+  const [carregando, setCarregando] = useState(false);
+  const [verAcessos, setVerAcessos] = useState(false);
+  const [previa, setPrevia] = useState(null); // {chave, novo, atual, ids}
+  const [msg, setMsg] = useState("");
+
+  const ini = `${mes}-01`;
+  const fimMes = (() => { const d = new Date(Number(mes.slice(0, 4)), Number(mes.slice(5, 7)), 1); return d.toISOString().slice(0, 10); })();
+  async function carregar() {
+    setCarregando(true);
+    try {
+      const fimMais = new Date(fimMes + "T12:00:00"); fimMais.setDate(fimMais.getDate() + 1);
+      const [m, r, p] = await Promise.all([
+        sbRequest(`ponto_externo?select=*&registrado_em=gte.${ini}T00:00:00-03:00&registrado_em=lt.${fimMais.toISOString().slice(0, 10)}T05:00:00-03:00&order=registrado_em.asc&limit=5000`, session),
+        sbRequest(`registros_ponto?select=*&data=gte.${ini}&data=lt.${fimMes}`, session),
+        sbRequest("perfis?select=id,funcionario_id,bloqueado,email&tipo=eq.funcionario", session),
+      ]);
+      // ajustes podem apontar para outro mês: busca também pelos horários informados
+      const aj = await sbRequest(`ponto_externo?select=*&eh_ajuste=eq.true&horario_informado=gte.${ini}T00:00:00-03:00&horario_informado=lt.${fimMais.toISOString().slice(0, 10)}T05:00:00-03:00`, session).catch(() => []);
+      const todos = [...(m || [])]; (aj || []).forEach((x) => { if (!todos.some((y) => y.id === x.id)) todos.push(x); });
+      setMarcs(todos.filter((x) => diaDaJornada(x).slice(0, 7) === mes));
+      setRegistros(r || []); setPerfisFunc(p || []);
+    } catch (e) { setErro(e.message); }
+    finally { setCarregando(false); }
+  }
+  useEffect(() => { carregar(); }, [mes]); // eslint-disable-line
+
+  const nomeFunc = (id) => funcionarios.find((f) => f.id === id)?.nome || `#${id}`;
+  const visiveis = marcs.filter((m) => (filtroFunc === "todos" || String(m.funcionario_id) === filtroFunc));
+  const grupos = {};
+  visiveis.forEach((m) => { const k = `${m.funcionario_id}|${diaDaJornada(m)}`; (grupos[k] = grupos[k] || []).push(m); });
+  const chaves = Object.keys(grupos)
+    .filter((k) => !soPend || grupos[k].some((m) => m.status === "pendente"))
+    .sort((a, b) => b.split("|")[1].localeCompare(a.split("|")[1]) || nomeFunc(Number(a.split("|")[0])).localeCompare(nomeFunc(Number(b.split("|")[0]))));
+  const nPend = marcs.filter((m) => m.status === "pendente").length;
+
+  async function analisar(lista, status, motivo) {
+    try {
+      const ids = lista.map((m) => m.id);
+      const r = await sbRequest(`ponto_externo?id=in.(${ids.join(",")})`, session, { method: "PATCH", body: { status, motivo_recusa: status === "recusado" ? motivo || null : null } });
+      setMarcs((ms) => ms.map((m) => (r || []).find((x) => x.id === m.id) || m));
+    } catch (e) { setErro(e.message); }
+  }
+  function recusar(m) { const motivo = window.prompt("Motivo da recusa (o funcionário vai ver):", ""); if (motivo === null) return; analisar([m], "recusado", motivo); }
+
+  // monta entrada / saída / intervalo a partir das marcações aprovadas do dia
+  function montarLancamento(k) {
+    const [fidS, dia] = k.split("|"); const fid = Number(fidS);
+    const ap = grupos[k].filter((m) => m.status === "aprovado").sort((a, b) => String(horaEfetiva(a)).localeCompare(String(horaEfetiva(b))));
+    if (!ap.length) return;
+    const horas = ap.map((m) => horaSP(horaEfetiva(m)));
+    const viraDia = ap.some((m) => dataSP(horaEfetiva(m)) > dia);
+    let intervalo = 0; let abre = null;
+    ap.forEach((m) => { if (m.tipo === "inicio_intervalo") abre = new Date(horaEfetiva(m)); if (m.tipo === "fim_intervalo" && abre) { intervalo += (new Date(horaEfetiva(m)) - abre) / 3600000; abre = null; } });
+    const atual = registros.find((r) => r.funcionario_id === fid && r.data === dia);
+    let entrada = horas[0]; let saida = horas[horas.length - 1];
+    if (atual?.hora_entrada && atual.hora_entrada.slice(0, 5) < entrada) entrada = atual.hora_entrada.slice(0, 5);
+    if (!viraDia && atual?.hora_saida && atual.hora_saida.slice(0, 5) > saida) saida = atual.hora_saida.slice(0, 5);
+    const evs = [...new Set(ap.map((m) => m.evento_desc).filter(Boolean))];
+    const novo = {
+      funcionario_id: fid, data: dia, hora_entrada: entrada, hora_saida: saida,
+      almoco_horas: intervalo > 0 ? Math.round(intervalo * 100) / 100 : Number(atual?.almoco_horas || 0),
+      feriado: !!atual?.feriado,
+      hora_entrada_2: atual?.hora_entrada_2 || null, hora_saida_2: atual?.hora_saida_2 || null, hora_entrada_3: atual?.hora_entrada_3 || null, hora_saida_3: atual?.hora_saida_3 || null,
+      observacao: [atual?.observacao, `Ponto externo (app)${evs.length ? ": " + evs.join(", ") : ""}`].filter(Boolean).filter((v, i, a) => a.indexOf(v) === i).join(" · ").slice(0, 500),
+    };
+    setPrevia({ chave: k, novo, atual, ids: ap.map((m) => m.id), viraDia });
+  }
+  async function confirmarLancamento() {
+    const { novo, ids } = previa;
+    try {
+      const [salvo] = await sbRequest("registros_ponto?on_conflict=funcionario_id,data", session, { method: "POST", body: novo, extraHeaders: { Prefer: "resolution=merge-duplicates,return=representation" } });
+      await sbRequest(`ponto_externo?id=in.(${ids.join(",")})`, session, { method: "PATCH", body: { lancado_em: new Date().toISOString() } });
+      setRegistros((rs) => [...rs.filter((r) => !(r.funcionario_id === salvo.funcionario_id && r.data === salvo.data)), salvo]);
+      setMarcs((ms) => ms.map((m) => (ids.includes(m.id) ? { ...m, lancado_em: new Date().toISOString() } : m)));
+      setMsg(`Lançado no ponto: ${nomeFunc(novo.funcionario_id)} · ${fmtDiaBR(novo.data)} · ${novo.hora_entrada}–${novo.hora_saida}. Confira em Lançamentos.`);
+      setPrevia(null);
+    } catch (e) { setErro(e.message); }
+  }
+
+  const meses = []; for (let i = 0; i < 12; i++) { const d = new Date(); d.setDate(1); d.setMonth(d.getMonth() - i); meses.push(d.toISOString().slice(0, 7)); }
+  const sel = { ...inputStyle, padding: "6px 8px", fontSize: 13, width: "auto" };
+  return (
+    <div>
+      <p style={{ margin: "0 0 12px", color: MUTED, fontSize: 13 }}>Marcações feitas pelo celular em trabalho externo e viagens. Aprove ou recuse cada uma e lance o dia no ponto. Nenhuma marcação é apagada.</p>
+      <AcessosPontoCard session={session} setErro={setErro} funcionarios={funcionarios} perfisFunc={perfisFunc} aberto={verAcessos} setAberto={setVerAcessos} onMudou={carregar} />
+      <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center", margin: "12px 0" }}>
+        <select style={sel} value={mes} onChange={(e) => setMes(e.target.value)}>{meses.map((m) => <option key={m} value={m}>{NOMES_MESES_EXTENSO[Number(m.slice(5, 7)) - 1]} {m.slice(0, 4)}</option>)}</select>
+        <select style={sel} value={filtroFunc} onChange={(e) => setFiltroFunc(e.target.value)}><option value="todos">Todos os funcionários</option>{[...new Set(marcs.map((m) => m.funcionario_id))].map((id) => <option key={id} value={String(id)}>{nomeFunc(id)}</option>)}</select>
+        <label style={{ fontSize: 13, display: "flex", gap: 5, alignItems: "center" }}><input type="checkbox" checked={soPend} onChange={(e) => setSoPend(e.target.checked)} /> Só dias com pendência</label>
+        <span style={{ fontSize: 13, fontWeight: 700, color: nPend ? "#7A5200" : OK }}>{nPend ? `${nPend} marcação(ões) pendente(s)` : "Nada pendente"}</span>
+        <button onClick={carregar} style={btnGhostSmall}>↻ Atualizar</button>
+      </div>
+      {msg && <div style={{ background: "#E8F3EC", color: OK, padding: 10, borderRadius: 8, fontSize: 13, marginBottom: 10 }}>{msg}</div>}
+      {carregando ? <div style={{ color: MUTED, fontSize: 13 }}>Carregando...</div> : chaves.length === 0 ? <Card><div style={{ color: MUTED, fontSize: 13 }}>Nenhuma marcação pelo celular neste mês.</div></Card> : chaves.map((k) => {
+        const [fidS, dia] = k.split("|"); const lista = grupos[k].sort((a, b) => String(horaEfetiva(a)).localeCompare(String(horaEfetiva(b))));
+        const pend = lista.filter((m) => m.status === "pendente"); const aprov = lista.filter((m) => m.status === "aprovado");
+        const reg = registros.find((r) => r.funcionario_id === Number(fidS) && r.data === dia);
+        const lancado = aprov.length > 0 && aprov.every((m) => m.lancado_em);
+        return (
+          <Card key={k} style={{ marginBottom: 10, padding: 12 }}>
+            <div style={{ display: "flex", justifyContent: "space-between", gap: 8, flexWrap: "wrap", alignItems: "baseline" }}>
+              <div><span style={{ fontWeight: 800, color: NAVY }}>{nomeFunc(Number(fidS))}</span> <span style={{ color: MUTED }}>· {fmtDiaBR(dia)}</span></div>
+              <div style={{ fontSize: 12, color: MUTED, fontFamily: FONT_MONO }}>{reg ? `No ponto: ${(reg.hora_entrada || "--").slice(0, 5)}–${(reg.hora_saida || "--").slice(0, 5)}${Number(reg.almoco_horas) ? ` · interv. ${String(reg.almoco_horas).replace(".", ",")}h` : ""}` : "Sem registro no ponto"}</div>
+            </div>
+            {lista.map((m) => <LinhaMarcacao key={m.id} m={m} rh onAprovar={(x) => analisar([x], "aprovado")} onRecusar={recusar} />)}
+            <div style={{ display: "flex", gap: 8, marginTop: 8, flexWrap: "wrap" }}>
+              {pend.length > 1 && <button onClick={() => analisar(pend, "aprovado")} style={{ ...btnGhostSmall, color: OK }}>✓ Aprovar todas ({pend.length})</button>}
+              {aprov.length > 0 && <button onClick={() => montarLancamento(k)} style={{ ...btnGhostSmall, color: NAVY, fontWeight: 700 }}>{lancado ? "Lançar de novo no ponto" : "⤵ Lançar no ponto"}</button>}
+              {lancado && <span style={{ fontSize: 12, color: OK, alignSelf: "center" }}>✓ lançado</span>}
+            </div>
+            {previa?.chave === k && (
+              <div style={{ marginTop: 10, background: "#F4F6FA", borderRadius: 8, padding: 10, fontSize: 13 }}>
+                <div style={{ fontWeight: 700, marginBottom: 4 }}>Vai ficar assim no ponto de {fmtDiaBR(dia)}:</div>
+                <div style={{ fontFamily: FONT_MONO }}>Entrada {previa.novo.hora_entrada} · Saída {previa.novo.hora_saida} · Intervalo {String(previa.novo.almoco_horas).replace(".", ",")}h</div>
+                {previa.atual && <div style={{ color: MUTED, marginTop: 2 }}>Antes: {(previa.atual.hora_entrada || "--").slice(0, 5)}–{(previa.atual.hora_saida || "--").slice(0, 5)} (vale a entrada mais cedo e a saída mais tarde)</div>}
+                {previa.viraDia && <div style={{ color: "#7A5200", marginTop: 2 }}>A jornada terminou depois da meia-noite: confira a saída em Lançamentos.</div>}
+                <div style={{ display: "flex", gap: 8, marginTop: 8 }}>
+                  <button onClick={confirmarLancamento} style={btnPrimary}>Confirmar lançamento</button>
+                  <button onClick={() => setPrevia(null)} style={btnGhostSmall}>Cancelar</button>
+                </div>
+              </div>
+            )}
+          </Card>
+        );
+      })}
+    </div>
+  );
+}
+
+function AcessosPontoCard({ session, setErro, funcionarios, perfisFunc, aberto, setAberto, onMudou }) {
+  const [ocupado, setOcupado] = useState(null);
+  const [aviso, setAviso] = useState("");
+  const ativos = funcionarios.filter((f) => f.ativo !== false && !f.demissao);
+  const comAcesso = perfisFunc.filter((p) => !p.bloqueado).length;
+  async function chamar(f, acao) {
+    let senha;
+    if (acao === "criar" || acao === "senha") {
+      const sug = soDigitos(f.cpf).slice(-6);
+      senha = window.prompt(`${acao === "criar" ? "Senha inicial" : "Nova senha"} de ${f.nome} (mínimo 6 caracteres).\nO funcionário pode trocar depois, no próprio celular.`, sug);
+      if (senha === null) return;
+    }
+    if (acao === "bloquear" && !window.confirm(`Bloquear o acesso de ${f.nome} ao Meu ponto?`)) return;
+    setOcupado(f.id); setAviso("");
+    try {
+      if (session.expires_at && Date.now() / 1000 > Number(session.expires_at) - 120) await renovarSessao(session);
+      const r = await chamarFuncao("acesso-funcionario", session, { acao, funcionario_id: f.id, senha });
+      setAviso(`${f.nome}: ${r.msg}${acao === "criar" || acao === "senha" ? ` Login: CPF ${mascaraCPF(f.cpf)} · senha: ${senha}` : ""}`);
+      onMudou();
+    } catch (e) { setErro(e.message); }
+    finally { setOcupado(null); }
+  }
+  return (
+    <Card style={{ padding: 12 }}>
+      <div onClick={() => setAberto(!aberto)} style={{ display: "flex", justifyContent: "space-between", cursor: "pointer", alignItems: "center" }}>
+        <div><span style={{ fontWeight: 700, color: NAVY }}>🔑 Acessos ao Meu ponto</span> <span style={{ fontSize: 12, color: MUTED }}>· {comAcesso} de {ativos.length} funcionários com acesso</span></div>
+        <span style={{ fontSize: 12, color: MUTED }}>{aberto ? "ocultar ▲" : "gerenciar ▼"}</span>
+      </div>
+      {aberto && (<>
+        <div style={{ fontSize: 12, color: MUTED, margin: "8px 0" }}>O funcionário entra no PSView pelo celular com o <b>CPF</b> e a senha e só vê a tela Meu ponto. O CPF precisa estar no cadastro (RH › Funcionários).</div>
+        {aviso && <div style={{ background: "#E8F3EC", color: OK, padding: 8, borderRadius: 8, fontSize: 13, marginBottom: 8 }}>{aviso}</div>}
+        <table style={{ width: "100%", borderCollapse: "collapse" }}>
+          <tbody>
+            {ativos.map((f) => {
+              const p = perfisFunc.find((x) => x.funcionario_id === f.id);
+              const temCpf = soDigitos(f.cpf).length === 11;
+              return (
+                <tr key={f.id} style={{ borderTop: `1px solid ${BORDER}` }}>
+                  <td style={{ ...tdS, fontWeight: 600 }}>{f.nome}<div style={{ fontSize: 11, color: MUTED, fontWeight: 400 }}>{temCpf ? mascaraCPF(f.cpf) : "sem CPF no cadastro"}</div></td>
+                  <td style={tdS}>{!p ? <span style={{ fontSize: 12, color: MUTED }}>sem acesso</span> : p.bloqueado ? <span style={{ fontSize: 12, color: DANGER, fontWeight: 700 }}>bloqueado</span> : <span style={{ fontSize: 12, color: OK, fontWeight: 700 }}>ativo</span>}</td>
+                  <td style={{ ...tdS, textAlign: "right", whiteSpace: "nowrap" }}>
+                    {ocupado === f.id ? <span style={{ fontSize: 12, color: MUTED }}>aguarde...</span> : !p ? (
+                      <button disabled={!temCpf} onClick={() => chamar(f, "criar")} style={{ ...btnGhostSmall, opacity: temCpf ? 1 : 0.5 }}>Criar acesso</button>
+                    ) : (<>
+                      <button onClick={() => chamar(f, "senha")} style={btnGhostSmall}>Nova senha</button>{" "}
+                      <button onClick={() => chamar(f, p.bloqueado ? "desbloquear" : "bloquear")} style={{ ...btnGhostSmall, color: p.bloqueado ? OK : DANGER }}>{p.bloqueado ? "Liberar" : "Bloquear"}</button>
+                    </>)}
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </>)}
+    </Card>
+  );
+}
+
 // ---------- Login ----------
 function LoginScreen({ onLogin }) {
   const [email, setEmail] = useState("");
@@ -983,7 +1596,7 @@ function LoginScreen({ onLogin }) {
     setErro("");
     setCarregando(true);
     try {
-      const data = await sbLogin(email, senha);
+      const data = await sbLogin(cpfParaEmailLogin(email), senha);
       onLogin(data);
     } catch (err) {
       setErro(err.message);
@@ -1001,8 +1614,8 @@ function LoginScreen({ onLogin }) {
         {erro && <div style={{ background: "#FDECEC", color: DANGER, padding: 10, borderRadius: 8, fontSize: 13, marginBottom: 14 }}>{erro}</div>}
         <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
           <label style={{ fontSize: 12, color: MUTED }}>
-            E-mail
-            <input type="email" required value={email} onChange={(e) => setEmail(e.target.value)} style={{ ...inputStyle, width: "100%", marginTop: 5, boxSizing: "border-box" }} />
+            E-mail ou CPF
+            <input type="text" inputMode="email" autoCapitalize="none" autoCorrect="off" required value={email} onChange={(e) => setEmail(e.target.value)} style={{ ...inputStyle, width: "100%", marginTop: 5, boxSizing: "border-box" }} />
           </label>
           <label style={{ fontSize: 12, color: MUTED }}>
             Senha
@@ -1408,6 +2021,7 @@ function RecursosHumanosView({
     { id: "escala", label: "Escala 5x2" },
     { id: "ferias", label: "Férias" },
     { id: "banco", label: "Banco de horas" },
+    { id: "externo", label: "Ponto externo (celular)" },
   ];
 
   return (
@@ -1429,6 +2043,7 @@ function RecursosHumanosView({
         ))}
       </div>
 
+      {subtab === "externo" && <PontoExternoRHView session={session} setErro={setErro} funcionarios={funcionarios} />}
       {subtab === "cargos" && (
         <CargosView cargos={cargos} setCargos={setCargos} session={session} setErro={setErro} />
       )}
@@ -3173,9 +3788,10 @@ function UsuariosView({ session, setErro, meuId }) {
       chamarFuncao("usuarios-admin", session, { acao: "listar" }).then((r) => { setSemFuncao(false); return r.usuarios || []; }).catch(() => { setSemFuncao(true); return null; }),
     ])
       .then(([p, ua, us]) => {
-        const lista = [...(p || [])];
+        const lista = [...(p || [])].filter((x) => x.tipo !== "funcionario");
         const mapaContas = {};
         (us || []).forEach((u) => {
+          if (String(u.email || "").endsWith("@" + DOMINIO_LOGIN_FUNC)) return; // logins do Meu ponto ficam em RH › Ponto externo
           mapaContas[u.id] = u;
           // login que existe no Supabase mas ficou sem perfil (acesso removido antes)
           if (!lista.some((x) => x.id === u.id)) lista.push({ id: u.id, email: u.email, nome: null, is_admin: false, semPerfil: true });
@@ -11100,7 +11716,7 @@ function useAusencias(session, ini, fim, semAgenda) {
         });
         (l.folgas_datas || []).forEach((d) => marca(nome, d, "folga", (l.folgas_obs || {})[d]));
       });
-      (esc || []).forEach((e) => { const wd = new Date(`${e.data}T12:00:00`).getDay(); if (wd !== 0) marca(nomePor[String(e.funcionario_id)], e.data, "folga", "escala 5x2"); });
+      (esc || []).forEach((e) => { const wd = new Date(`${e.data}T12:00:00`).getDay(); if (wd !== 0 && wd !== 6) marca(nomePor[String(e.funcionario_id)], e.data, "folga", "escala 5x2"); });
       const porPrimeiro = Object.fromEntries((fs || []).map((f) => [primeiroNome(f.nome), f.nome]));
       (ag || []).forEach((d) => (d.folga || []).forEach((n) => marca(porPrimeiro[primeiroNome(n)] || n, d.data, "folga", "agenda")));
       setRes({ porNome, funcionarios: (fs || []).map((f) => f.nome), afastamentos, carregado: true });
@@ -11356,24 +11972,12 @@ function EscalaSemanalLogistica({ session, setErro, lista }) {
   }
   // eventos do sistema para escolher o nome certo
   const osOpcoes = lista.filter((o) => o.status !== "cancelada" && (o.montagem_inicio || o.evento_inicio) && diaISO(o.montagem_inicio || o.evento_inicio) >= somaDias(ini, -30) && diaISO(o.montagem_inicio || o.evento_inicio) <= somaDias(fim, 45));
-  // equipe que já foi definida na OS para a etapa (evita digitar a mesma equipe duas vezes)
-  const equipeDaOS = (o, tipo) => (o ? ({ montagem: o.equipe_montagem, desmontagem: o.equipe_desmontagem, evento: o.equipe_operacao, carregamento: o.equipe_separacao }[tipo] || []) : []);
   function escolherEvento(v) {
     const [tipoRef, id] = v.split(":");
     let descricao = form.descricao;
-    let equipe = form.equipe;
-    if (tipoRef === "os") {
-      const o = lista.find((x) => x.id === id);
-      if (o) { descricao = `${o.evento}${o.local ? ` — ${o.local}` : ""}`; if (!(equipe || []).length) equipe = [...equipeDaOS(o, form.tipo)]; }
-    }
+    if (tipoRef === "os") { const o = lista.find((x) => x.id === id); if (o) descricao = `${o.evento}${o.local ? ` — ${o.local}` : ""}`; }
     if (tipoRef === "orc") { const o = orcs.find((x) => x.id === id); if (o) descricao = String(o.evento || "").trim(); }
-    setForm({ ...form, evento: v, descricao, equipe });
-  }
-  function mudarTipoAtiv(tipo) {
-    const [tipoRef, id] = String(form.evento || "").split(":");
-    const o = tipoRef === "os" ? lista.find((x) => x.id === id) : null;
-    const equipe = o && !(form.equipe || []).length ? [...equipeDaOS(o, tipo)] : form.equipe;
-    setForm({ ...form, tipo, equipe });
+    setForm({ ...form, evento: v, descricao });
   }
   function abrirForm(t, d, pessoas) {
     if (t) setForm({ id: t.id, data: t.data, tipo: t.tipo, evento: t.os_id ? `os:${t.os_id}` : t.orcamento_id ? `orc:${t.orcamento_id}` : "", descricao: t.descricao || "", hora: t.hora ? t.hora.slice(0, 5) : "", obs: t.obs || "", equipe: t.equipe || [], freelas: t.freelas || 0, campanha: t.campanha || "" });
@@ -11408,8 +12012,6 @@ function EscalaSemanalLogistica({ session, setErro, lista }) {
     if (!itens.length) return null;
     if (folgaDe(k, d)) return { nivel: "conflito", msg: "Escalado no dia de folga" };
     const a = ausDe(k, d); if (a && a.tipo !== "folga") return { nivel: "conflito", msg: `Escalado de ${TIPOS_AUSENCIA[a.tipo].label.toLowerCase()}` };
-    // folga padrão da escala 5x2 (RH) trabalhada: vale como troca se o supervisor marcou outra folga na semana mostrada
-    if (a && a.tipo === "folga" && /escala 5x2/.test(a.obs || "") && !dias.some((d2) => d2 !== d && folgaDe(k, d2))) return { nivel: "atencao", msg: "Trabalha na folga da escala 5x2 — marque a folga de compensação na semana" };
     const evs = itens.filter((x) => x.tipo === "evento");
     const lugaresEv = new Set(evs.map((x) => lugarEscala(x.descricao)));
     const outros = itens.filter((x) => ["montagem", "viagem", "carregamento"].includes(x.tipo) && !lugaresEv.has(lugarEscala(x.descricao)));
@@ -11553,7 +12155,7 @@ function EscalaSemanalLogistica({ session, setErro, lista }) {
         <div style={{ fontWeight: 700, color: NAVY, marginBottom: 10 }}>{f.id ? "Editar atividade" : "Nova atividade"}</div>
         <div style={{ display: "grid", gridTemplateColumns: "150px 170px minmax(260px, 2fr) 110px", gap: 10, alignItems: "end" }}>
           <Field label="Data"><input type="date" value={f.data} onChange={(e) => setForm({ ...f, data: e.target.value })} style={inputStyle} /></Field>
-          <Field label="Tipo"><select value={f.tipo} onChange={(e) => mudarTipoAtiv(e.target.value)} style={selStyle}>{TIPOS_TAREFA.map((t) => <option key={t.id} value={t.id}>{t.label}</option>)}</select></Field>
+          <Field label="Tipo"><select value={f.tipo} onChange={(e) => setForm({ ...f, tipo: e.target.value })} style={selStyle}>{TIPOS_TAREFA.map((t) => <option key={t.id} value={t.id}>{t.label}</option>)}</select></Field>
           <Field label="Evento do sistema (nome certo)">
             <select value={f.evento} onChange={(e) => e.target.value ? escolherEvento(e.target.value) : setForm({ ...f, evento: "" })} style={selStyle}>
               <option value="">— escolher evento —</option>
@@ -11864,11 +12466,7 @@ function AgendaLogistica({ session, setErro, lista, nomesEquipe, onAbrirOS }) {
     const ausentes = ausentesNoDia(ausencias.porNome, d);
     (dia.folga || []).forEach((n) => { if (!ausentes.some((x) => primeiroNome(x.nome) === primeiroNome(n))) ausentes.push({ nome: n, tipo: "folga", obs: "" }); });
     const nomesAusentes = new Set(ausentes.map((x) => primeiroNome(x.nome)));
-    const ausDoNome = (n) => ausentes.filter((x) => primeiroNome(x.nome) === primeiroNome(n));
-    const soFolga5x2 = (n) => ausDoNome(n).every((x) => x.tipo === "folga" && /escala 5x2/.test(x.obs || ""));
-    const conflitosTodos = trabalham.filter((n) => nomesAusentes.has(primeiroNome(n)));
-    const conflitos = conflitosTodos.filter((n) => !soFolga5x2(n));
-    const trocasFolga = conflitosTodos.filter((n) => soFolga5x2(n));
+    const conflitos = trabalham.filter((n) => nomesAusentes.has(primeiroNome(n)));
     const hoje = d === diaISO(new Date());
     return (
       <Card style={{ padding: compacto ? 12 : 18, borderTop: `4px solid ${hoje ? DANGER : NAVY}` }}>
@@ -11886,7 +12484,6 @@ function AgendaLogistica({ session, setErro, lista, nomesEquipe, onAbrirOS }) {
           </div>
         )}
         {conflitos.length > 0 && <div style={{ background: "#FDECEC", color: DANGER, borderRadius: 6, padding: "6px 10px", fontSize: 12, marginBottom: 8 }}>⚠ Escalado(s) mas de folga/férias: <b>{conflitos.join(", ")}</b></div>}
-        {trocasFolga.length > 0 && <div style={{ background: "#FFF8E1", color: "#7A6200", borderRadius: 6, padding: "6px 10px", fontSize: 12, marginBottom: 8 }}>● Trabalha(m) na folga da escala 5x2: <b>{trocasFolga.join(", ")}</b> — lembre de marcar outra folga na semana (2 por semana).</div>}
         {ausentes.length > 0 && (
           <div style={{ marginTop: 4, marginBottom: compacto ? 0 : 6 }}>
             {[["ferias", "🔴", "Férias"], ["folga", "🟢", "Folga"], ["atestado", "🟣", "Atestado"], ["licenca", "🟤", "Licença"]].map(([tipo, bola, rot]) => {
