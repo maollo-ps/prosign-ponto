@@ -4115,11 +4115,15 @@ function custoDoItem(it) {
 
 // p = { bv, simples, comissao, margem } em fração (0.12 = 12%), ajuste em R$
 // abaixo deste markup multiplicador (preço ÷ custos) o orçamento mostra alerta
-const MARKUP_MINIMO = 2.6;
-// margem de contribuição: mínimo aceitável e ideal (padrão das composições novas)
+// margem de contribuição: mínimo aceitável e ideal (padrão das composições novas).
+// O markup mínimo NÃO é fixo: é o markup equivalente à margem mínima com os impostos (BV+Simples+comissão)
+// do orçamento — assim o alerta de margem e o de markup sempre batem.
 const MARGEM_MINIMA = 0.505;
 const MARGEM_IDEAL = 0.6;
-const markupBaixo = (calc) => calc && calc.total6 > 0 && calc.markupMult > 0 && calc.markupMult < MARKUP_MINIMO;
+const markupDaMargem = (m, impostos) => (1 - impostos - m > 0 ? 1 / (1 - impostos - m) : 0);
+const markupBaixo = (calc) => calc && calc.total6 > 0 && calc.precoFinal > 0 && calc.lucroPct < MARGEM_MINIMA - 1e-9;
+const markupAbaixoIdeal = (calc) => calc && calc.total6 > 0 && calc.precoFinal > 0 && calc.lucroPct < MARGEM_IDEAL - 1e-9;
+const fmtX = (v) => `${v.toFixed(2).replace(".", ",")}×`;
 
 function calcularComposicao(itens, p, ajuste) {
   const soma = (cat) => itens.filter((i) => i.categoria === cat).reduce((s, i) => s + custoDoItem(i), 0);
@@ -4141,7 +4145,10 @@ function calcularComposicao(itens, p, ajuste) {
   // markup (demonstrativo): preço de venda final ÷ total de custos (Total 6)
   const markupMult = total6 > 0 ? precoFinal / total6 : 0;
   const markupPct = total6 > 0 ? markupMult - 1 : 0;
-  return { totalLona, totalOutros, totalSub, total3, total4, total6, divisor, precoVenda, precoFinal, bvR, simplesR, comissaoR, margemR, lucroPct, lucroR, lucroSobreCusto, markupMult, markupPct };
+  const impostosPct = p.bv + p.simples + p.comissao;
+  const markupMin = markupDaMargem(MARGEM_MINIMA, impostosPct);
+  const markupIdeal = markupDaMargem(MARGEM_IDEAL, impostosPct);
+  return { markupMin, markupIdeal, impostosPct, totalLona, totalOutros, totalSub, total3, total4, total6, divisor, precoVenda, precoFinal, bvR, simplesR, comissaoR, margemR, lucroPct, lucroR, lucroSobreCusto, markupMult, markupPct };
 }
 
 function itemFromRow(r) {
@@ -4282,7 +4289,7 @@ function gerarPdfComposicao({ orc, itens, calc, params, ajuste, numeroOr, modo, 
       ${linhaR("MARKUP MULTIPLICADOR (preço ÷ custos)", calc.markupMult > 0 ? `${calc.markupMult.toFixed(2).replace(".", ",")}×` : "—", true)}
       ${linhaR("% MARKUP (sobre os custos)", calc.markupMult > 0 ? `${(calc.markupPct * 100).toFixed(2).replace(".", ",")}%` : "—", true)}
     </tbody></table>
-    ${markupBaixo(calc) ? `<div style="background:#FFF1B8;color:#7A5200;border:1px solid #E8C547;padding:8px 10px;margin-top:8px;font-weight:600;font-size:12px">⚠️ Markup multiplicador abaixo do mínimo de ${MARKUP_MINIMO.toFixed(1).replace(".", ",")}× — preço final mínimo para ${MARKUP_MINIMO.toFixed(1).replace(".", ",")}×: ${esc(brlR(calc.total6 * MARKUP_MINIMO))}</div>` : ""}`;
+    ${markupBaixo(calc) ? `<div style="background:#FFF1B8;color:#7A5200;border:1px solid #E8C547;padding:8px 10px;margin-top:8px;font-weight:600;font-size:12px">⚠️ Abaixo do mínimo: margem ${(calc.lucroPct * 100).toFixed(1).replace(".", ",")}% (mín. 50,5%) · markup ${fmtX(calc.markupMult)} (mín. ${fmtX(calc.markupMin)}) — preço final mínimo: ${esc(brlR(calc.total6 * calc.markupMin))}</div>` : ""}`;
 
   const totalCliente = `<div class="total-cliente"><span>VALOR TOTAL</span><b>${esc(brlR(calc.precoFinal))}</b></div>`;
 
@@ -4977,10 +4984,10 @@ function ComposicaoOrcamentoBase({ orcamentoId, session, setErro, onVoltar, vers
               <LinhaPct rotulo="Simples" valor={simples} setValor={setSimples} valorR={calc.simplesR} onEdit={() => setSalvo(false)} />
               <LinhaPct rotulo="Comissão" valor={comissao} setValor={setComissao} valorR={calc.comissaoR} onEdit={() => setSalvo(false)} />
               <LinhaPct rotulo="Margem de contribuição (% da venda)" valor={margem} setValor={setMargem} valorR={calc.margemR} verde onEdit={() => setSalvo(false)} />
-              {numBR(margem) / 100 < MARGEM_MINIMA - 1e-9 ? (
-                <tr><td colSpan={3} style={{ padding: "6px 12px", fontSize: 12, fontWeight: 700, color: DANGER, background: "#FDECEC", textAlign: "right" }}>⚠️ Margem abaixo do mínimo de 50,5% (ideal: 60%).</td></tr>
-              ) : numBR(margem) / 100 < MARGEM_IDEAL - 1e-9 ? (
-                <tr><td colSpan={3} style={{ padding: "6px 12px", fontSize: 12, fontWeight: 600, color: "#7A5200", background: "#FFF1B8", textAlign: "right" }}>Margem acima do mínimo (50,5%), mas abaixo do ideal de 60%.</td></tr>
+              {markupBaixo(calc) ? (
+                <tr><td colSpan={3} style={{ padding: "6px 12px", fontSize: 12, fontWeight: 700, color: DANGER, background: "#FDECEC", textAlign: "right" }}>⚠️ Margem abaixo do mínimo: 50,5% = markup {fmtX(calc.markupMin)} (ideal: 60% = {fmtX(calc.markupIdeal)}).</td></tr>
+              ) : markupAbaixoIdeal(calc) ? (
+                <tr><td colSpan={3} style={{ padding: "6px 12px", fontSize: 12, fontWeight: 600, color: "#7A5200", background: "#FFF1B8", textAlign: "right" }}>Margem acima do mínimo (50,5% = {fmtX(calc.markupMin)}), mas abaixo do ideal de 60% = {fmtX(calc.markupIdeal)}.</td></tr>
               ) : null}
               <tr>
                 <td colSpan={3} style={{ padding: "2px 12px 8px", fontSize: 11, color: markupBaixo(calc) ? DANGER : MUTED, fontWeight: markupBaixo(calc) ? 700 : 400, textAlign: "right" }}>
@@ -5001,7 +5008,7 @@ function ComposicaoOrcamentoBase({ orcamentoId, session, setErro, onVoltar, vers
         )}
         {markupBaixo(calc) && (
           <div style={{ background: "#FFF1B8", color: "#7A5200", padding: "10px 12px", fontSize: 13, fontWeight: 600, borderBottom: "1px solid #E8C547" }}>
-            ⚠️ Atenção: markup multiplicador de {calc.markupMult.toFixed(2).replace(".", ",")}× está abaixo do mínimo de {MARKUP_MINIMO.toFixed(1).replace(".", ",")}×. Para chegar a {MARKUP_MINIMO.toFixed(1).replace(".", ",")}×, o preço final deveria ser de pelo menos {brl(calc.total6 * MARKUP_MINIMO)}.
+            ⚠️ Atenção: margem de {(calc.lucroPct * 100).toFixed(1).replace(".", ",")}% / markup {fmtX(calc.markupMult)} — abaixo do mínimo de 50,5% / {fmtX(calc.markupMin)}. O preço final deveria ser de pelo menos {brl(calc.total6 * calc.markupMin)} (ideal 60%: {brl(calc.total6 * calc.markupIdeal)}).
           </div>
         )}
         <table style={{ width: "100%", borderCollapse: "collapse" }}>
