@@ -26,6 +26,16 @@ const DIAS_TRABALHO_SEMANA = 5;
 function regime5x2(dataISO) { return !!dataISO && dataISO >= INICIO_5X2; }
 // divisor da hora: 210 (42h) a partir de dez/2026 — dezembro inteiro, a favor do funcionário
 function divisorDoMes(mes) { return mes && mes >= "2026-12" ? 210 : DIVISOR_HORA; }
+// dezembro/2026 em duas etapas: até 15/12 vale a hora antiga (salário ÷ 220); a partir de 16/12, a nova (÷ 210)
+const CORTE_DIVISOR = "2026-12-16";
+function divisorDoDia(dataISO) { return dataISO && dataISO >= CORTE_DIVISOR ? 210 : (dataISO && dataISO.slice(0, 7) >= "2026-12" ? DIVISOR_HORA : divisorDoMes(dataISO?.slice(0, 7))); }
+const mesComDuasEtapas = (mes) => mes === CORTE_DIVISOR.slice(0, 7);
+// horas do período antigo (até 15/12) para o cálculo em duas etapas
+function horasAntesDoCorte(registrosDoMes, mes, atrasosManual, diasSem) {
+  if (!mesComDuasEtapas(mes)) return null;
+  const antes = registrosDoMes.filter((r) => r.data < CORTE_DIVISOR);
+  return { ...agregarMes(antes), faltasHoras: atrasosManual ? 0 : calcularAtrasosMes(antes, diasSem || new Set()).horas };
+}
 const TETO_HORA_EXTRA = 40; // limite mensal de horas extras (regra Prosign)
 const MESES = ["01","02","03","04","05","06","07","08","09","10","11","12"];
 
@@ -592,6 +602,15 @@ function diasDoAfastamento(a) {
   for (let i = 0; i < n; i++) { out.push(d.toISOString().slice(0, 10)); d.setDate(d.getDate() + 1); }
   return out;
 }
+// situação do dia (falta, folga, atestado, férias, licença) a partir do lançamento do mês e dos afastamentos
+function situacaoDoDia(d, lanc, afastsDoMes) {
+  if ((lanc?.faltasDatas || []).includes(d)) return { label: "Falta", cor: "#B3261E", bg: "#FDECEC" };
+  if ((lanc?.folgasDatas || []).includes(d)) { const o = String(lanc?.folgasObs?.[d] || "").trim(); return { label: `Folga${o ? " — " + o : ""}`, cor: "#2E7D5B", bg: "#E8F3EC" }; }
+  const a = (afastsDoMes || []).find((x) => (x.diasNoMes || []).includes(d));
+  if (a) { const t = TIPOS_AFAST[a.tipo] || { label: a.tipo, cor: "#6B7280", bg: "#F3F4F6" }; return { label: t.label, cor: t.cor, bg: t.bg }; }
+  return null;
+}
+function diasDoMesISO(mes) { const out = []; const { inicio, fimExclusivo } = mesRange(mes); for (let d = inicio; d < fimExclusivo; d = somaDiasISO(d, 1)) out.push(d); return out; }
 const fmtDiaMes = (iso) => (iso ? `${iso.slice(8, 10)}/${iso.slice(5, 7)}` : "");
 // todos os afastamentos do funcionário (vêm do mês em que foram lançados) que tocam o mês pedido
 function afastamentosNoMes(lancamentos, funcId, mesRef, atuaisDoMes) {
@@ -712,20 +731,29 @@ function salarioBase(funcionario, cargos) {
 function calcularLancamento(funcionario, cargos, lanc) {
   const salario = salarioBase(funcionario, cargos);
   const valorHora = salario / divisorDoMes(lanc.mes);
+  // dezembro/2026: as horas de até 15/12 valem pela hora antiga (÷220); as demais pela nova (÷210)
+  const antes = mesComDuasEtapas(lanc.mes) ? lanc.antes || null : null;
+  const valorHoraAntiga = antes ? salario / DIVISOR_HORA : null;
+  const vh = (key, horas) => {
+    if (!antes || !horas) return valorHora;
+    const ha = Math.min(Math.max(antes[key] || 0, 0), horas);
+    return (ha * valorHoraAntiga + (horas - ha) * valorHora) / horas;
+  };
 
   let restanteTeto = TETO_HORA_EXTRA;
   const linhas = CAMPOS_LANC.map((c) => {
     const horas = lanc[c.key] || 0;
+    const vhc = vh(c.key, horas);
     if (c.soAdicional) {
-      return { ...c, horas, dentro: horas, excedente: 0, valorDentro: valorLinha(horas, valorHora, c), valorExcedente: 0 };
+      return { ...c, horas, dentro: horas, excedente: 0, valorDentro: valorLinha(horas, vhc, c), valorExcedente: 0 };
     }
     const dentro = Math.min(horas, Math.max(restanteTeto, 0));
     const excedente = horas - dentro;
     restanteTeto -= dentro;
     return {
       ...c, horas, dentro, excedente,
-      valorDentro: valorLinha(dentro, valorHora, c),
-      valorExcedente: valorLinha(excedente, valorHora, c),
+      valorDentro: valorLinha(dentro, vhc, c),
+      valorExcedente: valorLinha(excedente, vhc, c),
     };
   });
 
@@ -739,13 +767,13 @@ function calcularLancamento(funcionario, cargos, lanc) {
   const dsrDias = lanc.dsrDias || 0;
   const valorDia = salario / 30;
 
-  const descFaltasHoras = faltasHoras * valorHora;
+  const descFaltasHoras = faltasHoras * vh("faltasHoras", faltasHoras);
   const descFaltasDias = faltasDias * valorDia;
   const descDsr = dsrDias * valorDia;
   const totalDescontos = descFaltasHoras + descFaltasDias + descDsr;
 
   return {
-    salario, valorHora, linhas,
+    salario, valorHora, valorHoraAntiga, linhas,
     totalHorasExtras, totalValorExtras,
     totalHorasExcedentes, totalValorExcedentes,
     descFaltasHoras, descFaltasDias, descDsr, totalDescontos,
@@ -3133,7 +3161,8 @@ function LancamentosView({ funcionarios, cargos, lancamentos, setLancamentos, me
   const agregado = agregarMes(registrosMes);
   const atrasosParaCalculo = faltasForm.atrasosManual ? hhmmToDecimal(atrasoTxt) : atrasosEfetivo;
   const bancoMes = resumoBancoMes(registrosMes, bancoMovs, atrasosParaCalculo);
-  const lancParaCalculo = aplicarBancoNoLanc({ ...agregado, mes: mesRef, faltasDias: faltasForm.faltasDias, faltasHoras: atrasosParaCalculo, dsrDias: faltasForm.dsrDias }, bancoMes);
+  const lancParaCalculo = aplicarBancoNoLanc({ ...agregado, mes: mesRef, faltasDias: faltasForm.faltasDias, faltasHoras: atrasosParaCalculo, dsrDias: faltasForm.dsrDias,
+    antes: horasAntesDoCorte(registrosMes, mesRef, faltasForm.atrasosManual, diasSemAtraso(faltasForm, afastsMes)) }, bancoMes);
   const preview = funcionario ? calcularLancamento(funcionario, cargos, lancParaCalculo) : null;
   const pontoFormSemHorarioFixo = !diaTemHorarioFixo(pontoForm.data, pontoForm.feriado);
 
@@ -3271,8 +3300,6 @@ function LancamentosView({ funcionarios, cargos, lancamentos, setLancamentos, me
               )}
               {carregandoRegistros ? (
                 <div style={{ fontSize: 13, color: MUTED }}>Carregando dias batidos...</div>
-              ) : registrosMes.length === 0 ? (
-                <div style={{ fontSize: 13, color: MUTED }}>Nenhum dia registrado neste mês ainda.</div>
               ) : (
                 <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12 }}>
                   <thead>
@@ -3285,13 +3312,29 @@ function LancamentosView({ funcionarios, cargos, lancamentos, setLancamentos, me
                     </tr>
                   </thead>
                   <tbody>
-                    {registrosMes.map((r) => {
+                    {/* todos os dias do mês, em ordem: dias batidos, folgas, faltas, atestados e férias na mesma lista */}
+                    {diasDoMesISO(mesRef).map((d) => {
+                      const r = registrosMes.find((x) => x.data === d);
+                      const st = situacaoDoDia(d, faltasForm, afastsMes);
+                      const badge = st && <span style={{ display: "inline-block", fontSize: 10, fontWeight: 700, color: st.cor, background: st.bg, borderRadius: 8, padding: "1px 7px", marginLeft: 6 }}>{st.label}</span>;
+                      if (!r) {
+                        const fds = [0, 6].includes(new Date(d + "T12:00:00").getDay());
+                        return (
+                          <tr key={d} style={{ borderTop: `1px solid ${BORDER}`, background: st ? st.bg + "55" : "transparent" }}>
+                            <td style={{ padding: "6px", color: st ? TEXT : MUTED }}>{d.slice(8,10)}/{d.slice(5,7)} · {diaSemanaLabel(d)}{badge}</td>
+                            <td style={{ padding: "6px", color: MUTED }}>—</td>
+                            <td style={{ padding: "6px", color: MUTED }}>—</td>
+                            <td style={{ padding: "6px", color: MUTED, fontSize: 11 }}>{st ? "" : fds ? "sem trabalho" : "sem registro"}</td>
+                            <td></td>
+                          </tr>
+                        );
+                      }
                       const c = classificarDia(r);
                       const tags = Object.entries(c).filter(([k, v]) => k !== "normal" && v > 0);
                       return (
                         <tr key={r.id} style={{ borderTop: `1px solid ${BORDER}` }}>
                           <td style={{ padding: "6px" }}>
-                            {r.data.slice(8,10)}/{r.data.slice(5,7)} · {diaSemanaLabel(r.data)}{r.feriado ? " 🎉" : ""}{r.almocoHoras > 0 ? ` 🍽️ ${decimalToHHMM(r.almocoHoras)}` : r.semIntervalo ? " · sem intervalo" : ""}
+                            {r.data.slice(8,10)}/{r.data.slice(5,7)} · {diaSemanaLabel(r.data)}{r.feriado ? " 🎉" : ""}{badge}{r.almocoHoras > 0 ? ` 🍽️ ${decimalToHHMM(r.almocoHoras)}` : r.semIntervalo ? " · sem intervalo" : ""}
                             {r.observacao && <div style={{ fontSize: 10, color: MUTED, fontStyle: "italic", marginTop: 2, maxWidth: 140 }}>{r.observacao}</div>}
                             {/* explica a regra de fim de semana que foi aplicada neste dia */}
                             {c.banco > 0 ? (
@@ -3477,7 +3520,7 @@ function LancamentosView({ funcionarios, cargos, lancamentos, setLancamentos, me
         {preview && (
           <Card style={{ background: NAVY, color: "#fff", height: "fit-content" }}>
             <div style={{ fontSize: 12, color: "#9FB0CC", textTransform: "uppercase", letterSpacing: 0.5 }}>Prévia do cálculo (mês)</div>
-            <div style={{ fontSize: 13, color: "#C7CEDB", marginTop: 4, fontFamily: FONT_MONO }}>Base: {brl(preview.salario)} · Hora: {brl(preview.valorHora)}</div>
+            <div style={{ fontSize: 13, color: "#C7CEDB", marginTop: 4, fontFamily: FONT_MONO }}>Base: {brl(preview.salario)} · {preview.valorHoraAntiga ? <>Hora até 15/12: {brl(preview.valorHoraAntiga)} (÷220) · a partir de 16/12: {brl(preview.valorHora)} (÷210)</> : <>Hora: {brl(preview.valorHora)}</>}</div>
             <div style={{ fontSize: 12, color: "#9FB0CC", marginTop: 8 }}>Horas normais batidas: {decimalToHHMM(agregado.normal)}</div>
             <div style={{ marginTop: 14, display: "flex", flexDirection: "column", gap: 6 }}>
               {preview.linhas.filter((l) => l.horas > 0).map((l) => (
@@ -3553,7 +3596,8 @@ function RelatoriosView({ funcionarios, cargos, lancamentos, mesRef, setMesRef, 
     const afasts = afastamentosNoMes(lancamentos, f.id, mesRef, null);
     const atrasos = lancFaltas.atrasosManual ? (lancFaltas.faltasHoras || 0) : calcularAtrasosMes(registrosFunc, diasSemAtraso(lancFaltas, afasts)).horas;
     const banco = resumoBancoMes(registrosFunc, bancoMovsRel.filter((m) => String(m.funcionario_id) === String(f.id)), atrasos);
-    const lanc = aplicarBancoNoLanc({ ...agregado, mes: mesRef, faltasDias: lancFaltas.faltasDias || 0, faltasHoras: atrasos, dsrDias: lancFaltas.dsrDias || 0 }, banco);
+    const lanc = aplicarBancoNoLanc({ ...agregado, mes: mesRef, faltasDias: lancFaltas.faltasDias || 0, faltasHoras: atrasos, dsrDias: lancFaltas.dsrDias || 0,
+      antes: horasAntesDoCorte(registrosFunc, mesRef, lancFaltas.atrasosManual, diasSemAtraso(lancFaltas, afasts)) }, banco);
     const calc = calcularLancamento(f, cargos, lanc);
     const cargo = cargos.find((c) => c.id === f.cargoId);
     return { f, cargo, lanc, calc, horasNormais: agregado.normal, banco };
@@ -3570,16 +3614,20 @@ function RelatoriosView({ funcionarios, cargos, lancamentos, mesRef, setMesRef, 
     const alvo = funcSelId === "todos" ? funcionarios : funcionarios.filter((f) => String(f.id) === String(funcSelId));
     const linhas = [];
     alvo.forEach((f) => {
-      const valorHora = salarioBase(f, cargos) / divisorDoMes(mesRef);
       const registrosFunc = registrosMes.filter((r) => r.funcionarioId === f.id);
-      registrosFunc.forEach((r) => {
-        const c = classificarDia(r);
-        linhas.push({ f, r, c, valorHora });
+      const lancF = lancamentos.find((l) => String(l.funcionarioId) === String(f.id) && l.mes === mesRef) || {};
+      const afasts = afastamentosNoMes(lancamentos, f.id, mesRef, null);
+      const umSo = funcSelId !== "todos";
+      diasDoMesISO(mesRef).forEach((d) => {
+        const r = registrosFunc.find((x) => x.data === d);
+        const st = situacaoDoDia(d, lancF, afasts);
+        if (r) linhas.push({ f, r, data: d, st, c: classificarDia(r), valorHora: salarioBase(f, cargos) / divisorDoDia(r.data) });
+        else if (st || umSo) linhas.push({ f, r: null, data: d, st });
       });
     });
-    linhas.sort((a, b) => a.r.data.localeCompare(b.r.data) || a.f.nome.localeCompare(b.f.nome));
+    linhas.sort((a, b) => a.data.localeCompare(b.data) || a.f.nome.localeCompare(b.f.nome));
     return linhas;
-  }, [funcionarios, cargos, registrosMes, funcSelId, mesRef]);
+  }, [funcionarios, cargos, registrosMes, funcSelId, mesRef, lancamentos]);
 
 
   const totalGeral = rows.reduce((s, r) => s + r.calc.liquido, 0);
@@ -3802,7 +3850,17 @@ function RelatoriosView({ funcionarios, cargos, lancamentos, mesRef, setMesRef, 
                   </tr>
                 </thead>
                 <tbody>
-                  {linhasDetalhadas.map(({ f, r, c, valorHora }) => {
+                  {linhasDetalhadas.map(({ f, r, c, valorHora, data, st }) => {
+                    const badgeSt = st && <span style={{ display: "inline-block", fontSize: 11, fontWeight: 700, color: st.cor, background: st.bg, borderRadius: 8, padding: "1px 8px", marginLeft: 6 }}>{st.label}</span>;
+                    if (!r) return (
+                      <tr key={`${f.id}-${data}`} style={{ borderTop: `1px solid ${BORDER}`, background: st ? st.bg + "55" : "transparent" }}>
+                        {funcSelId === "todos" && <td style={{ padding: "10px 14px" }}><div style={{ fontWeight: 600 }}>{f.nome}</div><div style={{ fontSize: 11, color: MUTED }}>{f.codigo}</div></td>}
+                        <td style={{ padding: "10px 14px", color: st ? TEXT : MUTED }}><div style={{ fontWeight: 600 }}>{data.slice(8,10)}/{data.slice(5,7)} · {diaSemanaLabel(data)}{badgeSt}</div></td>
+                        <td style={{ padding: "10px 14px", color: MUTED }}>—</td>
+                        <td style={{ padding: "10px 14px", color: MUTED, fontSize: 12 }}>{st ? "" : [0, 6].includes(new Date(data + "T12:00:00").getDay()) ? "sem trabalho" : "sem registro"}</td>
+                        <td style={{ padding: "10px 14px" }}></td>
+                      </tr>
+                    );
                     const tags = Object.entries(c).filter(([k, v]) => k !== "normal" && v > 0);
                     const valorDia = CAMPOS_LANC.reduce((s, cfg) => s + valorLinha(c[cfg.key] || 0, valorHora, cfg), 0); // não soma horas normais (já pagas no salário-base)
                     return (
@@ -3814,7 +3872,7 @@ function RelatoriosView({ funcionarios, cargos, lancamentos, mesRef, setMesRef, 
                           </td>
                         )}
                         <td style={{ padding: "10px 14px" }}>
-                          <div style={{ fontWeight: 600 }}>{r.data.slice(8,10)}/{r.data.slice(5,7)} · {diaSemanaLabel(r.data)}{r.feriado ? " 🎉" : ""}</div>
+                          <div style={{ fontWeight: 600 }}>{r.data.slice(8,10)}/{r.data.slice(5,7)} · {diaSemanaLabel(r.data)}{r.feriado ? " 🎉" : ""}{badgeSt}</div>
                           {r.observacao && <div style={{ fontSize: 11, color: MUTED, fontStyle: "italic", marginTop: 2 }}>{r.observacao}</div>}
                         </td>
                         <td style={{ padding: "10px 14px", fontFamily: FONT_MONO }}>
@@ -3880,9 +3938,10 @@ function ConsultaView({ funcionarios, cargos, lancamentos, session, setErro }) {
   const totalPeriodo = diaVazio();
   linhasDias.forEach(({ c }) => { Object.keys(totalPeriodo).forEach((k) => (totalPeriodo[k] += c[k])); });
 
+  // valor dia a dia: em dezembro/2026 os dias até 15/12 usam a hora antiga (÷220)
   const resumoExtras = CAMPOS_LANC.map((cfg) => {
     const horas = totalPeriodo[cfg.key] || 0;
-    const valor = valorLinha(horas, valorHora, cfg);
+    const valor = linhasDias.reduce((s, { r, c }) => s + valorLinha(c[cfg.key] || 0, salario / divisorDoDia(r.data), cfg), 0);
     return { ...cfg, horas, valor };
   });
   // NÃO soma horas normais aqui: elas já são pagas pelo salário-base fixo.
