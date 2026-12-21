@@ -331,8 +331,9 @@ function minutosTrabalhados5x2(r) {
           const mod = mins[k] % 1440;
           if (!(mod >= nI || mod < nF)) { mins.splice(k, 1); n--; }
         }
-      } else if (turnos.length === 1) {
-        // turno único: almoço automático das 12h às 13h
+      } else if (turnos.length === 1 && !r.semIntervalo && diaTemHorarioFixo(r.data, r.feriado)) {
+        // turno único em dia útil: almoço automático das 12h às 13h
+        // (fim de semana/feriado sem almoço informado, ou marcado "sem intervalo": não desconta nada)
         mins = mins.filter((m) => { const mod = m % 1440; return !(mod >= aI && mod < aF); });
       }
     }
@@ -409,8 +410,9 @@ function mesRefExtenso(mesRef) {
 // O token de acesso do Supabase vence em 1 hora. Renova sozinho com o refresh_token (uma renovação por vez)
 // e atualiza o próprio objeto da sessão, que é o mesmo em todas as telas.
 let _renovando = null;
+let _ultimoErroRenovacao = null; // "rede" (sem internet) ou "auth" (login não vale mais)
 async function renovarSessao(session) {
-  if (!session?.refresh_token) return false;
+  if (!session?.refresh_token) { _ultimoErroRenovacao = "auth"; return false; }
   if (!_renovando) {
     _renovando = (async () => {
       try {
@@ -418,13 +420,14 @@ async function renovarSessao(session) {
           method: "POST", headers: { apikey: SUPABASE_ANON_KEY, "Content-Type": "application/json" },
           body: JSON.stringify({ refresh_token: session.refresh_token }),
         });
-        if (!r.ok) return false;
+        if (!r.ok) { _ultimoErroRenovacao = r.status >= 500 ? "rede" : "auth"; return false; }
         const data = await r.json();
-        if (!data?.access_token) return false;
+        if (!data?.access_token) { _ultimoErroRenovacao = "auth"; return false; }
+        _ultimoErroRenovacao = null;
         Object.assign(session, data);
         if (!data.expires_at && data.expires_in) session.expires_at = Math.floor(Date.now() / 1000) + Number(data.expires_in);
         return true;
-      } catch { return false; }
+      } catch { _ultimoErroRenovacao = "rede"; return false; }
       finally { setTimeout(() => { _renovando = null; }, 0); }
     })();
   }
@@ -529,6 +532,7 @@ function registroFromRow(r) {
     entrada2: (r.hora_entrada_2 || "").slice(0,5), saida2: (r.hora_saida_2 || "").slice(0,5),
     entrada3: (r.hora_entrada_3 || "").slice(0,5), saida3: (r.hora_saida_3 || "").slice(0,5),
     feriado: !!r.feriado, almocoHoras: Number(r.almoco_horas || 0),
+    semIntervalo: !!r.sem_intervalo,
     observacao: r.observacao || "",
   };
 }
@@ -539,6 +543,7 @@ function registroToRow(r) {
     hora_entrada_2: r.entrada2 || null, hora_saida_2: r.saida2 || null,
     hora_entrada_3: r.entrada3 || null, hora_saida_3: r.saida3 || null,
     feriado: !!r.feriado, almoco_horas: r.almocoHoras || 0,
+    sem_intervalo: !!r.semIntervalo,
     observacao: r.observacao || null,
   };
 }
@@ -784,42 +789,51 @@ const AREA_DAS_ABAS = {
 
 // Layout para celular: ativado automaticamente em telas estreitas, ou à mão pelo botão do cabeçalho.
 const CSS_CELULAR = `
-html.mob body { font-size: 15px; overflow-x: hidden; }
-html.mob input, html.mob select, html.mob textarea { font-size: 16px !important; min-height: 40px; max-width: 100%; }
-html.mob button { min-height: 38px; }
-html.mob main { padding: 14px 12px 80px !important; }
-html.mob header > div { padding: 10px 12px 0 !important; }
-html.mob header h1 { font-size: 15px !important; }
-html.mob header h1 span, html.mob header img[alt="PSView"] { display: none !important; }
-html.mob header nav { overflow-x: auto; flex-wrap: nowrap !important; -webkit-overflow-scrolling: touch; scrollbar-width: none; }
-html.mob header nav button { white-space: nowrap; padding: 9px 12px !important; flex: 0 0 auto; }
-html.mob [style*="display: flex"] { flex-wrap: wrap; }
-html.mob [style*="grid-template-columns"]:not([style*="auto-fit"]):not([style*="auto-fill"]) { grid-template-columns: 1fr !important; }
-html.mob [style*="min-width"]:not(table) { min-width: 0 !important; }
-html.mob [style*="flex: 1"] { flex: 1 1 100% !important; }
-html.mob form[style*="width: 340px"] { width: 92vw !important; padding: 22px !important; }
-html.mob [style*="padding: 22px"] { padding: 14px !important; }
-html.mob h2, html.mob h3 { word-break: break-word; }
-html.mob table { font-size: 12.5px; }
-html.mob td, html.mob th { padding-left: 8px !important; padding-right: 8px !important; }
-html.mob table.tab-cartoes, html.mob table.tab-cartoes tbody, html.mob table.tab-cartoes tfoot { display: block; min-width: 0 !important; }
-html.mob table.tab-cartoes thead { display: none; }
-html.mob table.tab-cartoes tr { display: block; padding: 10px 12px; border-top: 1px solid #E3E6EC; }
-html.mob table.tab-cartoes td { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 3px 0 !important; border: 0 !important; text-align: right !important; }
-html.mob table.tab-cartoes td::before { content: attr(data-label); color: #6B7280; font-size: 11px; text-transform: uppercase; text-align: left; flex: 0 0 auto; }
-html.mob table.tab-cartoes td[data-label=""]::before { content: none; }
-html.mob table.tab-cartoes td[data-label=""] { justify-content: flex-end; flex-wrap: wrap; padding-top: 8px !important; }
-html.mob table.tab-cartoes td[colspan] { display: block; }
-html.mob table.tab-cartoes td[colspan]:empty { display: none; }
+html.mob body:not(.psv-mp) { font-size: 15px; overflow-x: hidden; }
+html.mob body:not(.psv-mp) input, html.mob body:not(.psv-mp) select, html.mob body:not(.psv-mp) textarea { font-size: 16px !important; min-height: 40px; max-width: 100%; }
+html.mob body:not(.psv-mp) button { min-height: 38px; }
+html.mob body:not(.psv-mp) main { padding: 14px 12px 80px !important; }
+html.mob body:not(.psv-mp) header > div { padding: 10px 12px 0 !important; }
+html.mob body:not(.psv-mp) header h1 { font-size: 15px !important; }
+html.mob body:not(.psv-mp) header h1 span, html.mob body:not(.psv-mp) header img[alt="PSView"] { display: none !important; }
+html.mob body:not(.psv-mp) header nav { overflow-x: auto; flex-wrap: nowrap !important; -webkit-overflow-scrolling: touch; scrollbar-width: none; }
+html.mob body:not(.psv-mp) header nav button { white-space: nowrap; padding: 9px 12px !important; flex: 0 0 auto; }
+html.mob body:not(.psv-mp) [style*="display: flex"] { flex-wrap: wrap; }
+html.mob body:not(.psv-mp) [style*="grid-template-columns"]:not([style*="auto-fit"]):not([style*="auto-fill"]) { grid-template-columns: 1fr !important; }
+html.mob body:not(.psv-mp) [style*="min-width"]:not(table) { min-width: 0 !important; }
+html.mob body:not(.psv-mp) [style*="flex: 1"] { flex: 1 1 100% !important; }
+html.mob body:not(.psv-mp) form[style*="width: 340px"] { width: 92vw !important; padding: 22px !important; }
+html.mob body:not(.psv-mp) [style*="padding: 22px"] { padding: 14px !important; }
+html.mob body:not(.psv-mp) h2, html.mob body:not(.psv-mp) h3 { word-break: break-word; }
+html.mob body:not(.psv-mp) table { font-size: 12.5px; }
+html.mob body:not(.psv-mp) td, html.mob body:not(.psv-mp) th { padding-left: 8px !important; padding-right: 8px !important; }
+html.mob body:not(.psv-mp) table.tab-cartoes, html.mob body:not(.psv-mp) table.tab-cartoes tbody, html.mob body:not(.psv-mp) table.tab-cartoes tfoot { display: block; min-width: 0 !important; }
+html.mob body:not(.psv-mp) table.tab-cartoes thead { display: none; }
+html.mob body:not(.psv-mp) table.tab-cartoes tr { display: block; padding: 10px 12px; border-top: 1px solid #E3E6EC; }
+html.mob body:not(.psv-mp) table.tab-cartoes td { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 3px 0 !important; border: 0 !important; text-align: right !important; }
+html.mob body:not(.psv-mp) table.tab-cartoes td::before { content: attr(data-label); color: #6B7280; font-size: 11px; text-transform: uppercase; text-align: left; flex: 0 0 auto; }
+html.mob body:not(.psv-mp) table.tab-cartoes td[data-label=""]::before { content: none; }
+html.mob body:not(.psv-mp) table.tab-cartoes td[data-label=""] { justify-content: flex-end; flex-wrap: wrap; padding-top: 8px !important; }
+html.mob body:not(.psv-mp) table.tab-cartoes td[colspan] { display: block; }
+html.mob body:not(.psv-mp) table.tab-cartoes td[colspan]:empty { display: none; }
 `;
 function modoCelularAtivo(pref) {
   return pref === "cel" || (pref !== "pc" && typeof window !== "undefined" && window.innerWidth <= 820);
 }
 
 export default function App() {
-  const [session, setSession] = useState(null);
-  // celular do funcionário: continua logado no Meu ponto entre uma abertura e outra
-  useEffect(() => { recuperarSessaoPonto().then((s) => { if (s) setSession((atual) => atual || s); }); }, []);
+  // celular do funcionário: o Meu ponto abre com o login guardado, mesmo sem internet
+  const [session, setSession] = useState(() => lerSessaoPontoLocal()?.session || null);
+  useEffect(() => {
+    registrarAppOffline();
+    if (!session || !lerSessaoPontoLocal()) return;
+    const s = session; // o mesmo objeto da tela: a renovação atualiza os tokens nele
+    renovarSessao(s).then((ok) => {
+      if (ok) guardarSessaoPonto(s);
+      else if (_ultimoErroRenovacao === "auth") { guardarSessaoPonto(null); setPerfil(null); setSession(null); }
+      // sem internet: segue com o login guardado; as marcações ficam na fila do celular
+    });
+  }, []); // eslint-disable-line
   const [tab, setTab] = useState(null);
   const [cargos, setCargos] = useState([]);
   const [funcionarios, setFuncionarios] = useState([]);
@@ -861,7 +875,7 @@ export default function App() {
     try { localStorage.setItem("modo_celular", novo); } catch {}
   }
 
-  const [perfil, setPerfil] = useState(null);
+  const [perfil, setPerfil] = useState(() => lerSessaoPontoLocal()?.perfil || null);
   const [areasPermitidas, setAreasPermitidas] = useState([]);
   const [carregandoAcesso, setCarregandoAcesso] = useState(false);
 
@@ -878,11 +892,12 @@ export default function App() {
       sbRequest(`usuarios_areas?select=area&user_id=eq.${session.user.id}`, session),
     ])
       .then(([p, ua]) => {
+        if (!(p && p[0]) && lerSessaoPontoLocal()) return; // sem resposta útil: mantém o perfil guardado do Meu ponto
         setPerfil((p && p[0]) || null);
         setAreasPermitidas((ua || []).map((a) => a.area));
         _acessoAtual = { admin: !!(p && p[0]?.is_admin), areas: (ua || []).map((a) => a.area) };
       })
-      .catch((e) => setErro(e.message))
+      .catch((e) => { if (!(e instanceof TypeError && lerSessaoPontoLocal())) setErro(e.message); })
       .finally(() => setCarregandoAcesso(false));
   }, [session]); // eslint-disable-line
 
@@ -1039,14 +1054,24 @@ function pegarLocalizacao() {
   });
 }
 const SESSAO_PONTO_KEY = "psv_sessao_ponto";
-function guardarSessaoPonto(s) { try { if (s) localStorage.setItem(SESSAO_PONTO_KEY, JSON.stringify({ refresh_token: s.refresh_token })); else localStorage.removeItem(SESSAO_PONTO_KEY); } catch { /* sem storage */ } }
-async function recuperarSessaoPonto() {
+// guarda o login do funcionário no celular para o Meu ponto abrir mesmo sem internet
+function guardarSessaoPonto(s, perfil) {
   try {
-    const salvo = JSON.parse(localStorage.getItem(SESSAO_PONTO_KEY) || "null");
-    if (!salvo?.refresh_token) return null;
-    const s = { refresh_token: salvo.refresh_token };
-    return (await renovarSessao(s)) && s.access_token ? s : (guardarSessaoPonto(null), null);
-  } catch { return null; }
+    if (!s) { localStorage.removeItem(SESSAO_PONTO_KEY); return; }
+    const antigo = lerSessaoPontoLocal();
+    localStorage.setItem(SESSAO_PONTO_KEY, JSON.stringify({
+      refresh_token: s.refresh_token,
+      session: { access_token: s.access_token, refresh_token: s.refresh_token, expires_at: s.expires_at, user: s.user ? { id: s.user.id, email: s.user.email } : antigo?.session?.user },
+      perfil: perfil ? { id: perfil.id, nome: perfil.nome, tipo: perfil.tipo, funcionario_id: perfil.funcionario_id } : antigo?.perfil,
+    }));
+  } catch { /* sem storage */ }
+}
+function lerSessaoPontoLocal() {
+  try { const v = JSON.parse(localStorage.getItem(SESSAO_PONTO_KEY) || "null"); return v?.session?.user?.id && v?.perfil?.tipo === "funcionario" ? v : null; } catch { return null; }
+}
+// registra o "guardador" do app (sw.js) para abrir sem internet
+function registrarAppOffline() {
+  try { if ("serviceWorker" in navigator && window.isSecureContext) navigator.serviceWorker.register("/sw.js").catch(() => {}); } catch { /* sem suporte */ }
 }
 
 function MeuPontoApp({ session, perfil, onLogout }) {
@@ -1057,8 +1082,8 @@ function MeuPontoApp({ session, perfil, onLogout }) {
   const setModo = (m) => { setModoSt(m); try { localStorage.setItem("psv_ponto_modo", m); } catch { /* sem storage */ } };
   const [eu, setEu] = useState(null);
   const [agora, setAgora] = useState(new Date());
-  const [marcs, setMarcs] = useState([]);
-  const [agenda, setAgenda] = useState([]);
+  const [marcs, setMarcs] = useState(() => { try { return JSON.parse(localStorage.getItem(`psv_ponto_marcs_${perfil.funcionario_id}`) || "[]"); } catch { return []; } });
+  const [agenda, setAgenda] = useState(() => { try { return JSON.parse(localStorage.getItem(`psv_ponto_agenda_${perfil.funcionario_id}`) || "[]"); } catch { return []; } });
   const [fila, setFila] = useState(() => { try { return JSON.parse(localStorage.getItem(FILA_KEY) || "[]"); } catch { return []; } });
   const [evento, setEvento] = useState("");
   const [eventoLivre, setEventoLivre] = useState("");
@@ -1069,7 +1094,10 @@ function MeuPontoApp({ session, perfil, onLogout }) {
   const [aviso, setAviso] = useState(null); // {tipo:'ok'|'erro'|'info', msg}
   const [online, setOnline] = useState(typeof navigator === "undefined" ? true : navigator.onLine);
 
-  useEffect(() => { guardarSessaoPonto(session); }, []); // eslint-disable-line
+  useEffect(() => { guardarSessaoPonto(session, perfil); }, [session]); // eslint-disable-line
+  // o layout "celular" do sistema (que empilha tudo) não vale aqui: o Meu ponto já é feito para o celular
+  useEffect(() => { document.body.classList.add("psv-mp"); return () => document.body.classList.remove("psv-mp"); }, []);
+  const MARCS_KEY = `psv_ponto_marcs_${fid}`;
   useEffect(() => { const t = setInterval(() => setAgora(new Date()), 1000); return () => clearInterval(t); }, []);
   const salvarFila = (f) => { setFila(f); try { localStorage.setItem(FILA_KEY, JSON.stringify(f)); } catch { /* sem storage */ } };
 
@@ -1082,9 +1110,12 @@ function MeuPontoApp({ session, perfil, onLogout }) {
       ]);
       if (!eu && c?.[0]) setEu(c[0]);
       setMarcs(m || []);
+      try { localStorage.setItem(MARCS_KEY, JSON.stringify((m || []).slice(0, 200))); } catch { /* cheio */ }
+      guardarSessaoPonto(session, perfil);
       const h = hojeSP(); const d1 = new Date(h + "T12:00:00"); d1.setDate(d1.getDate() - 1); const d2 = new Date(h + "T12:00:00"); d2.setDate(d2.getDate() + 1);
       const ag = await sbRequest("rpc/minha_agenda", session, { method: "POST", body: { p_ini: d1.toISOString().slice(0, 10), p_fim: d2.toISOString().slice(0, 10) } }).catch(() => []);
       setAgenda(ag || []);
+      try { localStorage.setItem(`psv_ponto_agenda_${fid}`, JSON.stringify(ag || [])); } catch { /* cheio */ }
     } catch (e) { if (!(e instanceof TypeError)) setAviso({ tipo: "erro", msg: e.message }); }
   }
   useEffect(() => { carregar(); }, []); // eslint-disable-line
@@ -1149,7 +1180,7 @@ function MeuPontoApp({ session, perfil, onLogout }) {
     } catch (e) {
       if (e instanceof TypeError) {
         salvarFila([...fila, { ...corpo, offline: true, hora_dispositivo: new Date().toISOString() }]);
-        setAviso({ tipo: "info", msg: `Sem sinal agora. A marcação ficou guardada no celular com a hora ${horaSP(new Date().toISOString())} e será enviada sozinha quando o sinal voltar. Não feche o navegador até enviar.` });
+        setAviso({ tipo: "info", msg: `Sem sinal agora. A marcação ficou guardada no celular com a hora ${horaSP(new Date().toISOString())} e será enviada sozinha quando o sinal voltar (se fechar o app, ela é enviada na próxima vez que abrir com internet).` });
       } else setAviso({ tipo: "erro", msg: e.message });
     } finally { setEnviando(""); }
   }
@@ -1218,6 +1249,7 @@ function MeuPontoApp({ session, perfil, onLogout }) {
 
           <Card style={{ marginTop: 16, padding: 12 }}>
             <div style={{ fontWeight: 700, color: NAVY, marginBottom: 6 }}>Hoje</div>
+            <ResumoHorasDia lista={deHoje} aoVivo />
             {deHoje.length === 0 && <div style={{ fontSize: 13, color: MUTED }}>Nenhuma marcação ainda.</div>}
             {deHoje.map((m) => <LinhaMarcacao key={m.id} m={m} />)}
           </Card>
@@ -1267,9 +1299,14 @@ function MinhaAgendaSemana({ session }) {
   const fim = somar(ini, 6);
   useEffect(() => {
     setItens(null); setErro("");
+    const chave = `psv_ponto_semana_${ini}`;
     sbRequest("rpc/minha_semana", session, { method: "POST", body: { p_ini: ini, p_fim: fim } })
-      .then((r) => setItens(r || []))
-      .catch((e) => { setItens([]); setErro(e instanceof TypeError ? "Sem internet para carregar a agenda." : e.message); });
+      .then((r) => { setItens(r || []); try { localStorage.setItem(chave, JSON.stringify(r || [])); } catch { /* cheio */ } })
+      .catch((e) => {
+        let guardado = null; try { guardado = JSON.parse(localStorage.getItem(chave) || "null"); } catch { /* nada */ }
+        setItens(guardado || []);
+        setErro(e instanceof TypeError ? (guardado ? "Sem internet: mostrando a agenda da última vez que você abriu." : "Sem internet para carregar a agenda.") : e.message);
+      });
   }, [ini]); // eslint-disable-line
   const dias = Array.from({ length: 7 }, (_, i) => somar(ini, i));
   const hoje = hojeSP();
@@ -1313,6 +1350,35 @@ function MinhaAgendaSemana({ session }) {
         );
       })}
       <div style={{ fontSize: 11, color: MUTED, marginTop: 4 }}>A agenda é a da Logística e pode mudar. Em caso de dúvida, fale com o coordenador.</div>
+    </div>
+  );
+}
+
+// horas trabalhadas no dia a partir das marcações (sem as recusadas): da primeira à última, menos os intervalos
+const TIPOS_INICIO_MARC = ["entrada_empresa", "saida_viagem", "chegada_local"];
+function horasDoDia(lista, aoVivo) {
+  const ms = lista.filter((m) => m.status !== "recusado").map((m) => ({ tipo: m.tipo, t: new Date(horaEfetiva(m)).getTime() })).sort((a, b) => a.t - b.t);
+  const ini = ms.find((m) => TIPOS_INICIO_MARC.includes(m.tipo));
+  if (!ini) return null;
+  const fins = ms.filter((m) => ["saida_empresa", "chegada_final", "fim_trabalho"].includes(m.tipo) && m.t > ini.t);
+  const fechado = fins.length > 0 && (ms[ms.length - 1].t === fins[fins.length - 1].t);
+  const fim = fechado ? fins[fins.length - 1].t : aoVivo ? Date.now() : (fins.length ? fins[fins.length - 1].t : ms[ms.length - 1].t);
+  let intervalo = 0; let abre = null;
+  ms.forEach((m) => { if (m.tipo === "inicio_intervalo") abre = m.t; if (m.tipo === "fim_intervalo" && abre != null) { intervalo += m.t - abre; abre = null; } });
+  if (abre != null && !fechado) intervalo += (aoVivo ? Date.now() : fim) - abre;
+  const total = Math.max(0, Math.round((fim - ini.t - intervalo) / 60000));
+  return { total, intervalo: Math.round(intervalo / 60000), emAndamento: !fechado && !!aoVivo };
+}
+function ResumoHorasDia({ lista, aoVivo }) {
+  const h = horasDoDia(lista, aoVivo);
+  if (!h) return null;
+  const dif = h.total - JORNADA_5X2_MIN;
+  return (
+    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", background: "#F4F6FA", borderRadius: 8, padding: "8px 10px", margin: "6px 0" }}>
+      <span style={{ fontSize: 13, color: MUTED }}>⏱ {h.emAndamento ? "Trabalhado até agora" : "Trabalhado no dia"}{h.intervalo ? ` · intervalo ${minHHMM(h.intervalo)}` : ""}</span>
+      <span style={{ fontFamily: FONT_MONO, fontWeight: 800, fontSize: 18, color: NAVY }}>{minHHMM(h.total)}
+        {!h.emAndamento && dif !== 0 && <span style={{ fontSize: 12, marginLeft: 6, color: dif > 0 ? OK : DANGER }}>{dif > 0 ? "+" : "−"}{minHHMM(Math.abs(dif))}</span>}
+      </span>
     </div>
   );
 }
@@ -1385,6 +1451,7 @@ function MeuMesPonto({ session, fid, marcs }) {
               <div style={{ fontWeight: 800, color: NAVY }}>{fmtDiaBR(d)}</div>
               {r && <div style={{ fontSize: 13, fontFamily: FONT_MONO }}>Ponto: {(r.hora_entrada || "").slice(0, 5)}–{(r.hora_saida || "").slice(0, 5)}{r.hora_entrada_2 ? ` · ${(r.hora_entrada_2 || "").slice(0, 5)}–${(r.hora_saida_2 || "").slice(0, 5)}` : ""}</div>}
             </div>
+            <ResumoHorasDia lista={ms} aoVivo={d === hojeSP()} />
             {ms.map((m) => <LinhaMarcacao key={m.id} m={m} />)}
           </Card>
         );
@@ -1481,19 +1548,21 @@ function AjustePonto({ session, fid, opcoesEvento, onFeito }) {
     finally { setSalvando(false); }
   }
   const lbl = { fontSize: 13, fontWeight: 700, marginBottom: 4, display: "block" };
-  const inp = { ...inputStyle, width: "100%", boxSizing: "border-box", fontSize: 15 };
+  const inp = { ...inputStyle, width: "100%", boxSizing: "border-box", fontSize: 16 };
+  const inpDataHora = { ...inp, display: "block", minWidth: 0, maxWidth: "100%", minHeight: 46, WebkitAppearance: "none", appearance: "none", textAlign: "left", background: "#fff", lineHeight: "24px" };
   return (
-    <Card style={{ padding: 14 }}>
+    <Card style={{ padding: 14, overflow: "hidden" }}>
       <div style={{ fontWeight: 800, color: NAVY, marginBottom: 4 }}>Esqueci de marcar</div>
       <div style={{ fontSize: 13, color: MUTED, marginBottom: 12 }}>Informe o horário certo e o motivo. O RH aprova ou recusa. As marcações já feitas não são apagadas.</div>
       <label style={lbl}>O que você esqueceu de marcar</label>
       <select value={f.tipo} onChange={(e) => setF({ ...f, tipo: e.target.value })} style={inp}>{TIPOS_MARCACAO.map((t) => <option key={t.id} value={t.id}>{t.label}</option>)}</select>
       {f.tipo === "chegada_final" && (<><label style={{ ...lbl, marginTop: 10 }}>Onde chegou</label>
         <select value={f.destino} onChange={(e) => setF({ ...f, destino: e.target.value })} style={inp}><option value="casa">Casa</option><option value="empresa">Empresa</option><option value="outro">Outro</option></select></>)}
-      <div style={{ display: "flex", gap: 10, marginTop: 10 }}>
-        <div style={{ flex: 1 }}><label style={lbl}>Dia</label><input type="date" value={f.data} max={hojeSP()} onChange={(e) => setF({ ...f, data: e.target.value })} style={inp} /></div>
-        <div style={{ flex: 1 }}><label style={lbl}>Hora</label><input type="time" value={f.hora} onChange={(e) => setF({ ...f, hora: e.target.value })} style={inp} /></div>
-      </div>
+      {/* dia e hora um embaixo do outro: no iPhone os campos de data/hora não encolhem e cortavam lado a lado */}
+      <label style={{ ...lbl, marginTop: 10 }}>Dia</label>
+      <input type="date" value={f.data} max={hojeSP()} onChange={(e) => setF({ ...f, data: e.target.value })} style={inpDataHora} />
+      <label style={{ ...lbl, marginTop: 10 }}>Hora</label>
+      <input type="time" value={f.hora} onChange={(e) => setF({ ...f, hora: e.target.value })} style={inpDataHora} />
       <label style={{ ...lbl, marginTop: 10 }}>Evento (opcional)</label>
       <select value={f.evento} onChange={(e) => setF({ ...f, evento: e.target.value })} style={inp}><option value="">—</option>{opcoesEvento.map((o) => <option key={o.v} value={o.v}>{o.label}</option>)}</select>
       <label style={{ ...lbl, marginTop: 10 }}>Motivo</label>
@@ -1600,6 +1669,8 @@ function PontoExternoRHView({ session, setErro, funcionarios }) {
     const novo = {
       funcionario_id: fid, data: dia, hora_entrada: entrada, hora_saida: saida,
       almoco_horas: intervalo > 0 ? Math.round(intervalo * 100) / 100 : Number(atual?.almoco_horas || 0),
+      // nenhum intervalo marcado no celular: não desconta almoço automático (o RH pode desmarcar na prévia)
+      sem_intervalo: intervalo > 0 ? false : (atual?.hora_entrada_2 ? false : !(Number(atual?.almoco_horas || 0) > 0)),
       feriado: !!atual?.feriado,
       hora_entrada_2: atual?.hora_entrada_2 || null, hora_saida_2: atual?.hora_saida_2 || null, hora_entrada_3: atual?.hora_entrada_3 || null, hora_saida_3: atual?.hora_saida_3 || null,
       observacao: [atual?.observacao, `Ponto externo (app)${evs.length ? ": " + evs.join(", ") : ""}`].filter(Boolean).filter((v, i, a) => a.indexOf(v) === i).join(" · ").slice(0, 500),
@@ -1643,6 +1714,7 @@ function PontoExternoRHView({ session, setErro, funcionarios }) {
               <div><span style={{ fontWeight: 800, color: NAVY }}>{nomeFunc(Number(fidS))}</span> <span style={{ color: MUTED }}>· {fmtDiaBR(dia)}</span></div>
               <div style={{ fontSize: 12, color: MUTED, fontFamily: FONT_MONO }}>{reg ? `No ponto: ${(reg.hora_entrada || "--").slice(0, 5)}–${(reg.hora_saida || "--").slice(0, 5)}${Number(reg.almoco_horas) ? ` · interv. ${String(reg.almoco_horas).replace(".", ",")}h` : ""}` : "Sem registro no ponto"}</div>
             </div>
+            <ResumoHorasDia lista={lista} />
             {lista.map((m) => <LinhaMarcacao key={m.id} m={m} rh onAprovar={(x) => analisar([x], "aprovado")} onRecusar={recusar} />)}
             <div style={{ display: "flex", gap: 8, marginTop: 8, flexWrap: "wrap" }}>
               {pend.length > 1 && <button onClick={() => analisar(pend, "aprovado")} style={{ ...btnGhostSmall, color: OK }}>✓ Aprovar todas ({pend.length})</button>}
@@ -1654,6 +1726,12 @@ function PontoExternoRHView({ session, setErro, funcionarios }) {
                 <div style={{ fontWeight: 700, marginBottom: 4 }}>Vai ficar assim no ponto de {fmtDiaBR(dia)}:</div>
                 <div style={{ fontFamily: FONT_MONO }}>Entrada {previa.novo.hora_entrada} · Saída {previa.novo.hora_saida} · Intervalo {String(previa.novo.almoco_horas).replace(".", ",")}h</div>
                 {previa.atual && <div style={{ color: MUTED, marginTop: 2 }}>Antes: {(previa.atual.hora_entrada || "--").slice(0, 5)}–{(previa.atual.hora_saida || "--").slice(0, 5)} (vale a entrada mais cedo e a saída mais tarde)</div>}
+                {!previa.novo.hora_entrada_2 && !(Number(previa.novo.almoco_horas) > 0) && (
+                  <label style={{ display: "flex", gap: 6, alignItems: "center", marginTop: 6, color: "#7A5200" }}>
+                    <input type="checkbox" checked={!!previa.novo.sem_intervalo} onChange={(e) => setPrevia({ ...previa, novo: { ...previa.novo, sem_intervalo: e.target.checked } })} />
+                    Não parou para almoço (sem intervalo). Desmarque se ele teve 1h de almoço não marcada.
+                  </label>
+                )}
                 {previa.viraDia && <div style={{ color: "#7A5200", marginTop: 2 }}>A jornada terminou depois da meia-noite: confira a saída em Lançamentos.</div>}
                 <div style={{ display: "flex", gap: 8, marginTop: 8 }}>
                   <button onClick={confirmarLancamento} style={btnPrimary}>Confirmar lançamento</button>
@@ -2920,7 +2998,8 @@ function LancamentosView({ funcionarios, cargos, lancamentos, setLancamentos, me
       const saida2 = pontoForm.mostrarTurno2 ? pontoForm.saida2 : "";
       const entrada3 = pontoForm.mostrarTurno2 && pontoForm.mostrarTurno3 ? pontoForm.entrada3 : "";
       const saida3 = pontoForm.mostrarTurno2 && pontoForm.mostrarTurno3 ? pontoForm.saida3 : "";
-      const row = registroToRow({ ...pontoForm, almocoHoras, entrada2, saida2, entrada3, saida3, funcionarioId: selId });
+      const semIntervalo = !pontoForm.mostrarTurno2 && (pontoFormSemHorarioFixo ? !pontoForm.temAlmoco : !!pontoForm.semIntervalo);
+      const row = registroToRow({ ...pontoForm, almocoHoras, semIntervalo, entrada2, saida2, entrada3, saida3, funcionarioId: selId });
       const [saved] = await sbRequest("registros_ponto?on_conflict=funcionario_id,data", session, {
         method: "POST", body: row, extraHeaders: { Prefer: "resolution=merge-duplicates,return=representation" },
       });
@@ -3078,6 +3157,12 @@ function LancamentosView({ funcionarios, cargos, lancamentos, setLancamentos, me
               </label>
             </div>
 
+            {!pontoFormSemHorarioFixo && !pontoForm.mostrarTurno2 && (
+              <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, color: "#8A6A20", marginTop: 10 }}>
+                <input type="checkbox" checked={!!pontoForm.semIntervalo} onChange={(e) => setPontoForm({ ...pontoForm, semIntervalo: e.target.checked })} />
+                Sem intervalo (não parou para almoço) — não desconta a hora do almoço
+              </label>
+            )}
             {pontoFormSemHorarioFixo && (
               <div style={{ display: "flex", gap: 14, alignItems: "end", marginTop: 12, padding: 12, background: "#FBF3E3", borderRadius: 8 }}>
                 <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, color: "#8A6A20" }}>
@@ -3197,10 +3282,16 @@ function LancamentosView({ funcionarios, cargos, lancamentos, setLancamentos, me
                       return (
                         <tr key={r.id} style={{ borderTop: `1px solid ${BORDER}` }}>
                           <td style={{ padding: "6px" }}>
-                            {r.data.slice(8,10)}/{r.data.slice(5,7)} · {diaSemanaLabel(r.data)}{r.feriado ? " 🎉" : ""}{r.almocoHoras > 0 ? ` 🍽️ ${decimalToHHMM(r.almocoHoras)}` : ""}
+                            {r.data.slice(8,10)}/{r.data.slice(5,7)} · {diaSemanaLabel(r.data)}{r.feriado ? " 🎉" : ""}{r.almocoHoras > 0 ? ` 🍽️ ${decimalToHHMM(r.almocoHoras)}` : r.semIntervalo ? " · sem intervalo" : ""}
                             {r.observacao && <div style={{ fontSize: 10, color: MUTED, fontStyle: "italic", marginTop: 2, maxWidth: 140 }}>{r.observacao}</div>}
-                            {r.descansoTrabalhado === false && <div style={{ fontSize: 10, color: OK, marginTop: 2 }}>folga na semana → dia normal</div>}
-                            {r.descansoTrabalhado === true && <div style={{ fontSize: 10, color: DANGER, marginTop: 2 }}>sem as 2 folgas → em dobro</div>}
+                            {/* explica a regra de fim de semana que foi aplicada neste dia */}
+                            {c.banco > 0 ? (
+                              <div style={{ fontSize: 10, color: "#7A5200", marginTop: 2 }}>abaixo de 8h24 → vai para o banco de horas</div>
+                            ) : r.descansoTrabalhado === false ? (
+                              <div style={{ fontSize: 10, color: OK, marginTop: 2 }}>teve as 2 folgas na semana → pago como dia normal</div>
+                            ) : r.descansoTrabalhado === true ? (
+                              <div style={{ fontSize: 10, color: DANGER, marginTop: 2 }}>sem as 2 folgas na semana → pago em dobro</div>
+                            ) : null}
                           </td>
                           <td style={{ padding: "6px", fontFamily: FONT_MONO }}>
                             {r.entrada}
