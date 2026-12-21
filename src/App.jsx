@@ -1361,6 +1361,7 @@ function MinhaAgendaSemana({ session }) {
         const doDia = itens.filter((x) => x.data === d);
         const fol = doDia.find((x) => x.item === "folga" || x.item === "ferias");
         const ativ = doDia.filter((x) => x.item === "atividade");
+        const anots = doDia.filter((x) => x.item === "anotacao");
         const ehHoje = d === hoje;
         const fundo = fol ? (fol.item === "ferias" ? "#FDECEC" : "#E8F3EC") : "#fff";
         return (
@@ -1369,7 +1370,7 @@ function MinhaAgendaSemana({ session }) {
               <div style={{ fontWeight: 800, color: NAVY, fontSize: 15 }}>{fmtDiaBR(d)}{ehHoje ? " · hoje" : ""}</div>
               {fol && <span style={{ fontWeight: 800, fontSize: 13, color: fol.item === "ferias" ? DANGER : OK }}>{fol.item === "ferias" ? "FÉRIAS" : "FOLGA"}</span>}
             </div>
-            {!fol && ativ.length === 0 && <div style={{ fontSize: 13, color: MUTED, marginTop: 4 }}>Sem evento na agenda</div>}
+            {!fol && ativ.length === 0 && anots.length === 0 && <div style={{ fontSize: 13, color: MUTED, marginTop: 4 }}>Sem evento na agenda</div>}
             {fol?.obs && <div style={{ fontSize: 12, color: MUTED, marginTop: 4 }}>{fol.obs}</div>}
             {ativ.map((a, i) => {
               const t = tipoTarefa(a.tipo);
@@ -1380,6 +1381,17 @@ function MinhaAgendaSemana({ session }) {
                   {a.obs && <div style={{ fontSize: 13, background: "#FFF6CC", padding: "3px 6px", borderRadius: 4, marginTop: 4 }}>📝 {a.obs}</div>}
                   {(a.colegas?.length > 0 || a.freelas > 0) && <div style={{ fontSize: 12, color: MUTED, marginTop: 4 }}>Com: {(a.colegas || []).join(", ")}{a.freelas > 0 ? `${a.colegas?.length ? " + " : ""}${a.freelas} freela(s)` : ""}</div>}
                   {a.veiculo && <div style={{ fontSize: 12, color: MUTED, marginTop: 2 }}>Veículo: {a.veiculo}</div>}
+                </div>
+              );
+            })}
+            {/* anotações da agenda da logística (o que cada um vai fazer no dia) */}
+            {anots.map((a, i) => {
+              const t = tipoAnotacao(a.tipo);
+              return (
+                <div key={`n${i}`} style={{ marginTop: 8, padding: "6px 8px", background: "#FFF9E0", borderLeft: `3px solid ${GOLD}`, borderRadius: 6 }}>
+                  <div style={{ fontSize: 11, fontWeight: 800, color: t.cor }}>{t.icone} {t.id === "observacao" ? "ANOTAÇÃO" : t.label.toUpperCase()}{a.hora && a.hora !== "00:00" ? ` · ${a.hora}` : ""}{a.obs ? ` ${a.obs}` : ""}</div>
+                  <div style={{ fontSize: 14, fontWeight: 600, marginTop: 2 }}>{a.descricao}</div>
+                  {a.colegas?.length > 0 && <div style={{ fontSize: 12, color: MUTED, marginTop: 2 }}>Com: {a.colegas.join(", ")}</div>}
                 </div>
               );
             })}
