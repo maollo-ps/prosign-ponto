@@ -383,12 +383,16 @@ function aplicarBancoNoLanc(lanc, banco) {
 }
 function classificarDia5x2(r) {
   const b = diaVazio();
+  // hora extra pela CCT dos gráficos (cl. 17ª): 50% dia de semana, 60% sábado, 100% domingo
+  const wd = r?.data ? new Date(r.data + "T00:00:00").getDay() : 1;
+  const he = wd === 6 ? "he60" : wd === 0 ? "he100" : "he50";
+  const heNot = wd === 6 ? "heNot60" : wd === 0 ? "heNot100" : "heNot50";
   const nI = toMin(NOITE_INICIO), nF = toMin(NOITE_FIM);
   minutosTrabalhados5x2(r).forEach((m, idx) => {
     const mod = m % 1440;
     const noite = mod >= nI || mod < nF;
     if (idx < JORNADA_5X2_MIN) { b.normal += 1; if (noite) b.adicNot += 1; }
-    else b[noite ? "heNot50" : "he50"] += 1;
+    else b[noite ? heNot : he] += 1;
   });
   Object.keys(b).forEach((k) => (b[k] = b[k] / 60));
   return b;
@@ -984,6 +988,8 @@ export default function App() {
 // =========================================================
 const DOMINIO_LOGIN_FUNC = "funcionario.psview.app";
 const TIPOS_MARCACAO = [
+  { id: "entrada_empresa", label: "Entrada na empresa", curto: "Entrada", icone: "🏢", cor: "#2E7D5B" },
+  { id: "saida_empresa", label: "Saída da empresa", curto: "Saída", icone: "🚪", cor: "#152A4A" },
   { id: "saida_viagem", label: "Saindo para viagem", curto: "Saída p/ viagem", icone: "🚐", cor: "#1D6FA5" },
   { id: "chegada_local", label: "Cheguei no local", curto: "Chegada no local", icone: "📍", cor: "#2E7D5B" },
   { id: "inicio_intervalo", label: "Saída para intervalo", curto: "Início intervalo", icone: "🍽️", cor: "#9A6B12" },
@@ -991,6 +997,13 @@ const TIPOS_MARCACAO = [
   { id: "fim_trabalho", label: "Terminei o trabalho", curto: "Fim do trabalho", icone: "✅", cor: "#7A5C99" },
   { id: "chegada_final", label: "Cheguei (empresa ou casa)", curto: "Chegada final", icone: "🏁", cor: "#152A4A" },
 ];
+// abas da tela Marcar: dia normal na empresa × evento / viagem
+const MODOS_MARCACAO = {
+  empresa: { label: "🏢 Empresa", tipos: ["entrada_empresa", "inicio_intervalo", "fim_intervalo", "saida_empresa"],
+    seguinte: { entrada_empresa: "inicio_intervalo", inicio_intervalo: "fim_intervalo", fim_intervalo: "saida_empresa", saida_empresa: "entrada_empresa" }, inicio: "entrada_empresa" },
+  evento: { label: "🚐 Evento / viagem", tipos: ["saida_viagem", "chegada_local", "inicio_intervalo", "fim_intervalo", "fim_trabalho", "chegada_final"],
+    seguinte: { saida_viagem: "chegada_local", chegada_local: "fim_trabalho", inicio_intervalo: "fim_intervalo", fim_intervalo: "fim_trabalho", fim_trabalho: "chegada_final", chegada_final: "saida_viagem" }, inicio: "saida_viagem" },
+};
 const tipoMarc = (id) => TIPOS_MARCACAO.find((t) => t.id === id) || { label: id, curto: id, icone: "•", cor: MUTED };
 const DESTINOS_MARC = { empresa: "na empresa", casa: "em casa", outro: "outro lugar" };
 // data/hora no fuso de Brasília
@@ -1002,7 +1015,7 @@ const fmtDiaBR = (d) => { const [a, m, dd] = d.split("-"); const sem = ["dom", "
 // hora que vale para o ponto: ajuste → hora informada; sem sinal → hora do celular; normal → hora do servidor
 const horaEfetiva = (m) => (m.eh_ajuste ? m.horario_informado : m.offline && m.hora_dispositivo ? m.hora_dispositivo : m.registrado_em);
 // jornada que termina depois da meia-noite: marcações de fim até 5h contam no dia anterior
-const TIPOS_FIM = ["fim_intervalo", "fim_trabalho", "chegada_final"];
+const TIPOS_FIM = ["fim_intervalo", "fim_trabalho", "chegada_final", "saida_empresa"];
 function diaDaJornada(m) {
   const iso = horaEfetiva(m); const d = dataSP(iso); const h = horaSP(iso);
   if (h < "05:00" && TIPOS_FIM.includes(m.tipo)) { const x = new Date(d + "T12:00:00"); x.setDate(x.getDate() - 1); return x.toISOString().slice(0, 10); }
@@ -1040,6 +1053,8 @@ function MeuPontoApp({ session, perfil, onLogout }) {
   const fid = perfil.funcionario_id;
   const FILA_KEY = `psv_ponto_fila_${fid}`;
   const [aba, setAba] = useState("marcar");
+  const [modo, setModoSt] = useState(() => { try { return localStorage.getItem("psv_ponto_modo") || "empresa"; } catch { return "empresa"; } });
+  const setModo = (m) => { setModoSt(m); try { localStorage.setItem("psv_ponto_modo", m); } catch { /* sem storage */ } };
   const [eu, setEu] = useState(null);
   const [agora, setAgora] = useState(new Date());
   const [marcs, setMarcs] = useState([]);
@@ -1095,13 +1110,18 @@ function MeuPontoApp({ session, perfil, onLogout }) {
 
   const ultima = [...fila.map((f) => ({ ...f, registrado_em: f.hora_dispositivo, pendenteEnvio: true })), ...marcs]
     .filter((m) => !m.eh_ajuste).sort((a, b) => String(horaEfetiva(b)).localeCompare(String(horaEfetiva(a))))[0];
-  const SUGERIDO = { saida_viagem: "chegada_local", chegada_local: "fim_trabalho", inicio_intervalo: "fim_intervalo", fim_intervalo: "fim_trabalho", fim_trabalho: "chegada_final", chegada_final: "saida_viagem" };
-  const sugerido = ultima && dataSP(horaEfetiva(ultima)) >= (() => { const x = new Date(); x.setHours(x.getHours() - 20); return dataSP(x.toISOString()); })() ? SUGERIDO[ultima.tipo] : "saida_viagem";
+  const cfgModo = MODOS_MARCACAO[modo] || MODOS_MARCACAO.empresa;
+  const recente = ultima && Date.now() - new Date(horaEfetiva(ultima)).getTime() < 16 * 3600000;
+  const sugerido = recente && cfgModo.seguinte[ultima.tipo] ? cfgModo.seguinte[ultima.tipo] : cfgModo.inicio;
 
   const opcoesEvento = agenda.map((t) => ({ v: t.id, label: `${fmtDiaBR(t.data)} · ${t.descricao}${t.hora && t.hora !== "00:00" ? " · " + t.hora : ""}`, t }));
 
   async function registrar(tipo) {
     setConfirmar(null); setAviso(null);
+    // evita marcação repetida por toque duplo
+    const igual = [...fila.map((f) => ({ tipo: f.tipo, quando: f.hora_dispositivo })), ...marcs.filter((m) => !m.eh_ajuste).map((m) => ({ tipo: m.tipo, quando: m.registrado_em }))]
+      .find((m) => m.tipo === tipo && Date.now() - new Date(m.quando).getTime() < 5 * 60000);
+    if (igual && !window.confirm(`Você já marcou "${tipoMarc(tipo).label}" às ${horaSP(igual.quando)}. Marcar de novo?`)) return;
     setEnviando("Pegando a sua localização...");
     const loc = await pegarLocalizacao();
     let motivo = null;
@@ -1110,13 +1130,13 @@ function MeuPontoApp({ session, perfil, onLogout }) {
       if (!seguir) { setEnviando(""); setAviso({ tipo: "info", msg: "Marcação cancelada. Libere a localização do navegador nas configurações do celular e tente de novo." }); return; }
       motivo = loc.erro;
     }
-    const ev = opcoesEvento.find((o) => o.v === evento);
+    const ev = modo === "evento" ? opcoesEvento.find((o) => o.v === evento) : null;
     const corpo = {
-      funcionario_id: fid, tipo,
+      funcionario_id: fid, tipo, modo,
       lat: loc.lat ?? null, lng: loc.lng ?? null, precisao_m: loc.precisao ?? null, sem_localizacao_motivo: motivo,
       destino: tipo === "chegada_final" ? destino : null,
       tarefa_id: ev ? ev.v : null, orcamento_id: ev?.t?.orcamento_id || null,
-      evento_desc: ev ? ev.t.descricao : (evento === "outro" ? eventoLivre.trim() || null : null),
+      evento_desc: ev ? ev.t.descricao : (modo === "evento" && evento === "outro" ? eventoLivre.trim() || null : null),
       obs: obs.trim() || null,
     };
     setEnviando("Enviando...");
@@ -1153,8 +1173,8 @@ function MeuPontoApp({ session, perfil, onLogout }) {
         <button onClick={sair} style={{ background: "transparent", border: "1px solid rgba(255,255,255,.5)", color: "#fff", borderRadius: 8, padding: "6px 10px", fontSize: 13 }}>Sair</button>
       </div>
       <div style={{ display: "flex", background: "#fff", borderBottom: `1px solid ${BORDER}` }}>
-        {[["marcar", "Marcar"], ["mes", "Meu mês"], ["ajuste", "Esqueci"], ["senha", "Senha"]].map(([id, rot]) => (
-          <button key={id} onClick={() => { setAba(id); setAviso(null); }} style={{ flex: 1, padding: "12px 4px", border: "none", background: "transparent", fontSize: 14, fontWeight: 700, color: aba === id ? NAVY : MUTED, borderBottom: `3px solid ${aba === id ? GOLD : "transparent"}` }}>{rot}</button>
+        {[["marcar", "Marcar"], ["agenda", "Agenda"], ["mes", "Meu mês"], ["ajuste", "Esqueci"], ["senha", "Senha"]].map(([id, rot]) => (
+          <button key={id} onClick={() => { setAba(id); setAviso(null); }} style={{ flex: 1, padding: "12px 2px", border: "none", background: "transparent", fontSize: 13, fontWeight: 700, color: aba === id ? NAVY : MUTED, borderBottom: `3px solid ${aba === id ? GOLD : "transparent"}` }}>{rot}</button>
         ))}
       </div>
       <div style={{ maxWidth: 520, margin: "0 auto", padding: 16 }}>
@@ -1168,7 +1188,12 @@ function MeuPontoApp({ session, perfil, onLogout }) {
             <div style={{ fontSize: 46, fontWeight: 800, color: NAVY, fontFamily: FONT_MONO, letterSpacing: 1 }}>{agora.toLocaleTimeString("pt-BR", { timeZone: "America/Sao_Paulo" })}</div>
             <div style={{ fontSize: 12, color: MUTED }}>A hora que vale é a do sistema, registrada no momento do envio.</div>
           </div>
-          <Card style={{ marginBottom: 12, padding: 12 }}>
+          <div style={{ display: "flex", background: "#E9ECF1", borderRadius: 10, padding: 4, marginBottom: 12 }}>
+            {Object.entries(MODOS_MARCACAO).map(([id, m]) => (
+              <button key={id} onClick={() => setModo(id)} style={{ flex: 1, padding: "10px 6px", borderRadius: 8, border: "none", background: modo === id ? "#fff" : "transparent", color: modo === id ? NAVY : MUTED, fontWeight: 800, fontSize: 14, boxShadow: modo === id ? "0 1px 3px rgba(0,0,0,.15)" : "none" }}>{m.label}</button>
+            ))}
+          </div>
+          {modo === "evento" && <Card style={{ marginBottom: 12, padding: 12 }}>
             <div style={{ fontSize: 12, fontWeight: 700, color: MUTED, marginBottom: 6 }}>EVENTO / SERVIÇO (opcional)</div>
             <select value={evento} onChange={(e) => setEvento(e.target.value)} style={{ ...inputStyle, width: "100%", fontSize: 15 }}>
               <option value="">— escolha o evento —</option>
@@ -1176,9 +1201,9 @@ function MeuPontoApp({ session, perfil, onLogout }) {
               <option value="outro">Outro (digitar)</option>
             </select>
             {evento === "outro" && <input value={eventoLivre} onChange={(e) => setEventoLivre(e.target.value)} placeholder="Onde / qual serviço" style={{ ...inputStyle, width: "100%", marginTop: 8, boxSizing: "border-box", fontSize: 15 }} />}
-          </Card>
+          </Card>}
           <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
-            {TIPOS_MARCACAO.map((t) => {
+            {cfgModo.tipos.map(tipoMarc).map((t) => {
               const sug = t.id === sugerido;
               return (
                 <button key={t.id} disabled={!!enviando} onClick={() => { setConfirmar(t.id); setDestino("casa"); }}
@@ -1198,6 +1223,7 @@ function MeuPontoApp({ session, perfil, onLogout }) {
           </Card>
         </>)}
 
+        {aba === "agenda" && <MinhaAgendaSemana session={session} />}
         {aba === "mes" && <MeuMesPonto session={session} fid={fid} marcs={marcs} />}
         {aba === "ajuste" && <AjustePonto session={session} fid={fid} opcoesEvento={opcoesEvento} onFeito={(msg) => { setAviso({ tipo: "ok", msg }); setAba("marcar"); carregar(); }} />}
         {aba === "senha" && <TrocarSenhaPonto session={session} />}
@@ -1227,6 +1253,66 @@ function MeuPontoApp({ session, perfil, onLogout }) {
           </div>
         </div>
       )}
+    </div>
+  );
+}
+
+// Agenda da semana do funcionário: atividades em que está escalado, folgas e férias
+function MinhaAgendaSemana({ session }) {
+  const segundaDe = (d) => { const x = new Date(d + "T12:00:00"); const wd = (x.getDay() + 6) % 7; x.setDate(x.getDate() - wd); return x.toISOString().slice(0, 10); };
+  const [ini, setIni] = useState(() => segundaDe(hojeSP()));
+  const [itens, setItens] = useState(null);
+  const [erro, setErro] = useState("");
+  const somar = (d, n) => { const x = new Date(d + "T12:00:00"); x.setDate(x.getDate() + n); return x.toISOString().slice(0, 10); };
+  const fim = somar(ini, 6);
+  useEffect(() => {
+    setItens(null); setErro("");
+    sbRequest("rpc/minha_semana", session, { method: "POST", body: { p_ini: ini, p_fim: fim } })
+      .then((r) => setItens(r || []))
+      .catch((e) => { setItens([]); setErro(e instanceof TypeError ? "Sem internet para carregar a agenda." : e.message); });
+  }, [ini]); // eslint-disable-line
+  const dias = Array.from({ length: 7 }, (_, i) => somar(ini, i));
+  const hoje = hojeSP();
+  const br = (d) => d.split("-").reverse().slice(0, 2).join("/");
+  return (
+    <div>
+      <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 12 }}>
+        <button onClick={() => setIni(somar(ini, -7))} style={{ ...btnGhostSmall, padding: "8px 12px", fontSize: 16 }}>‹</button>
+        <div style={{ flex: 1, textAlign: "center", fontWeight: 800, color: NAVY }}>{br(ini)} a {br(fim)}</div>
+        <button onClick={() => setIni(somar(ini, 7))} style={{ ...btnGhostSmall, padding: "8px 12px", fontSize: 16 }}>›</button>
+      </div>
+      {segundaDe(hoje) !== ini && <div style={{ textAlign: "center", marginBottom: 10 }}><button onClick={() => setIni(segundaDe(hoje))} style={btnGhostSmall}>Voltar para esta semana</button></div>}
+      {erro && <div style={{ color: DANGER, fontSize: 13, marginBottom: 8 }}>{erro}</div>}
+      {itens === null ? <div style={{ color: MUTED, fontSize: 13 }}>Carregando...</div> : dias.map((d) => {
+        const doDia = itens.filter((x) => x.data === d);
+        const fol = doDia.find((x) => x.item === "folga" || x.item === "ferias");
+        const ativ = doDia.filter((x) => x.item === "atividade");
+        const ehHoje = d === hoje;
+        const fundo = fol ? (fol.item === "ferias" ? "#FDECEC" : "#E8F3EC") : "#fff";
+        return (
+          <div key={d} style={{ background: fundo, border: `${ehHoje ? 2 : 1}px solid ${ehHoje ? GOLD : BORDER}`, borderRadius: 10, padding: 12, marginBottom: 8 }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline" }}>
+              <div style={{ fontWeight: 800, color: NAVY, fontSize: 15 }}>{fmtDiaBR(d)}{ehHoje ? " · hoje" : ""}</div>
+              {fol && <span style={{ fontWeight: 800, fontSize: 13, color: fol.item === "ferias" ? DANGER : OK }}>{fol.item === "ferias" ? "FÉRIAS" : "FOLGA"}</span>}
+            </div>
+            {!fol && ativ.length === 0 && <div style={{ fontSize: 13, color: MUTED, marginTop: 4 }}>Sem evento na agenda</div>}
+            {fol?.obs && <div style={{ fontSize: 12, color: MUTED, marginTop: 4 }}>{fol.obs}</div>}
+            {ativ.map((a, i) => {
+              const t = tipoTarefa(a.tipo);
+              return (
+                <div key={i} style={{ marginTop: 8, paddingTop: 8, borderTop: i ? `1px dashed ${BORDER}` : "none" }}>
+                  <div style={{ fontSize: 12, fontWeight: 800, color: t.cor }}>{t.label.toUpperCase()}{a.hora && a.hora !== "00:00" ? ` · ${a.hora}` : ""}</div>
+                  <div style={{ fontSize: 15, fontWeight: 700, marginTop: 2 }}>{a.descricao}</div>
+                  {a.obs && <div style={{ fontSize: 13, background: "#FFF6CC", padding: "3px 6px", borderRadius: 4, marginTop: 4 }}>📝 {a.obs}</div>}
+                  {(a.colegas?.length > 0 || a.freelas > 0) && <div style={{ fontSize: 12, color: MUTED, marginTop: 4 }}>Com: {(a.colegas || []).join(", ")}{a.freelas > 0 ? `${a.colegas?.length ? " + " : ""}${a.freelas} freela(s)` : ""}</div>}
+                  {a.veiculo && <div style={{ fontSize: 12, color: MUTED, marginTop: 2 }}>Veículo: {a.veiculo}</div>}
+                </div>
+              );
+            })}
+          </div>
+        );
+      })}
+      <div style={{ fontSize: 11, color: MUTED, marginTop: 4 }}>A agenda é a da Logística e pode mudar. Em caso de dúvida, fale com o coordenador.</div>
     </div>
   );
 }
@@ -1288,6 +1374,7 @@ function MeuMesPonto({ session, fid, marcs }) {
       <select value={mes} onChange={(e) => setMes(e.target.value)} style={{ ...inputStyle, width: "100%", fontSize: 15, marginBottom: 12 }}>
         {meses.map((m) => <option key={m} value={m}>{NOMES_MESES_EXTENSO[Number(m.slice(5, 7)) - 1]} de {m.slice(0, 4)}</option>)}
       </select>
+      <MeuBancoHoras session={session} mes={mes} espelho={espelho} />
       {dias.length === 0 && <div style={{ color: MUTED, fontSize: 13 }}>Nada registrado neste mês.</div>}
       {dias.map((d) => {
         const r = espelho.find((x) => x.data === d);
@@ -1314,6 +1401,61 @@ function MeuMesPonto({ session, fid, marcs }) {
         </Card>
       )}
     </div>
+  );
+}
+
+// Banco de horas e horas a mais/a menos do funcionário (mesmas regras do RH › Banco de horas)
+function MeuBancoHoras({ session, mes, espelho }) {
+  const [movs, setMovs] = useState([]);
+  const [lanc, setLanc] = useState(null);
+  const ini = `${mes}-01`; const fimD = new Date(Number(mes.slice(0, 4)), Number(mes.slice(5, 7)), 0).getDate(); const fim = `${mes}-${String(fimD).padStart(2, "0")}`;
+  useEffect(() => {
+    sbRequest("rpc/meus_movs_banco", session, { method: "POST", body: { p_ini: ini, p_fim: fim } }).then((r) => setMovs(r || [])).catch(() => setMovs([]));
+    sbRequest("rpc/meu_lancamento_mes", session, { method: "POST", body: { p_mes: mes } }).then((r) => setLanc(r?.[0] || null)).catch(() => setLanc(null));
+  }, [mes]); // eslint-disable-line
+  const regs = (espelho || []).map(registroFromRow).filter((r) => r.data.slice(0, 7) === mes);
+  if (!regs.some((r) => regime5x2(r.data)) && !movs.length) return null;
+  const excluir = new Set([...(lanc?.faltas_datas || []), ...(lanc?.folgas_datas || [])]);
+  const atrasos = lanc?.atrasos_manual ? Number(lanc.faltas_horas || 0) : calcularAtrasosMes(regs, excluir).horas;
+  const b = resumoBancoMes(regs, movs, atrasos);
+  const dias = regs.filter((r) => regime5x2(r.data) && r.entrada && !r.feriado).map((r) => {
+    const trab = minutosTrabalhados5x2(r).length; const dif = trab - JORNADA_5X2_MIN;
+    const fds = [0, 6].includes(new Date(r.data + "T12:00:00").getDay());
+    const vai = dif > 0 ? "hora extra" : dif < 0 ? (fds ? "banco de horas" : "atraso / saída antecipada") : "";
+    return { r, trab, dif, vai };
+  }).sort((a, c) => c.r.data.localeCompare(a.r.data));
+  const cor = (m) => (m > 0 ? OK : m < 0 ? DANGER : MUTED);
+  const linha = (rot, m, destaque) => (
+    <div style={{ display: "flex", justifyContent: "space-between", padding: "4px 0", fontSize: destaque ? 16 : 14, fontWeight: destaque ? 800 : 500, borderTop: destaque ? `1px solid ${BORDER}` : "none", marginTop: destaque ? 4 : 0 }}>
+      <span>{rot}</span><span style={{ fontFamily: FONT_MONO, color: destaque ? cor(m) : TEXT }}>{m < 0 ? "−" : m > 0 && destaque ? "+" : ""}{minHHMM(Math.abs(m))}</span>
+    </div>
+  );
+  const mesFechado = mes < hojeSP().slice(0, 7);
+  return (
+    <Card style={{ padding: 12, marginBottom: 12 }}>
+      <div style={{ fontWeight: 800, color: NAVY, marginBottom: 6 }}>⏱ Banco de horas</div>
+      {linha("Crédito (fim de semana abaixo de 8h24)", b.auto)}
+      {b.credManual > 0 && linha("Ajustes a favor", b.credManual)}
+      {b.folgas > 0 && linha("Folgas tiradas do banco", -b.folgas)}
+      {b.compUsado > 0 && linha("Usado para cobrir saída antecipada", -b.compUsado)}
+      {b.debAj > 0 && linha("Ajustes descontados", -b.debAj)}
+      {linha(mesFechado ? "Saldo do mês" : "Saldo até agora", b.saldo, true)}
+      <div style={{ fontSize: 12, color: MUTED, marginTop: 6 }}>
+        {b.saldo > 0 ? (mesFechado ? `Saldo pago como hora extra a 100% (${minHHMM(b.saldo)}).` : "O saldo é compensado com folga ou saída mais cedo até o fim do mês. O que sobrar é pago como hora extra a 100%.") : "Sem saldo a compensar."}
+      </div>
+      {dias.length > 0 && (<>
+        <div style={{ fontWeight: 700, color: NAVY, margin: "12px 0 4px", fontSize: 14 }}>Horas a mais e a menos (jornada de 8h24)</div>
+        {dias.map(({ r, trab, dif, vai }) => (
+          <div key={r.data} style={{ display: "flex", gap: 8, padding: "5px 0", borderTop: `1px solid ${BORDER}`, fontSize: 13, alignItems: "baseline" }}>
+            <span style={{ minWidth: 86, fontWeight: 600 }}>{fmtDiaBR(r.data)}</span>
+            <span style={{ fontFamily: FONT_MONO, color: MUTED }}>{minHHMM(trab)}</span>
+            <span style={{ flex: 1, textAlign: "right", fontFamily: FONT_MONO, fontWeight: 700, color: cor(dif) }}>{dif === 0 ? "ok" : `${dif > 0 ? "+" : "−"}${minHHMM(Math.abs(dif))}`}</span>
+            <span style={{ minWidth: 110, fontSize: 11, color: MUTED, textAlign: "right" }}>{vai}</span>
+          </div>
+        ))}
+      </>)}
+      <div style={{ fontSize: 11, color: MUTED, marginTop: 6 }}>Valores calculados com o que já foi lançado no ponto. O RH confere no fechamento do mês.</div>
+    </Card>
   );
 }
 
