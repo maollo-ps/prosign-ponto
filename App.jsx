@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useMemo, useRef } from "react";
+import { createPortal } from "react-dom";
 import { Users, Clock, FileBarChart, Plus, Trash2, Upload, X, Save, Briefcase, LogOut, Loader2, Search, TrendingUp, UserCog, Wallet, Wrench, Truck, Eye, EyeOff } from "lucide-react";
 
 // =========================================================
@@ -174,6 +175,9 @@ function classificarDia(registro) {
   if (regime5x2(registro?.data) && !registro.feriado) {
     const wd = new Date(registro.data + "T00:00:00").getDay();
     const fds = wd === 0 || wd === 6;
+    // sábado/domingo curto (menos de 8h24): vai para o banco de horas, não é pago no dia
+    const mb = minutosBanco5x2(registro);
+    if (mb > 0) return { ...diaVazio(), banco: mb / 60 };
     // sábado/domingo sem folga na semana (6º/7º dia): tudo em dobro, como domingo/feriado
     if (fds && registro.descansoTrabalhado !== false) return classificarDia({ ...registro, feriado: true });
     return classificarDia5x2(registro);
@@ -262,6 +266,7 @@ function analisarSemanas5x2(registros, faltas) {
   const porSemana = {};
   (registros || []).forEach((r) => {
     if (!r?.data || !r.entrada) return;
+    if (minutosBanco5x2(r) > 0) return; // fim de semana curto vai para o banco: não conta como dia trabalhado
     (porSemana[segundaDaSemana(r.data)] = porSemana[segundaDaSemana(r.data)] || []).push(r);
   });
   const dobro = new Set();
@@ -335,14 +340,59 @@ function minutosTrabalhados5x2(r) {
   });
   return out;
 }
+// Banco de horas (regra Prosign, compensação dentro do mês — CLT art. 59 §6):
+// sábado/domingo trabalhado por menos de 8h24 não é pago na hora; as horas vão para o banco.
+// No mês, o saldo é usado em folgas ou para cobrir saídas antecipadas; o que sobrar é pago a 100%.
+function minutosBanco5x2(r) {
+  if (!r?.data || !regime5x2(r.data) || r.feriado || !r.entrada) return 0;
+  const wd = new Date(r.data + "T00:00:00").getDay();
+  if (wd !== 0 && wd !== 6) return 0;
+  let m = minutosTrabalhados5x2(r).length;
+  // turno único de até 6h sem almoço informado: não desconta almoço automático (intervalo só é obrigatório acima de 6h)
+  if (!r.entrada2 && r.saida && !(r.almocoHoras > 0)) {
+    let span = toMin(r.saida) - toMin(r.entrada); if (span <= 0) span += 1440;
+    if (span <= 360) m = span;
+  }
+  return m > 0 && m < JORNADA_5X2_MIN ? m : 0;
+}
+const TIPOS_BANCO = {
+  folga: { label: "Folga (usa o banco)", sinal: -1 },
+  compensa: { label: "Cobre saída antecipada / atraso", sinal: -1 },
+  ajuste_credito: { label: "Ajuste: crédito", sinal: 1 },
+  ajuste_debito: { label: "Ajuste: débito", sinal: -1 },
+};
+// resumo do banco no mês (minutos). atrasosHoras = atrasos/saídas antecipadas do mês (limite do que dá para cobrir)
+function resumoBancoMes(registrosMes, movs, atrasosHoras) {
+  const dias = (registrosMes || []).map((r) => ({ r, min: minutosBanco5x2(r) })).filter((x) => x.min > 0);
+  const soma = (tipo) => (movs || []).filter((m) => m.tipo === tipo).reduce((a, m) => a + Math.abs(Number(m.minutos) || 0), 0);
+  const auto = dias.reduce((a, x) => a + x.min, 0);
+  const credManual = soma("ajuste_credito");
+  const folgas = soma("folga");
+  const compensa = soma("compensa");
+  const compUsado = Math.min(compensa, Math.round((atrasosHoras || 0) * 60));
+  const debAj = soma("ajuste_debito");
+  const credito = auto + credManual;
+  const usado = folgas + compUsado + debAj;
+  const saldo = credito - usado;
+  return { dias, auto, credManual, folgas, compensa, compUsado, debAj, credito, usado, saldo, pagarMin: Math.max(0, saldo) };
+}
+// aplica o banco no lançamento do mês: saldo que sobrou vira hora extra 100%; o que cobriu saída sai do desconto
+function aplicarBancoNoLanc(lanc, banco) {
+  if (!banco) return lanc;
+  return { ...lanc, he100: (lanc.he100 || 0) + banco.pagarMin / 60, faltasHoras: Math.max(0, (lanc.faltasHoras || 0) - banco.compUsado / 60) };
+}
 function classificarDia5x2(r) {
   const b = diaVazio();
+  // hora extra pela CCT dos gráficos (cl. 17ª): 50% dia de semana, 60% sábado, 100% domingo
+  const wd = r?.data ? new Date(r.data + "T00:00:00").getDay() : 1;
+  const he = wd === 6 ? "he60" : wd === 0 ? "he100" : "he50";
+  const heNot = wd === 6 ? "heNot60" : wd === 0 ? "heNot100" : "heNot50";
   const nI = toMin(NOITE_INICIO), nF = toMin(NOITE_FIM);
   minutosTrabalhados5x2(r).forEach((m, idx) => {
     const mod = m % 1440;
     const noite = mod >= nI || mod < nF;
     if (idx < JORNADA_5X2_MIN) { b.normal += 1; if (noite) b.adicNot += 1; }
-    else b[noite ? "heNot50" : "he50"] += 1;
+    else b[noite ? heNot : he] += 1;
   });
   Object.keys(b).forEach((k) => (b[k] = b[k] / 60));
   return b;
@@ -356,7 +406,36 @@ function mesRefExtenso(mesRef) {
 // =========================================================
 // CAMADA SUPABASE (REST direto via fetch, sem o SDK supabase-js)
 // =========================================================
-async function sbRequest(path, session, { method = "GET", body, extraHeaders = {} } = {}) {
+// O token de acesso do Supabase vence em 1 hora. Renova sozinho com o refresh_token (uma renovação por vez)
+// e atualiza o próprio objeto da sessão, que é o mesmo em todas as telas.
+let _renovando = null;
+let _ultimoErroRenovacao = null; // "rede" (sem internet) ou "auth" (login não vale mais)
+async function renovarSessao(session) {
+  if (!session?.refresh_token) { _ultimoErroRenovacao = "auth"; return false; }
+  if (!_renovando) {
+    _renovando = (async () => {
+      try {
+        const r = await fetch(`${SUPABASE_URL}/auth/v1/token?grant_type=refresh_token`, {
+          method: "POST", headers: { apikey: SUPABASE_ANON_KEY, "Content-Type": "application/json" },
+          body: JSON.stringify({ refresh_token: session.refresh_token }),
+        });
+        if (!r.ok) { _ultimoErroRenovacao = r.status >= 500 ? "rede" : "auth"; return false; }
+        const data = await r.json();
+        if (!data?.access_token) { _ultimoErroRenovacao = "auth"; return false; }
+        _ultimoErroRenovacao = null;
+        Object.assign(session, data);
+        if (!data.expires_at && data.expires_in) session.expires_at = Math.floor(Date.now() / 1000) + Number(data.expires_in);
+        return true;
+      } catch { _ultimoErroRenovacao = "rede"; return false; }
+      finally { setTimeout(() => { _renovando = null; }, 0); }
+    })();
+  }
+  return _renovando;
+}
+async function sbRequest(path, session, opts = {}, _tentativa = 0) {
+  const { method = "GET", body, extraHeaders = {} } = opts;
+  // vence em menos de 2 minutos: renova antes de chamar
+  if (session?.refresh_token && session.expires_at && Date.now() / 1000 > Number(session.expires_at) - 120) await renovarSessao(session);
   const res = await fetch(`${SUPABASE_URL}/rest/v1/${path}`, {
     method,
     headers: {
@@ -370,6 +449,10 @@ async function sbRequest(path, session, { method = "GET", body, extraHeaders = {
   });
   if (!res.ok) {
     const errText = await res.text();
+    if (res.status === 401 && _tentativa === 0 && /jwt|expired|token/i.test(errText) && await renovarSessao(session)) {
+      return sbRequest(path, session, opts, 1);
+    }
+    if (res.status === 401 && /jwt expired/i.test(errText)) throw new Error("Sua sessão expirou. Saia e entre de novo no sistema.");
     throw new Error(`Supabase (${path}) ${res.status}: ${errText}`);
   }
   if (res.status === 204) return null;
@@ -407,11 +490,38 @@ async function sbUploadFoto(file, path, session) {
 function cargoFromRow(r) { return { id: r.id, funcao: r.funcao, cbo: r.cbo, salario: Number(r.salario_base) }; }
 function cargoToRow(c) { return { funcao: c.funcao, cbo: c.cbo, salario_base: c.salario }; }
 
+// dados pessoais do cadastro (coluna do banco ↔ campo na tela)
+const CAMPOS_PESSOAIS_FUNC = {
+  cpf: "cpf", rg: "rg", data_nascimento: "nascimento", pis: "pis", ctps: "ctps",
+  cnh_numero: "cnhNumero", cnh_categoria: "cnhCategoria", cnh_validade: "cnhValidade",
+  telefone: "telefone", email: "email", cep: "cep", end_logradouro: "logradouro", end_numero: "numero",
+  end_complemento: "complemento", end_bairro: "bairro", end_cidade: "cidade", end_uf: "uf",
+  emergencia_nome: "emergenciaNome", emergencia_telefone: "emergenciaTelefone", pix: "pix", observacoes: "observacoes",
+};
 function funcionarioFromRow(r) {
-  return { id: r.id, codigo: r.codigo, nome: r.nome, cargoId: r.cargo_id, gratificacao: Number(r.gratificacao || 0), admissao: r.admissao, fotoUrl: r.foto_url || "", escalaFds: !!r.escala_fds };
+  const base = { id: r.id, codigo: r.codigo, nome: r.nome, cargoId: r.cargo_id, gratificacao: Number(r.gratificacao || 0), admissao: r.admissao, demissao: r.demissao || "", ativo: r.ativo !== false, fotoUrl: r.foto_url || "", escalaFds: !!r.escala_fds };
+  Object.entries(CAMPOS_PESSOAIS_FUNC).forEach(([col, k]) => { base[k] = r[col] ?? ""; });
+  // cadastros antigos tinham o endereço num campo só
+  if (!base.logradouro && r.endereco) base.logradouro = r.endereco;
+  return base;
 }
 function funcionarioToRow(f) {
-  return { codigo: f.codigo, nome: f.nome, cargo_id: f.cargoId, gratificacao: f.gratificacao || 0, admissao: f.admissao || null, foto_url: f.fotoUrl || null };
+  const row = { codigo: f.codigo, nome: f.nome, cargo_id: f.cargoId, gratificacao: f.gratificacao || 0, admissao: f.admissao || null, demissao: f.demissao || null, foto_url: f.fotoUrl || null };
+  Object.entries(CAMPOS_PESSOAIS_FUNC).forEach(([col, k]) => { const v = typeof f[k] === "string" ? f[k].trim() : f[k]; row[col] = v === "" || v == null ? null : v; });
+  if (row.end_uf) row.end_uf = String(row.end_uf).toUpperCase().slice(0, 2);
+  row.endereco = [row.end_logradouro, row.end_numero, row.end_complemento, row.end_bairro, row.end_cidade && `${row.end_cidade}${row.end_uf ? "/" + row.end_uf : ""}`].filter(Boolean).join(", ") || null;
+  // demitido com data já passada sai das listas de equipe
+  if (f.demissao && f.demissao <= new Date().toISOString().slice(0, 10)) row.ativo = false;
+  return row;
+}
+const soDigitos = (v) => String(v || "").replace(/\D/g, "");
+function mascaraCPF(v) { const d = soDigitos(v).slice(0, 11); return d.replace(/(\d{3})(\d)/, "$1.$2").replace(/(\d{3})(\d)/, "$1.$2").replace(/(\d{3})(\d{1,2})$/, "$1-$2"); }
+function mascaraFone(v) { const d = soDigitos(v).slice(0, 11); if (d.length <= 2) return d; if (d.length <= 6) return `(${d.slice(0, 2)}) ${d.slice(2)}`; if (d.length <= 10) return `(${d.slice(0, 2)}) ${d.slice(2, 6)}-${d.slice(6)}`; return `(${d.slice(0, 2)}) ${d.slice(2, 7)}-${d.slice(7)}`; }
+function mascaraCEP(v) { const d = soDigitos(v).slice(0, 8); return d.length > 5 ? `${d.slice(0, 5)}-${d.slice(5)}` : d; }
+function cpfValido(v) {
+  const d = soDigitos(v); if (d.length !== 11 || /^(\d)\1+$/.test(d)) return false;
+  const dig = (n) => { let s = 0; for (let i = 0; i < n; i++) s += Number(d[i]) * (n + 1 - i); const r = (s * 10) % 11; return r === 10 ? 0 : r; };
+  return dig(9) === Number(d[9]) && dig(10) === Number(d[10]);
 }
 
 function registroFromRow(r) {
@@ -676,40 +786,51 @@ const AREA_DAS_ABAS = {
 
 // Layout para celular: ativado automaticamente em telas estreitas, ou à mão pelo botão do cabeçalho.
 const CSS_CELULAR = `
-html.mob body { font-size: 15px; overflow-x: hidden; }
-html.mob input, html.mob select, html.mob textarea { font-size: 16px !important; min-height: 40px; max-width: 100%; }
-html.mob button { min-height: 38px; }
-html.mob main { padding: 14px 12px 80px !important; }
-html.mob header > div { padding: 10px 12px 0 !important; }
-html.mob header h1 { font-size: 15px !important; }
-html.mob header h1 span, html.mob header img[alt="PSView"] { display: none !important; }
-html.mob header nav { overflow-x: auto; flex-wrap: nowrap !important; -webkit-overflow-scrolling: touch; scrollbar-width: none; }
-html.mob header nav button { white-space: nowrap; padding: 9px 12px !important; flex: 0 0 auto; }
-html.mob [style*="display: flex"] { flex-wrap: wrap; }
-html.mob [style*="grid-template-columns"]:not([style*="auto-fit"]):not([style*="auto-fill"]) { grid-template-columns: 1fr !important; }
-html.mob [style*="min-width"]:not(table) { min-width: 0 !important; }
-html.mob [style*="flex: 1"] { flex: 1 1 100% !important; }
-html.mob form[style*="width: 340px"] { width: 92vw !important; padding: 22px !important; }
-html.mob [style*="padding: 22px"] { padding: 14px !important; }
-html.mob h2, html.mob h3 { word-break: break-word; }
-html.mob table { font-size: 12.5px; }
-html.mob td, html.mob th { padding-left: 8px !important; padding-right: 8px !important; }
-html.mob table.tab-cartoes, html.mob table.tab-cartoes tbody, html.mob table.tab-cartoes tfoot { display: block; min-width: 0 !important; }
-html.mob table.tab-cartoes thead { display: none; }
-html.mob table.tab-cartoes tr { display: block; padding: 10px 12px; border-top: 1px solid #E3E6EC; }
-html.mob table.tab-cartoes td { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 3px 0 !important; border: 0 !important; text-align: right !important; }
-html.mob table.tab-cartoes td::before { content: attr(data-label); color: #6B7280; font-size: 11px; text-transform: uppercase; text-align: left; flex: 0 0 auto; }
-html.mob table.tab-cartoes td[data-label=""]::before { content: none; }
-html.mob table.tab-cartoes td[data-label=""] { justify-content: flex-end; flex-wrap: wrap; padding-top: 8px !important; }
-html.mob table.tab-cartoes td[colspan] { display: block; }
-html.mob table.tab-cartoes td[colspan]:empty { display: none; }
+html.mob body:not(.psv-mp) { font-size: 15px; overflow-x: hidden; }
+html.mob body:not(.psv-mp) input, html.mob body:not(.psv-mp) select, html.mob body:not(.psv-mp) textarea { font-size: 16px !important; min-height: 40px; max-width: 100%; }
+html.mob body:not(.psv-mp) button { min-height: 38px; }
+html.mob body:not(.psv-mp) main { padding: 14px 12px 80px !important; }
+html.mob body:not(.psv-mp) header > div { padding: 10px 12px 0 !important; }
+html.mob body:not(.psv-mp) header h1 { font-size: 15px !important; }
+html.mob body:not(.psv-mp) header h1 span, html.mob body:not(.psv-mp) header img[alt="PSView"] { display: none !important; }
+html.mob body:not(.psv-mp) header nav { overflow-x: auto; flex-wrap: nowrap !important; -webkit-overflow-scrolling: touch; scrollbar-width: none; }
+html.mob body:not(.psv-mp) header nav button { white-space: nowrap; padding: 9px 12px !important; flex: 0 0 auto; }
+html.mob body:not(.psv-mp) [style*="display: flex"] { flex-wrap: wrap; }
+html.mob body:not(.psv-mp) [style*="grid-template-columns"]:not([style*="auto-fit"]):not([style*="auto-fill"]) { grid-template-columns: 1fr !important; }
+html.mob body:not(.psv-mp) [style*="min-width"]:not(table) { min-width: 0 !important; }
+html.mob body:not(.psv-mp) [style*="flex: 1"] { flex: 1 1 100% !important; }
+html.mob body:not(.psv-mp) form[style*="width: 340px"] { width: 92vw !important; padding: 22px !important; }
+html.mob body:not(.psv-mp) [style*="padding: 22px"] { padding: 14px !important; }
+html.mob body:not(.psv-mp) h2, html.mob body:not(.psv-mp) h3 { word-break: break-word; }
+html.mob body:not(.psv-mp) table { font-size: 12.5px; }
+html.mob body:not(.psv-mp) td, html.mob body:not(.psv-mp) th { padding-left: 8px !important; padding-right: 8px !important; }
+html.mob body:not(.psv-mp) table.tab-cartoes, html.mob body:not(.psv-mp) table.tab-cartoes tbody, html.mob body:not(.psv-mp) table.tab-cartoes tfoot { display: block; min-width: 0 !important; }
+html.mob body:not(.psv-mp) table.tab-cartoes thead { display: none; }
+html.mob body:not(.psv-mp) table.tab-cartoes tr { display: block; padding: 10px 12px; border-top: 1px solid #E3E6EC; }
+html.mob body:not(.psv-mp) table.tab-cartoes td { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 3px 0 !important; border: 0 !important; text-align: right !important; }
+html.mob body:not(.psv-mp) table.tab-cartoes td::before { content: attr(data-label); color: #6B7280; font-size: 11px; text-transform: uppercase; text-align: left; flex: 0 0 auto; }
+html.mob body:not(.psv-mp) table.tab-cartoes td[data-label=""]::before { content: none; }
+html.mob body:not(.psv-mp) table.tab-cartoes td[data-label=""] { justify-content: flex-end; flex-wrap: wrap; padding-top: 8px !important; }
+html.mob body:not(.psv-mp) table.tab-cartoes td[colspan] { display: block; }
+html.mob body:not(.psv-mp) table.tab-cartoes td[colspan]:empty { display: none; }
 `;
 function modoCelularAtivo(pref) {
   return pref === "cel" || (pref !== "pc" && typeof window !== "undefined" && window.innerWidth <= 820);
 }
 
 export default function App() {
-  const [session, setSession] = useState(null);
+  // celular do funcionário: o Meu ponto abre com o login guardado, mesmo sem internet
+  const [session, setSession] = useState(() => lerSessaoPontoLocal()?.session || null);
+  useEffect(() => {
+    registrarAppOffline();
+    if (!session || !lerSessaoPontoLocal()) return;
+    const s = session; // o mesmo objeto da tela: a renovação atualiza os tokens nele
+    renovarSessao(s).then((ok) => {
+      if (ok) guardarSessaoPonto(s);
+      else if (_ultimoErroRenovacao === "auth") { guardarSessaoPonto(null); setPerfil(null); setSession(null); }
+      // sem internet: segue com o login guardado; as marcações ficam na fila do celular
+    });
+  }, []); // eslint-disable-line
   const [tab, setTab] = useState(null);
   const [cargos, setCargos] = useState([]);
   const [funcionarios, setFuncionarios] = useState([]);
@@ -751,7 +872,7 @@ export default function App() {
     try { localStorage.setItem("modo_celular", novo); } catch {}
   }
 
-  const [perfil, setPerfil] = useState(null);
+  const [perfil, setPerfil] = useState(() => lerSessaoPontoLocal()?.perfil || null);
   const [areasPermitidas, setAreasPermitidas] = useState([]);
   const [carregandoAcesso, setCarregandoAcesso] = useState(false);
 
@@ -768,11 +889,12 @@ export default function App() {
       sbRequest(`usuarios_areas?select=area&user_id=eq.${session.user.id}`, session),
     ])
       .then(([p, ua]) => {
+        if (!(p && p[0]) && lerSessaoPontoLocal()) return; // sem resposta útil: mantém o perfil guardado do Meu ponto
         setPerfil((p && p[0]) || null);
         setAreasPermitidas((ua || []).map((a) => a.area));
         _acessoAtual = { admin: !!(p && p[0]?.is_admin), areas: (ua || []).map((a) => a.area) };
       })
-      .catch((e) => setErro(e.message))
+      .catch((e) => { if (!(e instanceof TypeError && lerSessaoPontoLocal())) setErro(e.message); })
       .finally(() => setCarregandoAcesso(false));
   }, [session]); // eslint-disable-line
 
@@ -810,6 +932,10 @@ export default function App() {
 
   if (!session) {
     return <LoginScreen onLogin={setSession} />;
+  }
+  // funcionário com login de ponto: só a tela Meu ponto
+  if (perfil?.tipo === "funcionario" && perfil.funcionario_id) {
+    return <MeuPontoApp session={session} perfil={perfil} onLogout={() => { setPerfil(null); setSession(null); }} />;
   }
 
   return (
@@ -849,7 +975,7 @@ export default function App() {
             {tab === "producao" && <ProducaoView session={session} setErro={setErro} />}
             {tab === "logistica" && <LogisticaView session={session} setErro={setErro} />}
             {tab === "cadastros" && podeVerAba("cadastros") && (
-              <CadastrosView session={session} setErro={setErro} />
+              <CadastrosView session={session} setErro={setErro} isAdmin={isAdmin} />
             )}
             {tab === "resultados" && podeVerAba("resultados") && (
               <ResultadosAdminView session={session} setErro={setErro} />
@@ -867,6 +993,806 @@ export default function App() {
   );
 }
 
+// =========================================================
+// MEU PONTO — marcação pelo celular, com localização (trabalho externo e viagens)
+// O funcionário entra com CPF + senha e só vê esta tela. A hora gravada é a do servidor.
+// Nada é apagado: correção é um "ajuste" com justificativa, que o RH aprova.
+// =========================================================
+const DOMINIO_LOGIN_FUNC = "funcionario.psview.app";
+const TIPOS_MARCACAO = [
+  { id: "entrada_empresa", label: "Entrada na empresa", curto: "Entrada", icone: "🏢", cor: "#2E7D5B" },
+  { id: "saida_empresa", label: "Saída da empresa", curto: "Saída", icone: "🚪", cor: "#152A4A" },
+  { id: "saida_viagem", label: "Saindo para viagem", curto: "Saída p/ viagem", icone: "🚐", cor: "#1D6FA5" },
+  { id: "chegada_local", label: "Cheguei no local", curto: "Chegada no local", icone: "📍", cor: "#2E7D5B" },
+  { id: "inicio_intervalo", label: "Saída para intervalo", curto: "Início intervalo", icone: "🍽️", cor: "#9A6B12" },
+  { id: "fim_intervalo", label: "Volta do intervalo", curto: "Fim intervalo", icone: "↩️", cor: "#9A6B12" },
+  { id: "fim_trabalho", label: "Terminei o trabalho", curto: "Fim do trabalho", icone: "✅", cor: "#7A5C99" },
+  { id: "chegada_final", label: "Cheguei (empresa ou casa)", curto: "Chegada final", icone: "🏁", cor: "#152A4A" },
+];
+// abas da tela Marcar: dia normal na empresa × evento / viagem
+const MODOS_MARCACAO = {
+  empresa: { label: "🏢 Empresa", tipos: ["entrada_empresa", "inicio_intervalo", "fim_intervalo", "saida_empresa"],
+    seguinte: { entrada_empresa: "inicio_intervalo", inicio_intervalo: "fim_intervalo", fim_intervalo: "saida_empresa", saida_empresa: "entrada_empresa" }, inicio: "entrada_empresa" },
+  evento: { label: "🚐 Evento / viagem", tipos: ["saida_viagem", "chegada_local", "inicio_intervalo", "fim_intervalo", "fim_trabalho", "chegada_final"],
+    seguinte: { saida_viagem: "chegada_local", chegada_local: "fim_trabalho", inicio_intervalo: "fim_intervalo", fim_intervalo: "fim_trabalho", fim_trabalho: "chegada_final", chegada_final: "saida_viagem" }, inicio: "saida_viagem" },
+};
+const tipoMarc = (id) => TIPOS_MARCACAO.find((t) => t.id === id) || { label: id, curto: id, icone: "•", cor: MUTED };
+const DESTINOS_MARC = { empresa: "na empresa", casa: "em casa", outro: "outro lugar" };
+// data/hora no fuso de Brasília
+const partesSP = (iso) => new Date(iso).toLocaleString("sv-SE", { timeZone: "America/Sao_Paulo" }); // "2026-12-17 08:05:09"
+const horaSP = (iso) => (iso ? partesSP(iso).slice(11, 16) : "");
+const dataSP = (iso) => (iso ? partesSP(iso).slice(0, 10) : "");
+const hojeSP = () => partesSP(new Date().toISOString()).slice(0, 10);
+const fmtDiaBR = (d) => { const [a, m, dd] = d.split("-"); const sem = ["dom", "seg", "ter", "qua", "qui", "sex", "sáb"][new Date(d + "T12:00:00").getDay()]; return `${sem} ${dd}/${m}${a !== hojeSP().slice(0, 4) ? "/" + a : ""}`; };
+// hora que vale para o ponto: ajuste → hora informada; sem sinal → hora do celular; normal → hora do servidor
+const horaEfetiva = (m) => (m.eh_ajuste ? m.horario_informado : m.offline && m.hora_dispositivo ? m.hora_dispositivo : m.registrado_em);
+// jornada que termina depois da meia-noite: marcações de fim até 5h contam no dia anterior
+const TIPOS_FIM = ["fim_intervalo", "fim_trabalho", "chegada_final", "saida_empresa"];
+function diaDaJornada(m) {
+  const iso = horaEfetiva(m); const d = dataSP(iso); const h = horaSP(iso);
+  if (h < "05:00" && TIPOS_FIM.includes(m.tipo)) { const x = new Date(d + "T12:00:00"); x.setDate(x.getDate() - 1); return x.toISOString().slice(0, 10); }
+  return d;
+}
+const linkMapa = (m) => (m.lat != null && m.lng != null ? `https://www.google.com/maps?q=${m.lat},${m.lng}` : null);
+function cpfParaEmailLogin(txt) {
+  const t = String(txt || "").trim();
+  if (t.includes("@")) return t;
+  const d = t.replace(/\D/g, "");
+  return d.length === 11 ? `${d}@${DOMINIO_LOGIN_FUNC}` : t;
+}
+function pegarLocalizacao() {
+  return new Promise((ok) => {
+    if (!navigator.geolocation) return ok({ erro: "Este aparelho não informa localização." });
+    navigator.geolocation.getCurrentPosition(
+      (p) => ok({ lat: p.coords.latitude, lng: p.coords.longitude, precisao: Math.round(p.coords.accuracy) }),
+      (e) => ok({ erro: e.code === 1 ? "Permissão de localização negada no celular." : e.code === 3 ? "O GPS demorou demais para responder." : "Não foi possível obter a localização." }),
+      { enableHighAccuracy: true, timeout: 20000, maximumAge: 30000 },
+    );
+  });
+}
+const SESSAO_PONTO_KEY = "psv_sessao_ponto";
+// guarda o login do funcionário no celular para o Meu ponto abrir mesmo sem internet
+function guardarSessaoPonto(s, perfil) {
+  try {
+    if (!s) { localStorage.removeItem(SESSAO_PONTO_KEY); return; }
+    const antigo = lerSessaoPontoLocal();
+    localStorage.setItem(SESSAO_PONTO_KEY, JSON.stringify({
+      refresh_token: s.refresh_token,
+      session: { access_token: s.access_token, refresh_token: s.refresh_token, expires_at: s.expires_at, user: s.user ? { id: s.user.id, email: s.user.email } : antigo?.session?.user },
+      perfil: perfil ? { id: perfil.id, nome: perfil.nome, tipo: perfil.tipo, funcionario_id: perfil.funcionario_id } : antigo?.perfil,
+    }));
+  } catch { /* sem storage */ }
+}
+function lerSessaoPontoLocal() {
+  try { const v = JSON.parse(localStorage.getItem(SESSAO_PONTO_KEY) || "null"); return v?.session?.user?.id && v?.perfil?.tipo === "funcionario" ? v : null; } catch { return null; }
+}
+// registra o "guardador" do app (sw.js) para abrir sem internet
+function registrarAppOffline() {
+  try { if ("serviceWorker" in navigator && window.isSecureContext) navigator.serviceWorker.register("/sw.js").catch(() => {}); } catch { /* sem suporte */ }
+}
+
+function MeuPontoApp({ session, perfil, onLogout }) {
+  const fid = perfil.funcionario_id;
+  const FILA_KEY = `psv_ponto_fila_${fid}`;
+  const [aba, setAba] = useState("marcar");
+  const [modo, setModoSt] = useState(() => { try { return localStorage.getItem("psv_ponto_modo") || "empresa"; } catch { return "empresa"; } });
+  const setModo = (m) => { setModoSt(m); try { localStorage.setItem("psv_ponto_modo", m); } catch { /* sem storage */ } };
+  const [eu, setEu] = useState(null);
+  const [agora, setAgora] = useState(new Date());
+  const [marcs, setMarcs] = useState(() => { try { return JSON.parse(localStorage.getItem(`psv_ponto_marcs_${perfil.funcionario_id}`) || "[]"); } catch { return []; } });
+  const [agenda, setAgenda] = useState(() => { try { return JSON.parse(localStorage.getItem(`psv_ponto_agenda_${perfil.funcionario_id}`) || "[]"); } catch { return []; } });
+  const [fila, setFila] = useState(() => { try { return JSON.parse(localStorage.getItem(FILA_KEY) || "[]"); } catch { return []; } });
+  const [evento, setEvento] = useState("");
+  const [eventoLivre, setEventoLivre] = useState("");
+  const [confirmar, setConfirmar] = useState(null); // tipo
+  const [destino, setDestino] = useState("casa");
+  const [obs, setObs] = useState("");
+  const [enviando, setEnviando] = useState("");
+  const [aviso, setAviso] = useState(null); // {tipo:'ok'|'erro'|'info', msg}
+  const [online, setOnline] = useState(typeof navigator === "undefined" ? true : navigator.onLine);
+
+  useEffect(() => { guardarSessaoPonto(session, perfil); }, [session]); // eslint-disable-line
+  // o layout "celular" do sistema (que empilha tudo) não vale aqui: o Meu ponto já é feito para o celular
+  useEffect(() => { document.body.classList.add("psv-mp"); return () => document.body.classList.remove("psv-mp"); }, []);
+  const MARCS_KEY = `psv_ponto_marcs_${fid}`;
+  useEffect(() => { const t = setInterval(() => setAgora(new Date()), 1000); return () => clearInterval(t); }, []);
+  const salvarFila = (f) => { setFila(f); try { localStorage.setItem(FILA_KEY, JSON.stringify(f)); } catch { /* sem storage */ } };
+
+  async function carregar() {
+    try {
+      const ini = new Date(); ini.setDate(ini.getDate() - 40);
+      const [c, m] = await Promise.all([
+        eu ? Promise.resolve([eu]) : sbRequest("rpc/meu_cadastro", session, { method: "POST", body: {} }),
+        sbRequest(`ponto_externo?select=*&funcionario_id=eq.${fid}&registrado_em=gte.${ini.toISOString()}&order=registrado_em.desc&limit=500`, session),
+      ]);
+      if (!eu && c?.[0]) setEu(c[0]);
+      setMarcs(m || []);
+      try { localStorage.setItem(MARCS_KEY, JSON.stringify((m || []).slice(0, 200))); } catch { /* cheio */ }
+      guardarSessaoPonto(session, perfil);
+      const h = hojeSP(); const d1 = new Date(h + "T12:00:00"); d1.setDate(d1.getDate() - 1); const d2 = new Date(h + "T12:00:00"); d2.setDate(d2.getDate() + 1);
+      const ag = await sbRequest("rpc/minha_agenda", session, { method: "POST", body: { p_ini: d1.toISOString().slice(0, 10), p_fim: d2.toISOString().slice(0, 10) } }).catch(() => []);
+      setAgenda(ag || []);
+      try { localStorage.setItem(`psv_ponto_agenda_${fid}`, JSON.stringify(ag || [])); } catch { /* cheio */ }
+    } catch (e) { if (!(e instanceof TypeError)) setAviso({ tipo: "erro", msg: e.message }); }
+  }
+  useEffect(() => { carregar(); }, []); // eslint-disable-line
+
+  // envia o que ficou guardado sem sinal
+  async function enviarFila() {
+    let atual; try { atual = JSON.parse(localStorage.getItem(FILA_KEY) || "[]"); } catch { atual = []; }
+    if (!atual.length || !navigator.onLine) return;
+    const resto = [];
+    for (const item of atual) {
+      try { await sbRequest("ponto_externo", session, { method: "POST", body: item }); }
+      catch (e) { if (e instanceof TypeError) resto.push(item); else setAviso({ tipo: "erro", msg: `Uma marcação guardada não foi aceita: ${e.message}` }); }
+    }
+    salvarFila(resto);
+    if (resto.length < atual.length) { setAviso({ tipo: "ok", msg: `${atual.length - resto.length} marcação(ões) guardada(s) sem sinal foram enviadas.` }); carregar(); }
+  }
+  useEffect(() => {
+    const on = () => { setOnline(true); enviarFila(); }; const off = () => setOnline(false);
+    window.addEventListener("online", on); window.addEventListener("offline", off);
+    const t = setInterval(enviarFila, 30000); enviarFila();
+    return () => { window.removeEventListener("online", on); window.removeEventListener("offline", off); clearInterval(t); };
+  }, []); // eslint-disable-line
+
+  const ultima = [...fila.map((f) => ({ ...f, registrado_em: f.hora_dispositivo, pendenteEnvio: true })), ...marcs]
+    .filter((m) => !m.eh_ajuste).sort((a, b) => String(horaEfetiva(b)).localeCompare(String(horaEfetiva(a))))[0];
+  const cfgModo = MODOS_MARCACAO[modo] || MODOS_MARCACAO.empresa;
+  const recente = ultima && Date.now() - new Date(horaEfetiva(ultima)).getTime() < 16 * 3600000;
+  const sugerido = recente && cfgModo.seguinte[ultima.tipo] ? cfgModo.seguinte[ultima.tipo] : cfgModo.inicio;
+
+  const opcoesEvento = agenda.map((t) => ({ v: t.id, label: `${fmtDiaBR(t.data)} · ${t.descricao}${t.hora && t.hora !== "00:00" ? " · " + t.hora : ""}`, t }));
+
+  async function registrar(tipo) {
+    setConfirmar(null); setAviso(null);
+    // evita marcação repetida por toque duplo
+    const igual = [...fila.map((f) => ({ tipo: f.tipo, quando: f.hora_dispositivo })), ...marcs.filter((m) => !m.eh_ajuste).map((m) => ({ tipo: m.tipo, quando: m.registrado_em }))]
+      .find((m) => m.tipo === tipo && Date.now() - new Date(m.quando).getTime() < 5 * 60000);
+    if (igual && !window.confirm(`Você já marcou "${tipoMarc(tipo).label}" às ${horaSP(igual.quando)}. Marcar de novo?`)) return;
+    setEnviando("Pegando a sua localização...");
+    const loc = await pegarLocalizacao();
+    let motivo = null;
+    if (loc.erro) {
+      const seguir = window.confirm(`${loc.erro}\n\nRegistrar mesmo assim, sem localização?\n(O RH vai ver que a marcação ficou sem local.)`);
+      if (!seguir) { setEnviando(""); setAviso({ tipo: "info", msg: "Marcação cancelada. Libere a localização do navegador nas configurações do celular e tente de novo." }); return; }
+      motivo = loc.erro;
+    }
+    const ev = modo === "evento" ? opcoesEvento.find((o) => o.v === evento) : null;
+    const corpo = {
+      funcionario_id: fid, tipo, modo,
+      lat: loc.lat ?? null, lng: loc.lng ?? null, precisao_m: loc.precisao ?? null, sem_localizacao_motivo: motivo,
+      destino: tipo === "chegada_final" ? destino : null,
+      tarefa_id: ev ? ev.v : null, orcamento_id: ev?.t?.orcamento_id || null,
+      evento_desc: ev ? ev.t.descricao : (modo === "evento" && evento === "outro" ? eventoLivre.trim() || null : null),
+      obs: obs.trim() || null,
+    };
+    setEnviando("Enviando...");
+    try {
+      if (!navigator.onLine) throw new TypeError("sem rede");
+      await sbRequest("ponto_externo", session, { method: "POST", body: corpo });
+      setAviso({ tipo: "ok", msg: `✔ ${tipoMarc(tipo).label} registrado às ${horaSP(new Date().toISOString())}.` });
+      setObs("");
+      carregar();
+    } catch (e) {
+      if (e instanceof TypeError) {
+        salvarFila([...fila, { ...corpo, offline: true, hora_dispositivo: new Date().toISOString() }]);
+        setAviso({ tipo: "info", msg: `Sem sinal agora. A marcação ficou guardada no celular com a hora ${horaSP(new Date().toISOString())} e será enviada sozinha quando o sinal voltar (se fechar o app, ela é enviada na próxima vez que abrir com internet).` });
+      } else setAviso({ tipo: "erro", msg: e.message });
+    } finally { setEnviando(""); }
+  }
+
+  async function sair() { guardarSessaoPonto(null); onLogout(); }
+
+  const hoje = hojeSP();
+  const deHoje = [...fila.map((f) => ({ ...f, id: "fila-" + f.hora_dispositivo, registrado_em: f.hora_dispositivo, pendenteEnvio: true })), ...marcs]
+    .filter((m) => diaDaJornada(m) === hoje).sort((a, b) => String(horaEfetiva(a)).localeCompare(String(horaEfetiva(b))));
+  const nome = (eu?.nome || perfil.nome || "").split(" ")[0];
+  const corAviso = { ok: ["#E8F3EC", OK], erro: ["#FDECEC", DANGER], info: ["#FFF6DD", "#7A5200"] };
+
+  return (
+    <div style={{ minHeight: "100vh", background: BG, fontFamily: FONT_BODY, color: TEXT }}>
+      <div style={{ background: NAVY, color: "#fff", padding: "12px 16px", display: "flex", alignItems: "center", gap: 10, position: "sticky", top: 0, zIndex: 5 }}>
+        <img src={LOGO_PROSIGN} alt="Prosign" style={{ height: 30, background: "#fff", borderRadius: 6, padding: "2px 6px" }} />
+        <div style={{ flex: 1, minWidth: 0 }}>
+          <div style={{ fontWeight: 700, fontSize: 16 }}>Meu ponto</div>
+          <div style={{ fontSize: 12, opacity: 0.8, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{eu?.nome || perfil.nome || ""}</div>
+        </div>
+        <button onClick={sair} style={{ background: "transparent", border: "1px solid rgba(255,255,255,.5)", color: "#fff", borderRadius: 8, padding: "6px 10px", fontSize: 13 }}>Sair</button>
+      </div>
+      <div style={{ display: "flex", background: "#fff", borderBottom: `1px solid ${BORDER}` }}>
+        {[["marcar", "Marcar"], ["agenda", "Agenda"], ["mes", "Meu mês"], ["ajuste", "Esqueci"], ["senha", "Senha"]].map(([id, rot]) => (
+          <button key={id} onClick={() => { setAba(id); setAviso(null); }} style={{ flex: 1, padding: "12px 2px", border: "none", background: "transparent", fontSize: 13, fontWeight: 700, color: aba === id ? NAVY : MUTED, borderBottom: `3px solid ${aba === id ? GOLD : "transparent"}` }}>{rot}</button>
+        ))}
+      </div>
+      <div style={{ maxWidth: 520, margin: "0 auto", padding: 16 }}>
+        {!online && <div style={{ background: "#FFF6DD", color: "#7A5200", padding: 10, borderRadius: 8, fontSize: 13, marginBottom: 10 }}>📵 Sem internet. Você pode marcar: fica guardado no celular e é enviado quando o sinal voltar.</div>}
+        {fila.length > 0 && <div style={{ background: "#FFF6DD", color: "#7A5200", padding: 10, borderRadius: 8, fontSize: 13, marginBottom: 10, display: "flex", justifyContent: "space-between", gap: 8, alignItems: "center" }}><span>⏳ {fila.length} marcação(ões) aguardando sinal para enviar.</span><button onClick={enviarFila} style={{ ...btnGhostSmall }}>Enviar agora</button></div>}
+        {aviso && <div style={{ background: corAviso[aviso.tipo][0], color: corAviso[aviso.tipo][1], padding: 12, borderRadius: 8, fontSize: 14, marginBottom: 12, fontWeight: 600 }}>{aviso.msg}</div>}
+
+        {aba === "marcar" && (<>
+          <div style={{ textAlign: "center", margin: "6px 0 14px" }}>
+            <div style={{ fontSize: 13, color: MUTED }}>Olá, {nome || "colaborador"} · {fmtDiaBR(hoje)}</div>
+            <div style={{ fontSize: 46, fontWeight: 800, color: NAVY, fontFamily: FONT_MONO, letterSpacing: 1 }}>{agora.toLocaleTimeString("pt-BR", { timeZone: "America/Sao_Paulo" })}</div>
+            <div style={{ fontSize: 12, color: MUTED }}>A hora que vale é a do sistema, registrada no momento do envio.</div>
+          </div>
+          <div style={{ display: "flex", background: "#E9ECF1", borderRadius: 10, padding: 4, marginBottom: 12 }}>
+            {Object.entries(MODOS_MARCACAO).map(([id, m]) => (
+              <button key={id} onClick={() => setModo(id)} style={{ flex: 1, padding: "10px 6px", borderRadius: 8, border: "none", background: modo === id ? "#fff" : "transparent", color: modo === id ? NAVY : MUTED, fontWeight: 800, fontSize: 14, boxShadow: modo === id ? "0 1px 3px rgba(0,0,0,.15)" : "none" }}>{m.label}</button>
+            ))}
+          </div>
+          {modo === "evento" && <Card style={{ marginBottom: 12, padding: 12 }}>
+            <div style={{ fontSize: 12, fontWeight: 700, color: MUTED, marginBottom: 6 }}>EVENTO / SERVIÇO (opcional)</div>
+            <select value={evento} onChange={(e) => setEvento(e.target.value)} style={{ ...inputStyle, width: "100%", fontSize: 15 }}>
+              <option value="">— escolha o evento —</option>
+              {opcoesEvento.map((o) => <option key={o.v} value={o.v}>{o.label}</option>)}
+              <option value="outro">Outro (digitar)</option>
+            </select>
+            {evento === "outro" && <input value={eventoLivre} onChange={(e) => setEventoLivre(e.target.value)} placeholder="Onde / qual serviço" style={{ ...inputStyle, width: "100%", marginTop: 8, boxSizing: "border-box", fontSize: 15 }} />}
+          </Card>}
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+            {cfgModo.tipos.map(tipoMarc).map((t) => {
+              const sug = t.id === sugerido;
+              return (
+                <button key={t.id} disabled={!!enviando} onClick={() => { setConfirmar(t.id); setDestino("casa"); }}
+                  style={{ padding: "18px 8px", borderRadius: 12, border: `2px solid ${sug ? t.cor : BORDER}`, background: sug ? t.cor : "#fff", color: sug ? "#fff" : t.cor, fontSize: 15, fontWeight: 800, minHeight: 92, boxShadow: sug ? "0 3px 10px rgba(0,0,0,.15)" : "none", opacity: enviando ? 0.6 : 1 }}>
+                  <div style={{ fontSize: 26 }}>{t.icone}</div>{t.label}
+                </button>
+              );
+            })}
+          </div>
+          {enviando && <div style={{ textAlign: "center", marginTop: 12, color: NAVY, fontWeight: 700 }}>{enviando}</div>}
+          {ultima && <div style={{ fontSize: 12, color: MUTED, marginTop: 10, textAlign: "center" }}>Última: {tipoMarc(ultima.tipo).label} · {fmtDiaBR(dataSP(horaEfetiva(ultima)))} às {horaSP(horaEfetiva(ultima))}</div>}
+
+          <Card style={{ marginTop: 16, padding: 12 }}>
+            <div style={{ fontWeight: 700, color: NAVY, marginBottom: 6 }}>Hoje</div>
+            <ResumoHorasDia lista={deHoje} aoVivo />
+            {deHoje.length === 0 && <div style={{ fontSize: 13, color: MUTED }}>Nenhuma marcação ainda.</div>}
+            {deHoje.map((m) => <LinhaMarcacao key={m.id} m={m} />)}
+          </Card>
+        </>)}
+
+        {aba === "agenda" && <MinhaAgendaSemana session={session} />}
+        {aba === "mes" && <MeuMesPonto session={session} fid={fid} marcs={marcs} />}
+        {aba === "ajuste" && <AjustePonto session={session} fid={fid} opcoesEvento={opcoesEvento} onFeito={(msg) => { setAviso({ tipo: "ok", msg }); setAba("marcar"); carregar(); }} />}
+        {aba === "senha" && <TrocarSenhaPonto session={session} />}
+      </div>
+
+      {confirmar && (
+        <div style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,.45)", display: "flex", alignItems: "flex-end", justifyContent: "center", zIndex: 20 }} onClick={() => setConfirmar(null)}>
+          <div onClick={(e) => e.stopPropagation()} style={{ background: "#fff", width: "100%", maxWidth: 520, borderRadius: "16px 16px 0 0", padding: 18 }}>
+            <div style={{ fontSize: 13, color: MUTED }}>Confirmar marcação</div>
+            <div style={{ fontSize: 22, fontWeight: 800, color: tipoMarc(confirmar).cor, margin: "4px 0 12px" }}>{tipoMarc(confirmar).icone} {tipoMarc(confirmar).label}</div>
+            {confirmar === "chegada_final" && (
+              <div style={{ marginBottom: 12 }}>
+                <div style={{ fontSize: 13, fontWeight: 700, marginBottom: 6 }}>Onde você chegou?</div>
+                <div style={{ display: "flex", gap: 8 }}>
+                  {Object.entries({ empresa: "Empresa", casa: "Casa", outro: "Outro" }).map(([k, r]) => (
+                    <button key={k} onClick={() => setDestino(k)} style={{ flex: 1, padding: 12, borderRadius: 10, border: `2px solid ${destino === k ? NAVY : BORDER}`, background: destino === k ? NAVY : "#fff", color: destino === k ? "#fff" : TEXT, fontWeight: 700, fontSize: 15 }}>{r}</button>
+                  ))}
+                </div>
+              </div>
+            )}
+            <textarea value={obs} onChange={(e) => setObs(e.target.value)} placeholder="Observação (opcional)" style={{ ...inputStyle, width: "100%", minHeight: 56, boxSizing: "border-box", fontSize: 15 }} />
+            <div style={{ fontSize: 12, color: MUTED, margin: "8px 0 12px" }}>A localização do celular é registrada só neste momento.</div>
+            <div style={{ display: "flex", gap: 10 }}>
+              <button onClick={() => setConfirmar(null)} style={{ flex: 1, padding: 14, borderRadius: 10, border: `1px solid ${BORDER}`, background: "#fff", fontSize: 16, fontWeight: 700 }}>Cancelar</button>
+              <button onClick={() => registrar(confirmar)} style={{ flex: 2, padding: 14, borderRadius: 10, border: "none", background: tipoMarc(confirmar).cor, color: "#fff", fontSize: 16, fontWeight: 800 }}>Registrar agora</button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+// Agenda da semana do funcionário: atividades em que está escalado, folgas e férias
+function MinhaAgendaSemana({ session }) {
+  const segundaDe = (d) => { const x = new Date(d + "T12:00:00"); const wd = (x.getDay() + 6) % 7; x.setDate(x.getDate() - wd); return x.toISOString().slice(0, 10); };
+  const [ini, setIni] = useState(() => segundaDe(hojeSP()));
+  const [itens, setItens] = useState(null);
+  const [erro, setErro] = useState("");
+  const somar = (d, n) => { const x = new Date(d + "T12:00:00"); x.setDate(x.getDate() + n); return x.toISOString().slice(0, 10); };
+  const fim = somar(ini, 6);
+  useEffect(() => {
+    setItens(null); setErro("");
+    const chave = `psv_ponto_semana_${ini}`;
+    sbRequest("rpc/minha_semana", session, { method: "POST", body: { p_ini: ini, p_fim: fim } })
+      .then((r) => { setItens(r || []); try { localStorage.setItem(chave, JSON.stringify(r || [])); } catch { /* cheio */ } })
+      .catch((e) => {
+        let guardado = null; try { guardado = JSON.parse(localStorage.getItem(chave) || "null"); } catch { /* nada */ }
+        setItens(guardado || []);
+        setErro(e instanceof TypeError ? (guardado ? "Sem internet: mostrando a agenda da última vez que você abriu." : "Sem internet para carregar a agenda.") : e.message);
+      });
+  }, [ini]); // eslint-disable-line
+  const dias = Array.from({ length: 7 }, (_, i) => somar(ini, i));
+  const hoje = hojeSP();
+  const br = (d) => d.split("-").reverse().slice(0, 2).join("/");
+  return (
+    <div>
+      <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 12 }}>
+        <button onClick={() => setIni(somar(ini, -7))} style={{ ...btnGhostSmall, padding: "8px 12px", fontSize: 16 }}>‹</button>
+        <div style={{ flex: 1, textAlign: "center", fontWeight: 800, color: NAVY }}>{br(ini)} a {br(fim)}</div>
+        <button onClick={() => setIni(somar(ini, 7))} style={{ ...btnGhostSmall, padding: "8px 12px", fontSize: 16 }}>›</button>
+      </div>
+      {segundaDe(hoje) !== ini && <div style={{ textAlign: "center", marginBottom: 10 }}><button onClick={() => setIni(segundaDe(hoje))} style={btnGhostSmall}>Voltar para esta semana</button></div>}
+      {erro && <div style={{ color: DANGER, fontSize: 13, marginBottom: 8 }}>{erro}</div>}
+      {itens === null ? <div style={{ color: MUTED, fontSize: 13 }}>Carregando...</div> : dias.map((d) => {
+        const doDia = itens.filter((x) => x.data === d);
+        const fol = doDia.find((x) => x.item === "folga" || x.item === "ferias");
+        const ativ = doDia.filter((x) => x.item === "atividade");
+        const ehHoje = d === hoje;
+        const fundo = fol ? (fol.item === "ferias" ? "#FDECEC" : "#E8F3EC") : "#fff";
+        return (
+          <div key={d} style={{ background: fundo, border: `${ehHoje ? 2 : 1}px solid ${ehHoje ? GOLD : BORDER}`, borderRadius: 10, padding: 12, marginBottom: 8 }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline" }}>
+              <div style={{ fontWeight: 800, color: NAVY, fontSize: 15 }}>{fmtDiaBR(d)}{ehHoje ? " · hoje" : ""}</div>
+              {fol && <span style={{ fontWeight: 800, fontSize: 13, color: fol.item === "ferias" ? DANGER : OK }}>{fol.item === "ferias" ? "FÉRIAS" : "FOLGA"}</span>}
+            </div>
+            {!fol && ativ.length === 0 && <div style={{ fontSize: 13, color: MUTED, marginTop: 4 }}>Sem evento na agenda</div>}
+            {fol?.obs && <div style={{ fontSize: 12, color: MUTED, marginTop: 4 }}>{fol.obs}</div>}
+            {ativ.map((a, i) => {
+              const t = tipoTarefa(a.tipo);
+              return (
+                <div key={i} style={{ marginTop: 8, paddingTop: 8, borderTop: i ? `1px dashed ${BORDER}` : "none" }}>
+                  <div style={{ fontSize: 12, fontWeight: 800, color: t.cor }}>{t.label.toUpperCase()}{a.hora && a.hora !== "00:00" ? ` · ${a.hora}` : ""}</div>
+                  <div style={{ fontSize: 15, fontWeight: 700, marginTop: 2 }}>{a.descricao}</div>
+                  {a.obs && <div style={{ fontSize: 13, background: "#FFF6CC", padding: "3px 6px", borderRadius: 4, marginTop: 4 }}>📝 {a.obs}</div>}
+                  {(a.colegas?.length > 0 || a.freelas > 0) && <div style={{ fontSize: 12, color: MUTED, marginTop: 4 }}>Com: {(a.colegas || []).join(", ")}{a.freelas > 0 ? `${a.colegas?.length ? " + " : ""}${a.freelas} freela(s)` : ""}</div>}
+                  {a.veiculo && <div style={{ fontSize: 12, color: MUTED, marginTop: 2 }}>Veículo: {a.veiculo}</div>}
+                </div>
+              );
+            })}
+          </div>
+        );
+      })}
+      <div style={{ fontSize: 11, color: MUTED, marginTop: 4 }}>A agenda é a da Logística e pode mudar. Em caso de dúvida, fale com o coordenador.</div>
+    </div>
+  );
+}
+
+// horas trabalhadas no dia a partir das marcações (sem as recusadas): da primeira à última, menos os intervalos
+const TIPOS_INICIO_MARC = ["entrada_empresa", "saida_viagem", "chegada_local"];
+function horasDoDia(lista, aoVivo) {
+  const ms = lista.filter((m) => m.status !== "recusado").map((m) => ({ tipo: m.tipo, t: new Date(horaEfetiva(m)).getTime() })).sort((a, b) => a.t - b.t);
+  const ini = ms.find((m) => TIPOS_INICIO_MARC.includes(m.tipo));
+  if (!ini) return null;
+  const fins = ms.filter((m) => ["saida_empresa", "chegada_final", "fim_trabalho"].includes(m.tipo) && m.t > ini.t);
+  const fechado = fins.length > 0 && (ms[ms.length - 1].t === fins[fins.length - 1].t);
+  const fim = fechado ? fins[fins.length - 1].t : aoVivo ? Date.now() : (fins.length ? fins[fins.length - 1].t : ms[ms.length - 1].t);
+  let intervalo = 0; let abre = null;
+  ms.forEach((m) => { if (m.tipo === "inicio_intervalo") abre = m.t; if (m.tipo === "fim_intervalo" && abre != null) { intervalo += m.t - abre; abre = null; } });
+  if (abre != null && !fechado) intervalo += (aoVivo ? Date.now() : fim) - abre;
+  const total = Math.max(0, Math.round((fim - ini.t - intervalo) / 60000));
+  return { total, intervalo: Math.round(intervalo / 60000), emAndamento: !fechado && !!aoVivo };
+}
+function ResumoHorasDia({ lista, aoVivo }) {
+  const h = horasDoDia(lista, aoVivo);
+  if (!h) return null;
+  const dif = h.total - JORNADA_5X2_MIN;
+  return (
+    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", background: "#F4F6FA", borderRadius: 8, padding: "8px 10px", margin: "6px 0" }}>
+      <span style={{ fontSize: 13, color: MUTED }}>⏱ {h.emAndamento ? "Trabalhado até agora" : "Trabalhado no dia"}{h.intervalo ? ` · intervalo ${minHHMM(h.intervalo)}` : ""}</span>
+      <span style={{ fontFamily: FONT_MONO, fontWeight: 800, fontSize: 18, color: NAVY }}>{minHHMM(h.total)}
+        {!h.emAndamento && dif !== 0 && <span style={{ fontSize: 12, marginLeft: 6, color: dif > 0 ? OK : DANGER }}>{dif > 0 ? "+" : "−"}{minHHMM(Math.abs(dif))}</span>}
+      </span>
+    </div>
+  );
+}
+
+function LinhaMarcacao({ m, rh, onAprovar, onRecusar }) {
+  const t = tipoMarc(m.tipo); const mapa = linkMapa(m);
+  const st = m.pendenteEnvio ? ["aguardando sinal", "#7A5200", "#FFF6DD"] : m.status === "aprovado" ? ["aprovado", OK, "#E8F3EC"] : m.status === "recusado" ? ["recusado", DANGER, "#FDECEC"] : ["pendente", "#7A5200", "#FFF6DD"];
+  return (
+    <div style={{ display: "flex", gap: 10, padding: "8px 0", borderTop: `1px solid ${BORDER}`, alignItems: "flex-start" }}>
+      <div style={{ fontFamily: FONT_MONO, fontWeight: 800, fontSize: 16, color: NAVY, minWidth: 48 }}>{horaSP(horaEfetiva(m))}</div>
+      <div style={{ flex: 1, minWidth: 0 }}>
+        <div style={{ fontWeight: 700, color: t.cor, fontSize: 14 }}>{t.icone} {t.label}{m.destino ? ` · ${DESTINOS_MARC[m.destino]}` : ""}</div>
+        <div style={{ fontSize: 12, color: MUTED, lineHeight: 1.4 }}>
+          {m.evento_desc && <div>{m.evento_desc}</div>}
+          {m.eh_ajuste && <div style={{ color: "#7A5200" }}>Ajuste: {m.justificativa} <span style={{ opacity: 0.8 }}>(pedido em {dataSP(m.registrado_em).split("-").reverse().join("/")} {horaSP(m.registrado_em)})</span></div>}
+          {m.offline && !m.eh_ajuste && <div style={{ color: "#7A5200" }}>Feita sem sinal · enviada às {horaSP(m.registrado_em)}</div>}
+          {m.obs && <div>Obs.: {m.obs}</div>}
+          {rh && (mapa ? <a href={mapa} target="_blank" rel="noreferrer" style={{ color: NAVY }}>📍 ver no mapa{m.precisao_m ? ` (±${Math.round(m.precisao_m)} m)` : ""}</a> : !m.eh_ajuste && <span style={{ color: DANGER }}>Sem localização{m.sem_localizacao_motivo ? `: ${m.sem_localizacao_motivo}` : ""}</span>)}
+          {m.status === "recusado" && m.motivo_recusa && <div style={{ color: DANGER }}>Motivo: {m.motivo_recusa}</div>}
+          {rh && m.lancado_em && <div style={{ color: OK }}>Lançado no ponto em {dataSP(m.lancado_em).split("-").reverse().join("/")}</div>}
+        </div>
+      </div>
+      <div style={{ display: "flex", flexDirection: "column", alignItems: "flex-end", gap: 4 }}>
+        <span style={{ fontSize: 11, fontWeight: 700, color: st[1], background: st[2], padding: "2px 8px", borderRadius: 10, whiteSpace: "nowrap" }}>{st[0]}</span>
+        {rh && m.status === "pendente" && (
+          <div style={{ display: "flex", gap: 4 }}>
+            <button onClick={() => onAprovar(m)} title="Aprovar" style={{ ...btnGhostSmall, color: OK, padding: "3px 8px" }}>✓</button>
+            <button onClick={() => onRecusar(m)} title="Recusar" style={{ ...btnGhostSmall, color: DANGER, padding: "3px 8px" }}>✕</button>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function MeuMesPonto({ session, fid, marcs }) {
+  const [mes, setMes] = useState(hojeSP().slice(0, 7));
+  const [espelho, setEspelho] = useState([]);
+  const [ciencia, setCiencia] = useState(null);
+  const [div, setDiv] = useState("");
+  const [msg, setMsg] = useState("");
+  const ini = `${mes}-01`; const fimD = new Date(Number(mes.slice(0, 4)), Number(mes.slice(5, 7)), 0).getDate(); const fim = `${mes}-${String(fimD).padStart(2, "0")}`;
+  useEffect(() => {
+    sbRequest("rpc/meu_espelho", session, { method: "POST", body: { p_ini: ini, p_fim: fim } }).then((r) => setEspelho(r || [])).catch(() => setEspelho([]));
+    sbRequest(`ponto_ciencia?select=*&funcionario_id=eq.${fid}&mes=eq.${ini}`, session).then((r) => setCiencia(r?.[0] || null)).catch(() => {});
+  }, [mes]); // eslint-disable-line
+  const doMes = marcs.filter((m) => diaDaJornada(m).slice(0, 7) === mes);
+  const dias = [...new Set([...doMes.map(diaDaJornada), ...espelho.map((r) => r.data)])].sort().reverse();
+  const mesFechado = mes < hojeSP().slice(0, 7);
+  async function darCiencia() {
+    try {
+      const [r] = await sbRequest("ponto_ciencia", session, { method: "POST", body: { funcionario_id: fid, mes: ini, divergencia: div.trim() || null } });
+      setCiencia(r); setMsg("Ciência registrada. Obrigado!");
+    } catch (e) { setMsg(e.message); }
+  }
+  const meses = []; for (let i = 0; i < 6; i++) { const d = new Date(); d.setDate(1); d.setMonth(d.getMonth() - i); meses.push(d.toISOString().slice(0, 7)); }
+  return (
+    <div>
+      <select value={mes} onChange={(e) => setMes(e.target.value)} style={{ ...inputStyle, width: "100%", fontSize: 15, marginBottom: 12 }}>
+        {meses.map((m) => <option key={m} value={m}>{NOMES_MESES_EXTENSO[Number(m.slice(5, 7)) - 1]} de {m.slice(0, 4)}</option>)}
+      </select>
+      <MeuBancoHoras session={session} mes={mes} espelho={espelho} />
+      {dias.length === 0 && <div style={{ color: MUTED, fontSize: 13 }}>Nada registrado neste mês.</div>}
+      {dias.map((d) => {
+        const r = espelho.find((x) => x.data === d);
+        const ms = doMes.filter((m) => diaDaJornada(m) === d).sort((a, b) => String(horaEfetiva(a)).localeCompare(String(horaEfetiva(b))));
+        return (
+          <Card key={d} style={{ marginBottom: 10, padding: 12 }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline" }}>
+              <div style={{ fontWeight: 800, color: NAVY }}>{fmtDiaBR(d)}</div>
+              {r && <div style={{ fontSize: 13, fontFamily: FONT_MONO }}>Ponto: {(r.hora_entrada || "").slice(0, 5)}–{(r.hora_saida || "").slice(0, 5)}{r.hora_entrada_2 ? ` · ${(r.hora_entrada_2 || "").slice(0, 5)}–${(r.hora_saida_2 || "").slice(0, 5)}` : ""}</div>}
+            </div>
+            <ResumoHorasDia lista={ms} aoVivo={d === hojeSP()} />
+            {ms.map((m) => <LinhaMarcacao key={m.id} m={m} />)}
+          </Card>
+        );
+      })}
+      {mesFechado && dias.length > 0 && (
+        <Card style={{ padding: 12, marginTop: 6 }}>
+          <div style={{ fontWeight: 700, color: NAVY, marginBottom: 6 }}>Ciência do mês</div>
+          {ciencia ? <div style={{ fontSize: 13, color: OK }}>Você deu ciência em {dataSP(ciencia.ciente_em).split("-").reverse().join("/")}.{ciencia.divergencia ? ` Divergência informada: ${ciencia.divergencia}` : ""}</div> : (<>
+            <div style={{ fontSize: 13, color: MUTED, marginBottom: 6 }}>Confira as marcações acima. Se algo estiver errado, escreva abaixo antes de confirmar.</div>
+            <textarea value={div} onChange={(e) => setDiv(e.target.value)} placeholder="Divergência (opcional)" style={{ ...inputStyle, width: "100%", minHeight: 50, boxSizing: "border-box" }} />
+            <button onClick={darCiencia} style={{ ...btnPrimary, width: "100%", justifyContent: "center", marginTop: 8 }}>Conferi e estou ciente</button>
+          </>)}
+          {msg && <div style={{ fontSize: 13, marginTop: 6 }}>{msg}</div>}
+        </Card>
+      )}
+    </div>
+  );
+}
+
+// Banco de horas e horas a mais/a menos do funcionário (mesmas regras do RH › Banco de horas)
+function MeuBancoHoras({ session, mes, espelho }) {
+  const [movs, setMovs] = useState([]);
+  const [lanc, setLanc] = useState(null);
+  const ini = `${mes}-01`; const fimD = new Date(Number(mes.slice(0, 4)), Number(mes.slice(5, 7)), 0).getDate(); const fim = `${mes}-${String(fimD).padStart(2, "0")}`;
+  useEffect(() => {
+    sbRequest("rpc/meus_movs_banco", session, { method: "POST", body: { p_ini: ini, p_fim: fim } }).then((r) => setMovs(r || [])).catch(() => setMovs([]));
+    sbRequest("rpc/meu_lancamento_mes", session, { method: "POST", body: { p_mes: mes } }).then((r) => setLanc(r?.[0] || null)).catch(() => setLanc(null));
+  }, [mes]); // eslint-disable-line
+  const regs = (espelho || []).map(registroFromRow).filter((r) => r.data.slice(0, 7) === mes);
+  if (!regs.some((r) => regime5x2(r.data)) && !movs.length) return null;
+  const excluir = new Set([...(lanc?.faltas_datas || []), ...(lanc?.folgas_datas || [])]);
+  const atrasos = lanc?.atrasos_manual ? Number(lanc.faltas_horas || 0) : calcularAtrasosMes(regs, excluir).horas;
+  const b = resumoBancoMes(regs, movs, atrasos);
+  const dias = regs.filter((r) => regime5x2(r.data) && r.entrada && !r.feriado).map((r) => {
+    const trab = minutosTrabalhados5x2(r).length; const dif = trab - JORNADA_5X2_MIN;
+    const fds = [0, 6].includes(new Date(r.data + "T12:00:00").getDay());
+    const vai = dif > 0 ? "hora extra" : dif < 0 ? (fds ? "banco de horas" : "atraso / saída antecipada") : "";
+    return { r, trab, dif, vai };
+  }).sort((a, c) => c.r.data.localeCompare(a.r.data));
+  const cor = (m) => (m > 0 ? OK : m < 0 ? DANGER : MUTED);
+  const linha = (rot, m, destaque) => (
+    <div style={{ display: "flex", justifyContent: "space-between", padding: "4px 0", fontSize: destaque ? 16 : 14, fontWeight: destaque ? 800 : 500, borderTop: destaque ? `1px solid ${BORDER}` : "none", marginTop: destaque ? 4 : 0 }}>
+      <span>{rot}</span><span style={{ fontFamily: FONT_MONO, color: destaque ? cor(m) : TEXT }}>{m < 0 ? "−" : m > 0 && destaque ? "+" : ""}{minHHMM(Math.abs(m))}</span>
+    </div>
+  );
+  const mesFechado = mes < hojeSP().slice(0, 7);
+  return (
+    <Card style={{ padding: 12, marginBottom: 12 }}>
+      <div style={{ fontWeight: 800, color: NAVY, marginBottom: 6 }}>⏱ Banco de horas</div>
+      {linha("Crédito (fim de semana abaixo de 8h24)", b.auto)}
+      {b.credManual > 0 && linha("Ajustes a favor", b.credManual)}
+      {b.folgas > 0 && linha("Folgas tiradas do banco", -b.folgas)}
+      {b.compUsado > 0 && linha("Usado para cobrir saída antecipada", -b.compUsado)}
+      {b.debAj > 0 && linha("Ajustes descontados", -b.debAj)}
+      {linha(mesFechado ? "Saldo do mês" : "Saldo até agora", b.saldo, true)}
+      <div style={{ fontSize: 12, color: MUTED, marginTop: 6 }}>
+        {b.saldo > 0 ? (mesFechado ? `Saldo pago como hora extra a 100% (${minHHMM(b.saldo)}).` : "O saldo é compensado com folga ou saída mais cedo até o fim do mês. O que sobrar é pago como hora extra a 100%.") : "Sem saldo a compensar."}
+      </div>
+      {dias.length > 0 && (<>
+        <div style={{ fontWeight: 700, color: NAVY, margin: "12px 0 4px", fontSize: 14 }}>Horas a mais e a menos (jornada de 8h24)</div>
+        {dias.map(({ r, trab, dif, vai }) => (
+          <div key={r.data} style={{ display: "flex", gap: 8, padding: "5px 0", borderTop: `1px solid ${BORDER}`, fontSize: 13, alignItems: "baseline" }}>
+            <span style={{ minWidth: 86, fontWeight: 600 }}>{fmtDiaBR(r.data)}</span>
+            <span style={{ fontFamily: FONT_MONO, color: MUTED }}>{minHHMM(trab)}</span>
+            <span style={{ flex: 1, textAlign: "right", fontFamily: FONT_MONO, fontWeight: 700, color: cor(dif) }}>{dif === 0 ? "ok" : `${dif > 0 ? "+" : "−"}${minHHMM(Math.abs(dif))}`}</span>
+            <span style={{ minWidth: 110, fontSize: 11, color: MUTED, textAlign: "right" }}>{vai}</span>
+          </div>
+        ))}
+      </>)}
+      <div style={{ fontSize: 11, color: MUTED, marginTop: 6 }}>Valores calculados com o que já foi lançado no ponto. O RH confere no fechamento do mês.</div>
+    </Card>
+  );
+}
+
+function AjustePonto({ session, fid, opcoesEvento, onFeito }) {
+  const [f, setF] = useState({ tipo: "chegada_final", data: hojeSP(), hora: "", justificativa: "", evento: "", destino: "casa" });
+  const [erro, setErro] = useState("");
+  const [salvando, setSalvando] = useState(false);
+  async function enviar() {
+    setErro("");
+    if (!f.hora) return setErro("Informe a hora.");
+    if (f.justificativa.trim().length < 5) return setErro("Explique o motivo do ajuste.");
+    const quando = new Date(`${f.data}T${f.hora}:00-03:00`);
+    if (quando > new Date(Date.now() + 5 * 60000)) return setErro("O horário não pode ser no futuro.");
+    setSalvando(true);
+    try {
+      const ev = opcoesEvento.find((o) => o.v === f.evento);
+      await sbRequest("ponto_externo", session, { method: "POST", body: {
+        funcionario_id: fid, tipo: f.tipo, eh_ajuste: true, horario_informado: quando.toISOString(), justificativa: f.justificativa.trim(),
+        destino: f.tipo === "chegada_final" ? f.destino : null, tarefa_id: ev?.v || null, orcamento_id: ev?.t?.orcamento_id || null, evento_desc: ev?.t?.descricao || null,
+      } });
+      onFeito("Pedido de ajuste enviado. O RH vai analisar.");
+    } catch (e) { setErro(e instanceof TypeError ? "Sem internet. Tente de novo quando tiver sinal." : e.message); }
+    finally { setSalvando(false); }
+  }
+  const lbl = { fontSize: 13, fontWeight: 700, marginBottom: 4, display: "block" };
+  const inp = { ...inputStyle, width: "100%", boxSizing: "border-box", fontSize: 16 };
+  const inpDataHora = { ...inp, display: "block", minWidth: 0, maxWidth: "100%", minHeight: 46, WebkitAppearance: "none", appearance: "none", textAlign: "left", background: "#fff", lineHeight: "24px" };
+  return (
+    <Card style={{ padding: 14, overflow: "hidden" }}>
+      <div style={{ fontWeight: 800, color: NAVY, marginBottom: 4 }}>Esqueci de marcar</div>
+      <div style={{ fontSize: 13, color: MUTED, marginBottom: 12 }}>Informe o horário certo e o motivo. O RH aprova ou recusa. As marcações já feitas não são apagadas.</div>
+      <label style={lbl}>O que você esqueceu de marcar</label>
+      <select value={f.tipo} onChange={(e) => setF({ ...f, tipo: e.target.value })} style={inp}>{TIPOS_MARCACAO.map((t) => <option key={t.id} value={t.id}>{t.label}</option>)}</select>
+      {f.tipo === "chegada_final" && (<><label style={{ ...lbl, marginTop: 10 }}>Onde chegou</label>
+        <select value={f.destino} onChange={(e) => setF({ ...f, destino: e.target.value })} style={inp}><option value="casa">Casa</option><option value="empresa">Empresa</option><option value="outro">Outro</option></select></>)}
+      {/* dia e hora um embaixo do outro: no iPhone os campos de data/hora não encolhem e cortavam lado a lado */}
+      <label style={{ ...lbl, marginTop: 10 }}>Dia</label>
+      <input type="date" value={f.data} max={hojeSP()} onChange={(e) => setF({ ...f, data: e.target.value })} style={inpDataHora} />
+      <label style={{ ...lbl, marginTop: 10 }}>Hora</label>
+      <input type="time" value={f.hora} onChange={(e) => setF({ ...f, hora: e.target.value })} style={inpDataHora} />
+      <label style={{ ...lbl, marginTop: 10 }}>Evento (opcional)</label>
+      <select value={f.evento} onChange={(e) => setF({ ...f, evento: e.target.value })} style={inp}><option value="">—</option>{opcoesEvento.map((o) => <option key={o.v} value={o.v}>{o.label}</option>)}</select>
+      <label style={{ ...lbl, marginTop: 10 }}>Motivo</label>
+      <textarea value={f.justificativa} onChange={(e) => setF({ ...f, justificativa: e.target.value })} placeholder="Ex.: celular descarregou na volta de Aracruz" style={{ ...inp, minHeight: 70 }} />
+      {erro && <div style={{ color: DANGER, fontSize: 13, marginTop: 8 }}>{erro}</div>}
+      <button onClick={enviar} disabled={salvando} style={{ ...btnPrimary, width: "100%", justifyContent: "center", marginTop: 12, padding: 14, fontSize: 15 }}>{salvando ? "Enviando..." : "Enviar pedido de ajuste"}</button>
+    </Card>
+  );
+}
+
+function TrocarSenhaPonto({ session }) {
+  const [s1, setS1] = useState(""); const [s2, setS2] = useState(""); const [msg, setMsg] = useState(null);
+  async function trocar() {
+    if (s1.length < 6) return setMsg(["erro", "A senha precisa ter pelo menos 6 caracteres."]);
+    if (s1 !== s2) return setMsg(["erro", "As duas senhas não são iguais."]);
+    try {
+      if (session.expires_at && Date.now() / 1000 > Number(session.expires_at) - 120) await renovarSessao(session);
+      const r = await fetch(`${SUPABASE_URL}/auth/v1/user`, { method: "PUT", headers: { apikey: SUPABASE_ANON_KEY, Authorization: `Bearer ${session.access_token}`, "Content-Type": "application/json" }, body: JSON.stringify({ password: s1 }) });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(j.msg || j.error_description || "Não foi possível trocar a senha.");
+      setS1(""); setS2(""); setMsg(["ok", "Senha trocada."]);
+    } catch (e) { setMsg(["erro", e.message]); }
+  }
+  const inp = { ...inputStyle, width: "100%", boxSizing: "border-box", fontSize: 15, marginBottom: 10 };
+  return (
+    <Card style={{ padding: 14 }}>
+      <div style={{ fontWeight: 800, color: NAVY, marginBottom: 10 }}>Trocar minha senha</div>
+      <input type="password" placeholder="Nova senha" value={s1} onChange={(e) => setS1(e.target.value)} style={inp} />
+      <input type="password" placeholder="Repita a nova senha" value={s2} onChange={(e) => setS2(e.target.value)} style={inp} />
+      {msg && <div style={{ color: msg[0] === "ok" ? OK : DANGER, fontSize: 13, marginBottom: 8 }}>{msg[1]}</div>}
+      <button onClick={trocar} style={{ ...btnPrimary, width: "100%", justifyContent: "center" }}>Salvar nova senha</button>
+    </Card>
+  );
+}
+
+// =========================================================
+// RH · Ponto externo: acessos dos funcionários + aprovação das marcações + lançar no ponto
+// =========================================================
+function PontoExternoRHView({ session, setErro, funcionarios }) {
+  const [mes, setMes] = useState(hojeSP().slice(0, 7));
+  const [filtroFunc, setFiltroFunc] = useState("todos");
+  const [soPend, setSoPend] = useState(false);
+  const [marcs, setMarcs] = useState([]);
+  const [registros, setRegistros] = useState([]);
+  const [perfisFunc, setPerfisFunc] = useState([]);
+  const [carregando, setCarregando] = useState(false);
+  const [verAcessos, setVerAcessos] = useState(false);
+  const [previa, setPrevia] = useState(null); // {chave, novo, atual, ids}
+  const [msg, setMsg] = useState("");
+
+  const ini = `${mes}-01`;
+  const fimMes = (() => { const d = new Date(Number(mes.slice(0, 4)), Number(mes.slice(5, 7)), 1); return d.toISOString().slice(0, 10); })();
+  async function carregar() {
+    setCarregando(true);
+    try {
+      const fimMais = new Date(fimMes + "T12:00:00"); fimMais.setDate(fimMais.getDate() + 1);
+      const [m, r, p] = await Promise.all([
+        sbRequest(`ponto_externo?select=*&registrado_em=gte.${ini}T00:00:00-03:00&registrado_em=lt.${fimMais.toISOString().slice(0, 10)}T05:00:00-03:00&order=registrado_em.asc&limit=5000`, session),
+        sbRequest(`registros_ponto?select=*&data=gte.${ini}&data=lt.${fimMes}`, session),
+        sbRequest("perfis?select=id,funcionario_id,bloqueado,email&tipo=eq.funcionario", session),
+      ]);
+      // ajustes podem apontar para outro mês: busca também pelos horários informados
+      const aj = await sbRequest(`ponto_externo?select=*&eh_ajuste=eq.true&horario_informado=gte.${ini}T00:00:00-03:00&horario_informado=lt.${fimMais.toISOString().slice(0, 10)}T05:00:00-03:00`, session).catch(() => []);
+      const todos = [...(m || [])]; (aj || []).forEach((x) => { if (!todos.some((y) => y.id === x.id)) todos.push(x); });
+      setMarcs(todos.filter((x) => diaDaJornada(x).slice(0, 7) === mes));
+      setRegistros(r || []); setPerfisFunc(p || []);
+    } catch (e) { setErro(e.message); }
+    finally { setCarregando(false); }
+  }
+  useEffect(() => { carregar(); }, [mes]); // eslint-disable-line
+
+  const nomeFunc = (id) => funcionarios.find((f) => f.id === id)?.nome || `#${id}`;
+  const visiveis = marcs.filter((m) => (filtroFunc === "todos" || String(m.funcionario_id) === filtroFunc));
+  const grupos = {};
+  visiveis.forEach((m) => { const k = `${m.funcionario_id}|${diaDaJornada(m)}`; (grupos[k] = grupos[k] || []).push(m); });
+  const chaves = Object.keys(grupos)
+    .filter((k) => !soPend || grupos[k].some((m) => m.status === "pendente"))
+    .sort((a, b) => b.split("|")[1].localeCompare(a.split("|")[1]) || nomeFunc(Number(a.split("|")[0])).localeCompare(nomeFunc(Number(b.split("|")[0]))));
+  const nPend = marcs.filter((m) => m.status === "pendente").length;
+
+  async function analisar(lista, status, motivo) {
+    try {
+      const ids = lista.map((m) => m.id);
+      const r = await sbRequest(`ponto_externo?id=in.(${ids.join(",")})`, session, { method: "PATCH", body: { status, motivo_recusa: status === "recusado" ? motivo || null : null } });
+      setMarcs((ms) => ms.map((m) => (r || []).find((x) => x.id === m.id) || m));
+    } catch (e) { setErro(e.message); }
+  }
+  function recusar(m) { const motivo = window.prompt("Motivo da recusa (o funcionário vai ver):", ""); if (motivo === null) return; analisar([m], "recusado", motivo); }
+
+  // monta entrada / saída / intervalo a partir das marcações aprovadas do dia
+  function montarLancamento(k) {
+    const [fidS, dia] = k.split("|"); const fid = Number(fidS);
+    const ap = grupos[k].filter((m) => m.status === "aprovado").sort((a, b) => String(horaEfetiva(a)).localeCompare(String(horaEfetiva(b))));
+    if (!ap.length) return;
+    const horas = ap.map((m) => horaSP(horaEfetiva(m)));
+    const viraDia = ap.some((m) => dataSP(horaEfetiva(m)) > dia);
+    let intervalo = 0; let abre = null;
+    ap.forEach((m) => { if (m.tipo === "inicio_intervalo") abre = new Date(horaEfetiva(m)); if (m.tipo === "fim_intervalo" && abre) { intervalo += (new Date(horaEfetiva(m)) - abre) / 3600000; abre = null; } });
+    const atual = registros.find((r) => r.funcionario_id === fid && r.data === dia);
+    let entrada = horas[0]; let saida = horas[horas.length - 1];
+    if (atual?.hora_entrada && atual.hora_entrada.slice(0, 5) < entrada) entrada = atual.hora_entrada.slice(0, 5);
+    if (!viraDia && atual?.hora_saida && atual.hora_saida.slice(0, 5) > saida) saida = atual.hora_saida.slice(0, 5);
+    const evs = [...new Set(ap.map((m) => m.evento_desc).filter(Boolean))];
+    const novo = {
+      funcionario_id: fid, data: dia, hora_entrada: entrada, hora_saida: saida,
+      almoco_horas: intervalo > 0 ? Math.round(intervalo * 100) / 100 : Number(atual?.almoco_horas || 0),
+      feriado: !!atual?.feriado,
+      hora_entrada_2: atual?.hora_entrada_2 || null, hora_saida_2: atual?.hora_saida_2 || null, hora_entrada_3: atual?.hora_entrada_3 || null, hora_saida_3: atual?.hora_saida_3 || null,
+      observacao: [atual?.observacao, `Ponto externo (app)${evs.length ? ": " + evs.join(", ") : ""}`].filter(Boolean).filter((v, i, a) => a.indexOf(v) === i).join(" · ").slice(0, 500),
+    };
+    setPrevia({ chave: k, novo, atual, ids: ap.map((m) => m.id), viraDia });
+  }
+  async function confirmarLancamento() {
+    const { novo, ids } = previa;
+    try {
+      const [salvo] = await sbRequest("registros_ponto?on_conflict=funcionario_id,data", session, { method: "POST", body: novo, extraHeaders: { Prefer: "resolution=merge-duplicates,return=representation" } });
+      await sbRequest(`ponto_externo?id=in.(${ids.join(",")})`, session, { method: "PATCH", body: { lancado_em: new Date().toISOString() } });
+      setRegistros((rs) => [...rs.filter((r) => !(r.funcionario_id === salvo.funcionario_id && r.data === salvo.data)), salvo]);
+      setMarcs((ms) => ms.map((m) => (ids.includes(m.id) ? { ...m, lancado_em: new Date().toISOString() } : m)));
+      setMsg(`Lançado no ponto: ${nomeFunc(novo.funcionario_id)} · ${fmtDiaBR(novo.data)} · ${novo.hora_entrada}–${novo.hora_saida}. Confira em Lançamentos.`);
+      setPrevia(null);
+    } catch (e) { setErro(e.message); }
+  }
+
+  const meses = []; for (let i = 0; i < 12; i++) { const d = new Date(); d.setDate(1); d.setMonth(d.getMonth() - i); meses.push(d.toISOString().slice(0, 7)); }
+  const sel = { ...inputStyle, padding: "6px 8px", fontSize: 13, width: "auto" };
+  return (
+    <div>
+      <p style={{ margin: "0 0 12px", color: MUTED, fontSize: 13 }}>Marcações feitas pelo celular em trabalho externo e viagens. Aprove ou recuse cada uma e lance o dia no ponto. Nenhuma marcação é apagada.</p>
+      <AcessosPontoCard session={session} setErro={setErro} funcionarios={funcionarios} perfisFunc={perfisFunc} aberto={verAcessos} setAberto={setVerAcessos} onMudou={carregar} />
+      <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center", margin: "12px 0" }}>
+        <select style={sel} value={mes} onChange={(e) => setMes(e.target.value)}>{meses.map((m) => <option key={m} value={m}>{NOMES_MESES_EXTENSO[Number(m.slice(5, 7)) - 1]} {m.slice(0, 4)}</option>)}</select>
+        <select style={sel} value={filtroFunc} onChange={(e) => setFiltroFunc(e.target.value)}><option value="todos">Todos os funcionários</option>{[...new Set(marcs.map((m) => m.funcionario_id))].map((id) => <option key={id} value={String(id)}>{nomeFunc(id)}</option>)}</select>
+        <label style={{ fontSize: 13, display: "flex", gap: 5, alignItems: "center" }}><input type="checkbox" checked={soPend} onChange={(e) => setSoPend(e.target.checked)} /> Só dias com pendência</label>
+        <span style={{ fontSize: 13, fontWeight: 700, color: nPend ? "#7A5200" : OK }}>{nPend ? `${nPend} marcação(ões) pendente(s)` : "Nada pendente"}</span>
+        <button onClick={carregar} style={btnGhostSmall}>↻ Atualizar</button>
+      </div>
+      {msg && <div style={{ background: "#E8F3EC", color: OK, padding: 10, borderRadius: 8, fontSize: 13, marginBottom: 10 }}>{msg}</div>}
+      {carregando ? <div style={{ color: MUTED, fontSize: 13 }}>Carregando...</div> : chaves.length === 0 ? <Card><div style={{ color: MUTED, fontSize: 13 }}>Nenhuma marcação pelo celular neste mês.</div></Card> : chaves.map((k) => {
+        const [fidS, dia] = k.split("|"); const lista = grupos[k].sort((a, b) => String(horaEfetiva(a)).localeCompare(String(horaEfetiva(b))));
+        const pend = lista.filter((m) => m.status === "pendente"); const aprov = lista.filter((m) => m.status === "aprovado");
+        const reg = registros.find((r) => r.funcionario_id === Number(fidS) && r.data === dia);
+        const lancado = aprov.length > 0 && aprov.every((m) => m.lancado_em);
+        return (
+          <Card key={k} style={{ marginBottom: 10, padding: 12 }}>
+            <div style={{ display: "flex", justifyContent: "space-between", gap: 8, flexWrap: "wrap", alignItems: "baseline" }}>
+              <div><span style={{ fontWeight: 800, color: NAVY }}>{nomeFunc(Number(fidS))}</span> <span style={{ color: MUTED }}>· {fmtDiaBR(dia)}</span></div>
+              <div style={{ fontSize: 12, color: MUTED, fontFamily: FONT_MONO }}>{reg ? `No ponto: ${(reg.hora_entrada || "--").slice(0, 5)}–${(reg.hora_saida || "--").slice(0, 5)}${Number(reg.almoco_horas) ? ` · interv. ${String(reg.almoco_horas).replace(".", ",")}h` : ""}` : "Sem registro no ponto"}</div>
+            </div>
+            <ResumoHorasDia lista={lista} />
+            {lista.map((m) => <LinhaMarcacao key={m.id} m={m} rh onAprovar={(x) => analisar([x], "aprovado")} onRecusar={recusar} />)}
+            <div style={{ display: "flex", gap: 8, marginTop: 8, flexWrap: "wrap" }}>
+              {pend.length > 1 && <button onClick={() => analisar(pend, "aprovado")} style={{ ...btnGhostSmall, color: OK }}>✓ Aprovar todas ({pend.length})</button>}
+              {aprov.length > 0 && <button onClick={() => montarLancamento(k)} style={{ ...btnGhostSmall, color: NAVY, fontWeight: 700 }}>{lancado ? "Lançar de novo no ponto" : "⤵ Lançar no ponto"}</button>}
+              {lancado && <span style={{ fontSize: 12, color: OK, alignSelf: "center" }}>✓ lançado</span>}
+            </div>
+            {previa?.chave === k && (
+              <div style={{ marginTop: 10, background: "#F4F6FA", borderRadius: 8, padding: 10, fontSize: 13 }}>
+                <div style={{ fontWeight: 700, marginBottom: 4 }}>Vai ficar assim no ponto de {fmtDiaBR(dia)}:</div>
+                <div style={{ fontFamily: FONT_MONO }}>Entrada {previa.novo.hora_entrada} · Saída {previa.novo.hora_saida} · Intervalo {String(previa.novo.almoco_horas).replace(".", ",")}h</div>
+                {previa.atual && <div style={{ color: MUTED, marginTop: 2 }}>Antes: {(previa.atual.hora_entrada || "--").slice(0, 5)}–{(previa.atual.hora_saida || "--").slice(0, 5)} (vale a entrada mais cedo e a saída mais tarde)</div>}
+                {previa.viraDia && <div style={{ color: "#7A5200", marginTop: 2 }}>A jornada terminou depois da meia-noite: confira a saída em Lançamentos.</div>}
+                <div style={{ display: "flex", gap: 8, marginTop: 8 }}>
+                  <button onClick={confirmarLancamento} style={btnPrimary}>Confirmar lançamento</button>
+                  <button onClick={() => setPrevia(null)} style={btnGhostSmall}>Cancelar</button>
+                </div>
+              </div>
+            )}
+          </Card>
+        );
+      })}
+    </div>
+  );
+}
+
+function AcessosPontoCard({ session, setErro, funcionarios, perfisFunc, aberto, setAberto, onMudou }) {
+  const [ocupado, setOcupado] = useState(null);
+  const [aviso, setAviso] = useState("");
+  const ativos = funcionarios.filter((f) => f.ativo !== false && !f.demissao);
+  const comAcesso = perfisFunc.filter((p) => !p.bloqueado).length;
+  async function chamar(f, acao) {
+    let senha;
+    if (acao === "criar" || acao === "senha") {
+      const sug = soDigitos(f.cpf).slice(-6);
+      senha = window.prompt(`${acao === "criar" ? "Senha inicial" : "Nova senha"} de ${f.nome} (mínimo 6 caracteres).\nO funcionário pode trocar depois, no próprio celular.`, sug);
+      if (senha === null) return;
+    }
+    if (acao === "bloquear" && !window.confirm(`Bloquear o acesso de ${f.nome} ao Meu ponto?`)) return;
+    setOcupado(f.id); setAviso("");
+    try {
+      if (session.expires_at && Date.now() / 1000 > Number(session.expires_at) - 120) await renovarSessao(session);
+      const r = await chamarFuncao("acesso-funcionario", session, { acao, funcionario_id: f.id, senha });
+      setAviso(`${f.nome}: ${r.msg}${acao === "criar" || acao === "senha" ? ` Login: CPF ${mascaraCPF(f.cpf)} · senha: ${senha}` : ""}`);
+      onMudou();
+    } catch (e) { setErro(e.message); }
+    finally { setOcupado(null); }
+  }
+  return (
+    <Card style={{ padding: 12 }}>
+      <div onClick={() => setAberto(!aberto)} style={{ display: "flex", justifyContent: "space-between", cursor: "pointer", alignItems: "center" }}>
+        <div><span style={{ fontWeight: 700, color: NAVY }}>🔑 Acessos ao Meu ponto</span> <span style={{ fontSize: 12, color: MUTED }}>· {comAcesso} de {ativos.length} funcionários com acesso</span></div>
+        <span style={{ fontSize: 12, color: MUTED }}>{aberto ? "ocultar ▲" : "gerenciar ▼"}</span>
+      </div>
+      {aberto && (<>
+        <div style={{ fontSize: 12, color: MUTED, margin: "8px 0" }}>O funcionário entra no PSView pelo celular com o <b>CPF</b> e a senha e só vê a tela Meu ponto. O CPF precisa estar no cadastro (RH › Funcionários).</div>
+        {aviso && <div style={{ background: "#E8F3EC", color: OK, padding: 8, borderRadius: 8, fontSize: 13, marginBottom: 8 }}>{aviso}</div>}
+        <table style={{ width: "100%", borderCollapse: "collapse" }}>
+          <tbody>
+            {ativos.map((f) => {
+              const p = perfisFunc.find((x) => x.funcionario_id === f.id);
+              const temCpf = soDigitos(f.cpf).length === 11;
+              return (
+                <tr key={f.id} style={{ borderTop: `1px solid ${BORDER}` }}>
+                  <td style={{ ...tdS, fontWeight: 600 }}>{f.nome}<div style={{ fontSize: 11, color: MUTED, fontWeight: 400 }}>{temCpf ? mascaraCPF(f.cpf) : "sem CPF no cadastro"}</div></td>
+                  <td style={tdS}>{!p ? <span style={{ fontSize: 12, color: MUTED }}>sem acesso</span> : p.bloqueado ? <span style={{ fontSize: 12, color: DANGER, fontWeight: 700 }}>bloqueado</span> : <span style={{ fontSize: 12, color: OK, fontWeight: 700 }}>ativo</span>}</td>
+                  <td style={{ ...tdS, textAlign: "right", whiteSpace: "nowrap" }}>
+                    {ocupado === f.id ? <span style={{ fontSize: 12, color: MUTED }}>aguarde...</span> : !p ? (
+                      <button disabled={!temCpf} onClick={() => chamar(f, "criar")} style={{ ...btnGhostSmall, opacity: temCpf ? 1 : 0.5 }}>Criar acesso</button>
+                    ) : (<>
+                      <button onClick={() => chamar(f, "senha")} style={btnGhostSmall}>Nova senha</button>{" "}
+                      <button onClick={() => chamar(f, p.bloqueado ? "desbloquear" : "bloquear")} style={{ ...btnGhostSmall, color: p.bloqueado ? OK : DANGER }}>{p.bloqueado ? "Liberar" : "Bloquear"}</button>
+                    </>)}
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </>)}
+    </Card>
+  );
+}
+
 // ---------- Login ----------
 function LoginScreen({ onLogin }) {
   const [email, setEmail] = useState("");
@@ -879,7 +1805,7 @@ function LoginScreen({ onLogin }) {
     setErro("");
     setCarregando(true);
     try {
-      const data = await sbLogin(email, senha);
+      const data = await sbLogin(cpfParaEmailLogin(email), senha);
       onLogin(data);
     } catch (err) {
       setErro(err.message);
@@ -897,8 +1823,8 @@ function LoginScreen({ onLogin }) {
         {erro && <div style={{ background: "#FDECEC", color: DANGER, padding: 10, borderRadius: 8, fontSize: 13, marginBottom: 14 }}>{erro}</div>}
         <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
           <label style={{ fontSize: 12, color: MUTED }}>
-            E-mail
-            <input type="email" required value={email} onChange={(e) => setEmail(e.target.value)} style={{ ...inputStyle, width: "100%", marginTop: 5, boxSizing: "border-box" }} />
+            E-mail ou CPF
+            <input type="text" inputMode="email" autoCapitalize="none" autoCorrect="off" required value={email} onChange={(e) => setEmail(e.target.value)} style={{ ...inputStyle, width: "100%", marginTop: 5, boxSizing: "border-box" }} />
           </label>
           <label style={{ fontSize: 12, color: MUTED }}>
             Senha
@@ -990,7 +1916,7 @@ function AvisosFoto({ session, perfil, areas, onIr }) {
           {grupos.map((g) => (
             <div key={g.os.id} style={{ padding: "10px 14px", borderBottom: `1px solid ${BORDER}` }}>
               <div style={{ display: "flex", justifyContent: "space-between", gap: 8, alignItems: "baseline" }}>
-                <div style={{ fontSize: 13, fontWeight: 700 }}>{g.os.orcamentos?.numero_or ? `PR ${g.os.orcamentos.numero_or} · ` : `${numOS(g.os.numero)} · `}{g.os.evento}</div>
+                <div style={{ fontSize: 13, fontWeight: 700 }}>{g.os.orcamentos?.numero_or ? `${fmtPR(g.os.orcamentos.numero_or)} · ` : `${numOS(g.os.numero)} · `}{g.os.evento}</div>
                 {g.os.montagem_inicio && <div style={{ fontSize: 11, color: MUTED, whiteSpace: "nowrap" }}>mont. {fmtDH(g.os.montagem_inicio)}</div>}
               </div>
               <div style={{ fontSize: 12, color: MUTED, margin: "4px 0 6px" }}>
@@ -1302,6 +2228,9 @@ function RecursosHumanosView({
     { id: "relatorios", label: "Relatórios" },
     { id: "consulta", label: "Consulta" },
     { id: "escala", label: "Escala 5x2" },
+    { id: "ferias", label: "Férias" },
+    { id: "banco", label: "Banco de horas" },
+    { id: "externo", label: "Ponto externo (celular)" },
   ];
 
   return (
@@ -1323,6 +2252,7 @@ function RecursosHumanosView({
         ))}
       </div>
 
+      {subtab === "externo" && <PontoExternoRHView session={session} setErro={setErro} funcionarios={funcionarios} />}
       {subtab === "cargos" && (
         <CargosView cargos={cargos} setCargos={setCargos} session={session} setErro={setErro} />
       )}
@@ -1343,8 +2273,313 @@ function RecursosHumanosView({
       {subtab === "consulta" && (
         <ConsultaView funcionarios={funcionarios} cargos={cargos} lancamentos={lancamentos} session={session} setErro={setErro} />
       )}
+      {subtab === "ferias" && <FeriasProgramadasView session={session} setErro={setErro} />}
+      {subtab === "banco" && <BancoHorasView funcionarios={funcionarios} cargos={cargos} lancamentos={lancamentos} mesRef={mesRef} setMesRef={setMesRef} session={session} setErro={setErro} />}
       {subtab === "escala" && (
         <EscalaRevezamentoView funcionarios={funcionarios} setFuncionarios={setFuncionarios} mesRef={mesRef} setMesRef={setMesRef} session={session} setErro={setErro} />
+      )}
+    </div>
+  );
+}
+
+// =========================================================
+// RH › Férias: programação de férias (aparece na agenda da Logística e vira lançamento no ponto)
+// =========================================================
+// movimentos do banco de horas no mês (funcId opcional)
+function useBancoMovs(session, mesRef, funcId, versao) {
+  const [movs, setMovs] = useState([]);
+  useEffect(() => {
+    const { inicio, fimExclusivo } = mesRange(mesRef);
+    sbRequest(`banco_horas?select=*&data=gte.${inicio}&data=lt.${fimExclusivo}${funcId ? `&funcionario_id=eq.${funcId}` : ""}&order=data.asc`, session)
+      .then((r) => setMovs(r || [])).catch(() => setMovs([]));
+  }, [mesRef, funcId, versao]); // eslint-disable-line
+  return movs;
+}
+const minHHMM = (m) => { const v = Math.round(Math.abs(m || 0)); return `${m < 0 ? "-" : ""}${Math.floor(v / 60)}:${String(v % 60).padStart(2, "0")}`; };
+
+// =========================================================
+// RH › Banco de horas (fim de semana curto → banco; compensa no mês; saldo pago a 100%)
+// =========================================================
+function BancoHorasView({ funcionarios, cargos, lancamentos, mesRef, setMesRef, session, setErro }) {
+  const [regs, setRegs] = useState([]);
+  const [versao, setVersao] = useState(0);
+  const movs = useBancoMovs(session, mesRef, null, versao);
+  const [aberto, setAberto] = useState(null);
+  const [mov, setMov] = useState({ tipo: "folga", data: "", horas: "8:24", obs: "" });
+  const [salvando, setSalvando] = useState(false);
+  const [excluir, setExcluir] = useState(null);
+  const meuNome = useMeuNome(session);
+
+  useEffect(() => {
+    const { inicio, fimExclusivo } = mesRange(mesRef);
+    const fx = faixaSemanasInteiras(inicio, somaDiasISO(fimExclusivo, -1));
+    sbRequest(`registros_ponto?select=*&data=gte.${fx.ini}&data=lte.${fx.fim}`, session)
+      .then((rows) => setRegs((rows || []).map(registroFromRow))).catch((e) => setErro(e.message));
+  }, [mesRef]); // eslint-disable-line
+
+  const linhas = funcionarios.map((f) => {
+    const rsMes = regs.filter((r) => r.funcionarioId === f.id && r.data.slice(0, 7) === mesRef);
+    const lancF = lancamentos.find((l) => String(l.funcionarioId) === String(f.id) && l.mes === mesRef) || {};
+    const afasts = afastamentosNoMes(lancamentos, f.id, mesRef, null);
+    const atrasos = lancF.atrasosManual ? (lancF.faltasHoras || 0) : calcularAtrasosMes(rsMes, diasSemAtraso(lancF, afasts)).horas;
+    const ms = movs.filter((m) => String(m.funcionario_id) === String(f.id));
+    const b = resumoBancoMes(rsMes, ms, atrasos);
+    const valorHora = salarioBase(f, cargos) / divisorDoMes(mesRef);
+    return { f, b, ms, atrasos, valorPagar: (b.pagarMin / 60) * valorHora * 2 };
+  });
+  const comMov = linhas.filter((l) => l.b.credito || l.b.usado || l.ms.length);
+  const total = comMov.reduce((a, l) => a + l.valorPagar, 0);
+  const fimMes = mesRef < diaISO(new Date()).slice(0, 7);
+
+  async function salvarMov(l) {
+    const min = Math.round(hhmmToDecimal(mov.horas) * 60);
+    if (!mov.data || mov.data.slice(0, 7) !== mesRef) { setErro(`Informe uma data de ${mesRefExtenso(mesRef)}.`); return; }
+    if (min <= 0) { setErro("Informe as horas (ex.: 8:24 ou 2:30)."); return; }
+    const sinal = TIPOS_BANCO[mov.tipo].sinal;
+    if (sinal < 0 && min > l.b.saldo) { setErro(`Saldo do banco de ${l.f.nome.split(" ")[0]} no mês é ${minHHMM(l.b.saldo)}. Não dá para usar ${minHHMM(min)}.`); return; }
+    if (mov.tipo === "compensa" && min > Math.round(l.atrasos * 60) - l.b.compensa) { setErro(`As saídas antecipadas/atrasos do mês somam ${minHHMM(Math.round(l.atrasos * 60))}; já foram cobertas ${minHHMM(l.b.compensa)}.`); return; }
+    setSalvando(true); setErro("");
+    try {
+      await sbRequest("banco_horas", session, { method: "POST", body: { funcionario_id: l.f.id, data: mov.data, tipo: mov.tipo, minutos: sinal * min, obs: mov.obs.trim() || null, criado_por_nome: meuNome || null } });
+      setMov({ tipo: "folga", data: "", horas: "8:24", obs: "" }); setVersao((v) => v + 1);
+    } catch (e) { setErro(/banco_horas/.test(e.message) ? "A tabela do banco de horas ainda não existe no banco de dados." : msgSupabase(e)); }
+    finally { setSalvando(false); }
+  }
+  async function apagar(m) {
+    try { await sbRequest(`banco_horas?id=eq.${m.id}`, session, { method: "DELETE" }); setExcluir(null); setVersao((v) => v + 1); }
+    catch (e) { setErro(msgSupabase(e)); }
+  }
+
+  const th = { ...thS, textAlign: "right" };
+  const td = { ...tdS, textAlign: "right", fontFamily: FONT_MONO, whiteSpace: "nowrap" };
+  return (
+    <div>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, flexWrap: "wrap", marginBottom: 12 }}>
+        <MesPicker mesRef={mesRef} setMesRef={setMesRef} />
+        <div style={{ fontSize: 13 }}>{fimMes ? "Pago a 100% neste mês" : "A pagar a 100% se não compensar até o fim do mês"}: <b style={{ fontFamily: FONT_MONO }}>{brl(total)}</b></div>
+      </div>
+      <Card style={{ padding: "10px 14px", marginBottom: 14, fontSize: 12, color: MUTED, background: "#FBFAF6" }}>
+        <b style={{ color: TEXT }}>Como funciona:</b> sábado ou domingo trabalhado por <b>menos de 8h24</b> não é pago no dia: as horas entram no banco (aparece no ponto como “→ banco de horas”).
+        Dentro do mês, o saldo pode virar <b>folga</b> ou cobrir <b>saídas antecipadas/atrasos</b> (deixa de descontar). O saldo que sobrar no fim do mês é pago como <b>hora extra 100%</b> no próprio mês — não passa para o mês seguinte.
+        Fim de semana com 8h24 ou mais segue a regra da escala (dia normal ou dobro). Feriado é sempre pago em dobro.
+      </Card>
+      <Card style={{ padding: 0, overflowX: "auto" }}>
+        <table style={{ width: "100%", borderCollapse: "collapse", minWidth: 900 }}>
+          <thead><tr style={{ background: BG }}>
+            <th style={thS}>Funcionário</th><th style={th}>Créditos (fds)</th><th style={th}>Folgas</th><th style={th}>Cobriu saídas</th><th style={th}>Saldo</th><th style={th}>A pagar 100%</th><th style={thS}></th>
+          </tr></thead>
+          <tbody>
+            {comMov.length === 0 && <tr><td colSpan={7} style={{ ...tdS, color: MUTED }}>Nenhuma hora no banco em {mesRefExtenso(mesRef)}. Para lançar uma folga ou ajuste, abra o funcionário abaixo.</td></tr>}
+            {[...comMov, ...linhas.filter((l) => !comMov.includes(l))].map((l) => {
+              const ab = aberto === l.f.id;
+              const vazio = !comMov.includes(l);
+              if (vazio && !ab && comMov.length) return null;
+              return (
+                <React.Fragment key={l.f.id}>
+                  <tr style={{ borderTop: `1px solid ${BORDER}`, background: ab ? "#F7F9FC" : "#fff" }}>
+                    <td style={{ ...tdS, fontWeight: 600 }}>{l.f.nome}</td>
+                    <td style={td}>{minHHMM(l.b.credito)}</td>
+                    <td style={td}>{l.b.folgas ? minHHMM(-l.b.folgas) : "—"}</td>
+                    <td style={td}>{l.b.compUsado ? minHHMM(-l.b.compUsado) : "—"}</td>
+                    <td style={{ ...td, fontWeight: 700, color: l.b.saldo > 0 ? NAVY : MUTED }}>{minHHMM(l.b.saldo)}</td>
+                    <td style={{ ...td, fontWeight: 700 }}>{l.b.pagarMin ? brl(l.valorPagar) : "—"}</td>
+                    <td style={{ ...tdS, textAlign: "right" }}><button onClick={() => setAberto(ab ? null : l.f.id)} style={btnGhostSmall}>{ab ? "Fechar" : "Abrir"}</button></td>
+                  </tr>
+                  {ab && (
+                    <tr><td colSpan={7} style={{ padding: "4px 14px 16px", background: "#F7F9FC" }}>
+                      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 16 }}>
+                        <div>
+                          <div style={{ fontSize: 12, fontWeight: 700, color: MUTED, textTransform: "uppercase", margin: "8px 0 6px" }}>Entradas no banco</div>
+                          {l.b.dias.length === 0 && l.ms.filter((m) => m.minutos > 0).length === 0 && <div style={{ fontSize: 12, color: MUTED }}>Nenhuma.</div>}
+                          {l.b.dias.map(({ r, min }) => (
+                            <div key={r.data} style={{ fontSize: 13, padding: "3px 0" }}>{fmtDataBR(r.data)} · {diaSemanaLabel(r.data)} · {r.entrada}–{r.saida2 || r.saida} <b style={{ fontFamily: FONT_MONO, color: OK }}>+{minHHMM(min)}</b></div>
+                          ))}
+                          <div style={{ fontSize: 12, fontWeight: 700, color: MUTED, textTransform: "uppercase", margin: "12px 0 6px" }}>Lançamentos do banco</div>
+                          {l.ms.length === 0 && <div style={{ fontSize: 12, color: MUTED }}>Nenhum.</div>}
+                          {l.ms.map((m) => (
+                            <div key={m.id} style={{ fontSize: 13, padding: "3px 0", display: "flex", gap: 8, alignItems: "center" }}>
+                              <span>{fmtDataBR(m.data)} · {TIPOS_BANCO[m.tipo]?.label || m.tipo}{m.obs ? ` · ${m.obs}` : ""}</span>
+                              <b style={{ fontFamily: FONT_MONO, color: m.minutos > 0 ? OK : DANGER }}>{m.minutos > 0 ? "+" : ""}{minHHMM(m.minutos)}</b>
+                              {excluir === m.id
+                                ? <span style={{ fontSize: 12 }}>Excluir? <button onClick={() => apagar(m)} style={{ ...btnDangerSmall, padding: "2px 7px" }}>Sim</button> <button onClick={() => setExcluir(null)} style={{ ...btnGhostSmall, padding: "2px 7px" }}>Não</button></span>
+                                : <button onClick={() => setExcluir(m.id)} style={{ ...btnDangerSmall, padding: "2px 7px" }}><Trash2 size={11} /></button>}
+                            </div>
+                          ))}
+                          {l.atrasos > 0 && <div style={{ fontSize: 12, color: MUTED, marginTop: 8 }}>Saídas antecipadas/atrasos no mês (pelo ponto): <b>{decimalToHHMM(l.atrasos)}</b>{l.b.compUsado ? ` · cobertos pelo banco: ${minHHMM(l.b.compUsado)}` : ""}</div>}
+                        </div>
+                        <div>
+                          <div style={{ fontSize: 12, fontWeight: 700, color: MUTED, textTransform: "uppercase", margin: "8px 0 6px" }}>Usar o banco / ajustar</div>
+                          <div style={{ display: "grid", gap: 8 }}>
+                            <select style={selStyle} value={mov.tipo} onChange={(e) => setMov({ ...mov, tipo: e.target.value, horas: e.target.value === "folga" ? "8:24" : mov.horas === "8:24" ? "" : mov.horas })}>
+                              {Object.entries(TIPOS_BANCO).map(([k, t]) => <option key={k} value={k}>{t.label}</option>)}
+                            </select>
+                            <div style={{ display: "flex", gap: 8 }}>
+                              <input type="date" style={{ ...inputStyle, flex: 1 }} value={mov.data} min={`${mesRef}-01`} onChange={(e) => setMov({ ...mov, data: e.target.value })} />
+                              <input style={{ ...inputStyle, width: 90, fontFamily: FONT_MONO }} value={mov.horas} placeholder="h:mm" onChange={(e) => setMov({ ...mov, horas: e.target.value })} title="Horas (ex.: 8:24 = um dia)" />
+                            </div>
+                            <input style={inputStyle} value={mov.obs} placeholder="Observação (opcional)" onChange={(e) => setMov({ ...mov, obs: e.target.value })} />
+                            <button onClick={() => salvarMov(l)} disabled={salvando} style={btnPrimary}>{salvando ? "Salvando..." : "Lançar"}</button>
+                            <div style={{ fontSize: 11, color: MUTED }}>Saldo disponível: <b>{minHHMM(l.b.saldo)}</b>. Folga de um dia inteiro = 8:24. “Cobre saída antecipada” tira o desconto do ponto nas horas informadas.</div>
+                          </div>
+                        </div>
+                      </div>
+                    </td></tr>
+                  )}
+                </React.Fragment>
+              );
+            })}
+          </tbody>
+        </table>
+        {comMov.length > 0 && (
+          <div style={{ padding: "10px 14px", display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", fontSize: 13 }}>
+            <span style={{ color: MUTED }}>Lançar para outro funcionário:</span>
+            <select style={{ ...selStyle, width: "auto" }} value="" onChange={(e) => e.target.value && setAberto(Number(e.target.value))}>
+              <option value="">— escolha —</option>
+              {linhas.filter((l) => !comMov.includes(l)).map((l) => <option key={l.f.id} value={l.f.id}>{l.f.nome}</option>)}
+            </select>
+          </div>
+        )}
+        {comMov.length === 0 && (
+          <div style={{ padding: "10px 14px", display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", fontSize: 13 }}>
+            <span style={{ color: MUTED }}>Funcionário:</span>
+            <select style={{ ...selStyle, width: "auto" }} value={aberto || ""} onChange={(e) => setAberto(e.target.value ? Number(e.target.value) : null)}>
+              <option value="">— escolha —</option>
+              {linhas.map((l) => <option key={l.f.id} value={l.f.id}>{l.f.nome}</option>)}
+            </select>
+          </div>
+        )}
+      </Card>
+    </div>
+  );
+}
+
+function FeriasProgramadasView({ session, setErro }) {
+  const [funcs, setFuncs] = useState([]);
+  const [lista, setLista] = useState([]);
+  const [lancadas, setLancadas] = useState(new Set()); // "funcId|inicio" já lançadas no ponto
+  const [carregando, setCarregando] = useState(true);
+  const vazio = { id: null, funcionario_id: "", inicio: "", dias: "30", obs: "" };
+  const [form, setForm] = useState(vazio);
+  const [salvando, setSalvando] = useState(false);
+  const [excluir, setExcluir] = useState(null);
+  const [verPassadas, setVerPassadas] = useState(false);
+  const meuNome = useMeuNome(session);
+  const hoje = diaISO(new Date());
+
+  async function carregar() {
+    setCarregando(true);
+    try {
+      const [fs, fp, ls] = await Promise.all([
+        sbRequest("funcionarios?select=id,nome,admissao,ativo&order=nome.asc", session),
+        sbRequest("ferias_programadas?select=*&order=inicio.asc", session),
+        sbRequest(`lancamentos?select=funcionario_id,afastamentos&mes_referencia=gte.${mesesAntes(hoje, 14)}`, session).catch(() => []),
+      ]);
+      setFuncs(fs || []); setLista(fp || []);
+      const s = new Set();
+      (ls || []).forEach((l) => (Array.isArray(l.afastamentos) ? l.afastamentos : []).forEach((a) => { if (a.tipo === "ferias") s.add(`${l.funcionario_id}|${a.inicio}`); }));
+      setLancadas(s);
+    } catch (e) { setErro(/ferias_programadas/.test(e.message) ? "A tabela de férias ainda não existe no banco." : msgSupabase(e)); }
+    finally { setCarregando(false); }
+  }
+  useEffect(() => { carregar(); }, []); // eslint-disable-line
+
+  const nomeDe = (id) => funcs.find((f) => String(f.id) === String(id))?.nome || "—";
+  const fimDe = (f) => somaDias(f.inicio, Number(f.dias) - 1);
+  async function salvar() {
+    const dias = Math.round(Number(String(form.dias).replace(",", ".")) || 0);
+    if (!form.funcionario_id) { setErro("Escolha o funcionário."); return; }
+    if (!form.inicio) { setErro("Informe o primeiro dia de férias."); return; }
+    if (dias < 1 || dias > 60) { setErro("Informe a quantidade de dias (1 a 60)."); return; }
+    // não deixa sobrepor férias do mesmo funcionário
+    const ini = form.inicio, fim = somaDias(ini, dias - 1);
+    const choque = lista.find((x) => x.id !== form.id && String(x.funcionario_id) === String(form.funcionario_id) && x.inicio <= fim && fimDe(x) >= ini);
+    if (choque) { setErro(`Já há férias programadas para ${nomeDe(form.funcionario_id)} de ${fmtDataBR(choque.inicio)} a ${fmtDataBR(fimDe(choque))}.`); return; }
+    setSalvando(true); setErro("");
+    try {
+      const body = { funcionario_id: Number(form.funcionario_id), inicio: ini, dias, obs: form.obs.trim() || null };
+      if (form.id) await sbRequest(`ferias_programadas?id=eq.${form.id}`, session, { method: "PATCH", body });
+      else await sbRequest("ferias_programadas", session, { method: "POST", body: { ...body, criado_por_nome: meuNome || null } });
+      setForm(vazio); await carregar();
+    } catch (e) { setErro(msgSupabase(e)); } finally { setSalvando(false); }
+  }
+  async function apagar(f) {
+    try { await sbRequest(`ferias_programadas?id=eq.${f.id}`, session, { method: "DELETE" }); setExcluir(null); await carregar(); }
+    catch (e) { setErro(msgSupabase(e)); }
+  }
+
+  const ativos = funcs.filter((f) => f.ativo !== false);
+  const proximas = lista.filter((f) => fimDe(f) >= hoje);
+  const passadas = lista.filter((f) => fimDe(f) < hoje).reverse();
+  const RED = "#C62828";
+
+  function linha(f) {
+    const fim = fimDe(f);
+    const agora = f.inicio <= hoje && fim >= hoje;
+    const falta = Math.round((new Date(`${f.inicio}T12:00:00`) - new Date(`${hoje}T12:00:00`)) / 86400000);
+    const noPonto = lancadas.has(`${f.funcionario_id}|${f.inicio}`);
+    const mesChegou = f.inicio.slice(0, 7) <= hoje.slice(0, 7);
+    return (
+      <tr key={f.id} style={{ borderTop: `1px solid ${BORDER}`, background: agora ? "#FDECEC" : "#fff" }}>
+        <td style={{ ...tdS, fontWeight: 700, color: agora ? RED : TEXT }}>{nomeDe(f.funcionario_id)}{f.obs && <div style={{ fontSize: 11, color: MUTED, fontWeight: 400 }}>{f.obs}</div>}</td>
+        <td style={tdS}>{fmtDataBR(f.inicio)}</td>
+        <td style={tdS}>{fmtDataBR(fim)}</td>
+        <td style={{ ...tdS, fontWeight: 600 }}>{fmtDataBR(somaDias(fim, 1))}</td>
+        <td style={tdS}>{f.dias}</td>
+        <td style={{ ...tdS, fontSize: 12 }}>
+          <div style={{ color: agora ? RED : fim < hoje ? MUTED : NAVY, fontWeight: 700 }}>{agora ? "De férias agora" : fim < hoje ? "Concluída" : falta === 1 ? "Sai amanhã" : `Sai em ${falta} dias`}</div>
+          <div style={{ color: noPonto ? OK : mesChegou ? DANGER : MUTED }}>{noPonto ? "✓ lançada no ponto" : mesChegou ? "⚠ falta lançar no ponto" : "lançar no ponto no mês"}</div>
+        </td>
+        <td style={{ ...tdS, whiteSpace: "nowrap" }}>
+          {excluir === f.id ? (
+            <span style={{ fontSize: 12 }}>Excluir? <button onClick={() => apagar(f)} style={{ ...btnDangerSmall, padding: "4px 8px" }}>Sim</button> <button onClick={() => setExcluir(null)} style={{ ...btnGhostSmall, padding: "4px 8px" }}>Não</button></span>
+          ) : (
+            <>
+              <button onClick={() => setForm({ id: f.id, funcionario_id: String(f.funcionario_id), inicio: f.inicio, dias: String(f.dias), obs: f.obs || "" })} style={btnGhostSmall}>Editar</button>{" "}
+              <button onClick={() => setExcluir(f.id)} style={btnDangerSmall}><Trash2 size={12} /></button>
+            </>
+          )}
+        </td>
+      </tr>
+    );
+  }
+  const cab = <thead><tr style={{ background: BG }}><th style={thS}>Funcionário</th><th style={thS}>Sai</th><th style={thS}>Último dia</th><th style={thS}>Volta</th><th style={thS}>Dias</th><th style={thS}>Situação</th><th style={thS}></th></tr></thead>;
+  const fimForm = form.inicio && Number(form.dias) > 0 ? somaDias(form.inicio, Number(form.dias) - 1) : "";
+
+  return (
+    <div>
+      <Card style={{ marginBottom: 16 }}>
+        <div style={{ fontWeight: 700, color: NAVY, fontSize: 15, marginBottom: 10 }}>{form.id ? "Editar férias" : "Programar férias"}</div>
+        <div style={{ display: "grid", gridTemplateColumns: "minmax(220px, 2fr) 160px 90px minmax(200px, 2fr) auto", gap: 10, alignItems: "end" }}>
+          <Field label="Funcionário">
+            <select style={selStyle} value={form.funcionario_id} onChange={(e) => setForm({ ...form, funcionario_id: e.target.value })}>
+              <option value="">— escolha —</option>
+              {ativos.map((f) => <option key={f.id} value={f.id}>{f.nome}</option>)}
+            </select>
+          </Field>
+          <Field label="1º dia de férias"><input type="date" style={inputStyle} value={form.inicio} onChange={(e) => setForm({ ...form, inicio: e.target.value })} /></Field>
+          <Field label="Dias"><input style={inputStyle} inputMode="numeric" value={form.dias} onChange={(e) => setForm({ ...form, dias: e.target.value.replace(/[^0-9]/g, "") })} /></Field>
+          <Field label="Observação (opcional)"><input style={inputStyle} value={form.obs} placeholder="Ex.: 1º período, férias coletivas" onChange={(e) => setForm({ ...form, obs: e.target.value })} /></Field>
+          <div style={{ display: "flex", gap: 6 }}>
+            <button onClick={salvar} disabled={salvando} style={btnPrimary}>{salvando ? "Salvando..." : form.id ? "Salvar" : "Programar"}</button>
+            {form.id && <button onClick={() => setForm(vazio)} style={btnGhostSmall}>Cancelar</button>}
+          </div>
+        </div>
+        {fimForm && <div style={{ fontSize: 12, color: MUTED, marginTop: 8 }}>Último dia de férias: <b>{fmtDataBR(fimForm)}</b> · volta ao trabalho: <b>{fmtDataBR(somaDias(fimForm, 1))}</b></div>}
+        <div style={{ fontSize: 12, color: MUTED, marginTop: 6 }}>As férias programadas aparecem na <b>Logística</b> (agenda e aba Férias e folgas). No mês das férias, o ponto do funcionário mostra um botão para lançar.</div>
+      </Card>
+
+      <Card style={{ padding: 0, overflowX: "auto", marginBottom: 16 }}>
+        <div style={{ padding: "12px 14px", fontWeight: 700, color: NAVY, fontSize: 15 }}>Férias programadas ({proximas.length})</div>
+        {carregando ? <div style={{ padding: 14, color: MUTED }}>Carregando...</div>
+          : proximas.length === 0 ? <div style={{ padding: "0 14px 14px", color: MUTED, fontSize: 13 }}>Nenhuma férias programada daqui para frente.</div>
+          : <table style={{ width: "100%", borderCollapse: "collapse", minWidth: 820 }}>{cab}<tbody>{proximas.map(linha)}</tbody></table>}
+      </Card>
+
+      {passadas.length > 0 && (
+        <Card style={{ padding: 0, overflowX: "auto" }}>
+          <div onClick={() => setVerPassadas(!verPassadas)} style={{ padding: "12px 14px", fontWeight: 700, color: NAVY, fontSize: 15, cursor: "pointer" }}>{verPassadas ? "▾" : "▸"} Férias já concluídas ({passadas.length})</div>
+          {verPassadas && <table style={{ width: "100%", borderCollapse: "collapse", minWidth: 820 }}>{cab}<tbody>{passadas.map(linha)}</tbody></table>}
+        </Card>
       )}
     </div>
   );
@@ -1495,7 +2730,7 @@ function FuncionariosView({ funcionarios, setFuncionarios, cargos, session, setE
       }
       setShowForm(false);
       setEditing(null);
-    } catch (e) { setErro(e.message); }
+    } catch (e) { setErro(/funcionarios_cpf_unico/.test(e.message) ? "Já existe outro funcionário com este CPF." : e.message); }
     finally { setSalvando(false); }
   }
   async function handleDelete(id) {
@@ -1535,6 +2770,8 @@ function FuncionariosView({ funcionarios, setFuncionarios, cargos, session, setE
                   <div style={{ fontSize: 12, color: MUTED }}>{f.codigo} · {cargo?.funcao || "sem cargo"}</div>
                 </div>
               </div>
+              {(f.telefone || f.cidade) && <div style={{ marginTop: 8, fontSize: 12, color: MUTED }}>{f.telefone ? `📞 ${f.telefone}` : ""}{f.telefone && f.cidade ? " · " : ""}{f.cidade ? `${f.bairro ? f.bairro + ", " : ""}${f.cidade}` : ""}</div>}
+              {f.demissao && <div style={{ marginTop: 4, fontSize: 12, color: DANGER }}>Demissão {f.demissao.split("-").reverse().join("/")}</div>}
               <div style={{ marginTop: 10, fontSize: 12, color: MUTED, fontFamily: FONT_MONO }}>
                 Admissão {f.admissao} · {brl(salarioTotal)}
                 {f.gratificacao > 0 && <span style={{ color: GOLD }}> (+{brl(f.gratificacao)} grat.)</span>}
@@ -1553,7 +2790,23 @@ function FuncionariosView({ funcionarios, setFuncionarios, cargos, session, setE
 }
 
 function FuncionarioForm({ initial, onCancel, onSave, cargos, salvando }) {
-  const [f, setF] = useState(initial || { codigo: "", nome: "", cargoId: cargos[0]?.id || "", gratificacao: 0, admissao: "", fotoUrl: "" });
+  const [f, setF] = useState(() => ({ ...Object.fromEntries(Object.values(CAMPOS_PESSOAIS_FUNC).map((k) => [k, ""])), codigo: "", nome: "", cargoId: cargos[0]?.id || "", gratificacao: 0, admissao: "", demissao: "", fotoUrl: "", ...(initial || {}) }));
+  const [buscandoCep, setBuscandoCep] = useState(false);
+  const [avisoCep, setAvisoCep] = useState("");
+  const set = (k, v) => setF((s) => ({ ...s, [k]: v }));
+  const txt = (k, rot, extra = {}) => <Field label={rot}><input style={inputStyle} value={f[k] || ""} onChange={(e) => set(k, extra.mask ? extra.mask(e.target.value) : e.target.value)} placeholder={extra.ph} inputMode={extra.inputMode} type={extra.type} onBlur={extra.onBlur} /></Field>;
+  const cpfRuim = f.cpf && soDigitos(f.cpf).length > 0 && !cpfValido(f.cpf);
+  async function buscarCep(v) {
+    const d = soDigitos(v); if (d.length !== 8) return;
+    setBuscandoCep(true); setAvisoCep("");
+    try {
+      const r = await fetch(`https://viacep.com.br/ws/${d}/json/`).then((x) => x.json());
+      if (r.erro) setAvisoCep("CEP não encontrado.");
+      else setF((s) => ({ ...s, logradouro: s.logradouro || r.logradouro || "", bairro: s.bairro || r.bairro || "", cidade: r.localidade || s.cidade, uf: r.uf || s.uf }));
+    } catch (e) { setAvisoCep("Não consegui buscar o CEP agora — preencha à mão."); }
+    finally { setBuscandoCep(false); }
+  }
+  const secao = (t) => <div style={{ gridColumn: "1 / -1", marginTop: 8, paddingTop: 10, borderTop: `1px solid ${BORDER}`, fontSize: 12, fontWeight: 700, color: NAVY, textTransform: "uppercase", letterSpacing: 0.4 }}>{t}</div>;
   const [preview, setPreview] = useState(initial?.fotoUrl || "");
   const fileRef = useRef();
 
@@ -1578,7 +2831,8 @@ function FuncionarioForm({ initial, onCancel, onSave, cargos, salvando }) {
           <input type="file" accept="image/*" ref={fileRef} onChange={handleFoto} style={{ display: "none" }} />
           <div style={{ fontSize: 11, color: MUTED, textAlign: "center", marginTop: 6 }}>Foto</div>
         </div>
-        <div style={{ flex: 1, display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
+        <div style={{ flex: 1, display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(200px, 1fr))", gap: 12 }}>
+          {secao("Contrato")}
           <Field label="Código"><input style={inputStyle} value={f.codigo} onChange={(e) => setF({ ...f, codigo: e.target.value })} /></Field>
           <Field label="Nome completo"><input style={inputStyle} value={f.nome} onChange={(e) => setF({ ...f, nome: e.target.value })} /></Field>
           <Field label="Cargo">
@@ -1589,11 +2843,55 @@ function FuncionarioForm({ initial, onCancel, onSave, cargos, salvando }) {
           </Field>
           <Field label="Admissão"><input type="date" style={inputStyle} value={f.admissao} onChange={(e) => setF({ ...f, admissao: e.target.value })} /></Field>
           <Field label="Gratificação (R$)"><input type="number" step="0.01" style={inputStyle} value={f.gratificacao} onChange={(e) => setF({ ...f, gratificacao: parseFloat(e.target.value) || 0 })} /></Field>
+          {txt("demissao", "Demissão", { type: "date" })}
+
+          {secao("Documentos")}
+          <Field label="CPF">
+            <input style={{ ...inputStyle, borderColor: cpfRuim ? DANGER : BORDER }} value={f.cpf || ""} inputMode="numeric" placeholder="000.000.000-00" onChange={(e) => set("cpf", mascaraCPF(e.target.value))} />
+            {cpfRuim && <div style={{ fontSize: 11, color: DANGER, marginTop: 3 }}>CPF inválido — confira os números.</div>}
+          </Field>
+          {txt("rg", "RG")}
+          {txt("nascimento", "Data de nascimento", { type: "date" })}
+          {txt("pis", "PIS / NIS", { inputMode: "numeric" })}
+          {txt("ctps", "CTPS (número / série)")}
+          {txt("cnhNumero", "CNH (número)", { inputMode: "numeric" })}
+          <Field label="CNH (categoria)">
+            <select style={inputStyle} value={f.cnhCategoria || ""} onChange={(e) => set("cnhCategoria", e.target.value)}>
+              <option value="">—</option>
+              {["A", "B", "AB", "C", "AC", "D", "AD", "E", "AE"].map((c) => <option key={c}>{c}</option>)}
+            </select>
+          </Field>
+          <Field label="CNH (validade)">
+            <input type="date" style={inputStyle} value={f.cnhValidade || ""} onChange={(e) => set("cnhValidade", e.target.value)} />
+            {f.cnhValidade && f.cnhValidade < new Date().toISOString().slice(0, 10) && <div style={{ fontSize: 11, color: DANGER, marginTop: 3 }}>CNH vencida.</div>}
+          </Field>
+
+          {secao("Contato e endereço")}
+          {txt("telefone", "Telefone / WhatsApp", { mask: mascaraFone, inputMode: "tel", ph: "(27) 99999-9999" })}
+          {txt("email", "E-mail", { type: "email" })}
+          <Field label={buscandoCep ? "CEP (buscando...)" : "CEP"}>
+            <input style={inputStyle} value={f.cep || ""} inputMode="numeric" placeholder="00000-000" onChange={(e) => { const v = mascaraCEP(e.target.value); set("cep", v); if (soDigitos(v).length === 8) buscarCep(v); }} />
+            {avisoCep && <div style={{ fontSize: 11, color: MUTED, marginTop: 3 }}>{avisoCep}</div>}
+          </Field>
+          {txt("logradouro", "Rua / avenida")}
+          {txt("numero", "Número")}
+          {txt("complemento", "Complemento")}
+          {txt("bairro", "Bairro")}
+          {txt("cidade", "Cidade")}
+          {txt("uf", "UF", { mask: (v) => v.toUpperCase().slice(0, 2), ph: "ES" })}
+
+          {secao("Emergência e pagamento")}
+          {txt("emergenciaNome", "Contato de emergência (nome)")}
+          {txt("emergenciaTelefone", "Telefone de emergência", { mask: mascaraFone, inputMode: "tel" })}
+          {txt("pix", "Chave PIX")}
+          <div style={{ gridColumn: "1 / -1" }}>
+            <Field label="Observações"><textarea style={{ ...inputStyle, width: "100%", minHeight: 60, boxSizing: "border-box" }} value={f.observacoes || ""} onChange={(e) => set("observacoes", e.target.value)} /></Field>
+          </div>
         </div>
       </div>
       <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 18 }}>
         <button onClick={onCancel} style={btnGhostSmall}>Cancelar</button>
-        <button onClick={() => onSave(f)} disabled={salvando} style={btnPrimary}><Save size={15} /> {salvando ? "Salvando..." : "Salvar"}</button>
+        <button onClick={() => onSave(f)} disabled={salvando || cpfRuim} title={cpfRuim ? "Corrija o CPF antes de salvar" : ""} style={{ ...btnPrimary, opacity: cpfRuim ? 0.6 : 1 }}><Save size={15} /> {salvando ? "Salvando..." : "Salvar"}</button>
       </div>
     </Card>
   );
@@ -1647,6 +2945,15 @@ function LancamentosView({ funcionarios, cargos, lancamentos, setLancamentos, me
   const blankFaltas = { funcionarioId: selId, mes: mesRef, faltasDias: 0, faltasHoras: 0, dsrDias: 0, atestadoDias: 0, faltasDatas: [], dsrManual: false, folgasDatas: [], folgasObs: {}, afastamentos: [], atrasosManual: false };
   const [novaFalta, setNovaFalta] = useState("");
   const [novoAfast, setNovoAfast] = useState({ tipo: "atestado", inicio: "", dias: "1", obs: "" });
+  const bancoMovs = useBancoMovs(session, mesRef, selId || -1, 0);
+  // férias programadas pelo RH que começam neste mês (botão para lançar no ponto)
+  const [feriasProg, setFeriasProg] = useState([]);
+  useEffect(() => {
+    if (!selId) { setFeriasProg([]); return; }
+    const { inicio, fimExclusivo } = mesRange(mesRef);
+    sbRequest(`ferias_programadas?select=*&funcionario_id=eq.${selId}&inicio=gte.${inicio}&inicio=lt.${fimExclusivo}&order=inicio.asc`, session)
+      .then((r) => setFeriasProg(r || [])).catch(() => setFeriasProg([]));
+  }, [selId, mesRef]); // eslint-disable-line
   const [atrasoTxt, setAtrasoTxt] = useState("");
   const [novaFolga, setNovaFolga] = useState("");
   const [novaFolgaObs, setNovaFolgaObs] = useState("");
@@ -1803,7 +3110,9 @@ function LancamentosView({ funcionarios, cargos, lancamentos, setLancamentos, me
   if (!funcionarios.length) return <div style={{ color: MUTED }}>Cadastre um funcionário primeiro na aba "Funcionários".</div>;
 
   const agregado = agregarMes(registrosMes);
-  const lancParaCalculo = { ...agregado, mes: mesRef, faltasDias: faltasForm.faltasDias, faltasHoras: faltasForm.atrasosManual ? hhmmToDecimal(atrasoTxt) : atrasosEfetivo, dsrDias: faltasForm.dsrDias };
+  const atrasosParaCalculo = faltasForm.atrasosManual ? hhmmToDecimal(atrasoTxt) : atrasosEfetivo;
+  const bancoMes = resumoBancoMes(registrosMes, bancoMovs, atrasosParaCalculo);
+  const lancParaCalculo = aplicarBancoNoLanc({ ...agregado, mes: mesRef, faltasDias: faltasForm.faltasDias, faltasHoras: atrasosParaCalculo, dsrDias: faltasForm.dsrDias }, bancoMes);
   const preview = funcionario ? calcularLancamento(funcionario, cargos, lancParaCalculo) : null;
   const pontoFormSemHorarioFixo = !diaTemHorarioFixo(pontoForm.data, pontoForm.feriado);
 
@@ -1972,7 +3281,7 @@ function LancamentosView({ funcionarios, cargos, lancamentos, setLancamentos, me
                           </td>
                           <td style={{ padding: "6px" }}>
                             {tags.length === 0 ? <span style={{ color: MUTED }}>só horas normais</span> : tags.map(([k, v]) => (
-                              <span key={k} style={{ marginRight: 8, color: BAR_COLORS[k] || MUTED }}>{CAMPOS_LANC.find((c2) => c2.key === k)?.label.replace("H. Extras ", "").replace("Adic. ", "") || k}: {decimalToHHMM(v)}</span>
+                              <span key={k} style={{ marginRight: 8, color: BAR_COLORS[k] || MUTED }}>{k === "banco" ? "→ banco de horas" : CAMPOS_LANC.find((c2) => c2.key === k)?.label.replace("H. Extras ", "").replace("Adic. ", "") || k}: {decimalToHHMM(v)}</span>
                             ))}
                           </td>
                           <td style={{ padding: "6px", textAlign: "right" }}>
@@ -2049,6 +3358,12 @@ function LancamentosView({ funcionarios, cargos, lancamentos, setLancamentos, me
                 {legadoAtestado && <div style={{ fontSize: 11, color: MUTED, marginTop: 4 }}>Lançado antes sem data. Ao lançar o atestado com data abaixo, passa a ser calculado.</div>}
               </Field>
               <div style={{ gridColumn: "1 / -1", borderTop: `1px dashed ${BORDER}`, paddingTop: 12 }}>
+                {feriasProg.filter((p) => !(faltasForm.afastamentos || []).some((x) => x.tipo === "ferias" && x.inicio === p.inicio)).map((p) => (
+                  <div key={p.id} style={{ background: "#E8F4EE", border: "1px solid #B9DCC8", borderRadius: 8, padding: "8px 12px", marginBottom: 10, display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, flexWrap: "wrap", fontSize: 13 }}>
+                    <span>📅 <b>Férias programadas pelo RH:</b> {fmtDiaMes(p.inicio)} a {fmtDiaMes(diasDoAfastamento(p).slice(-1)[0])} ({p.dias} dias){p.obs ? ` · ${p.obs}` : ""}</span>
+                    <button type="button" style={btnGhostSmall} onClick={() => setFaltasForm((f) => ({ ...f, afastamentos: [...(f.afastamentos || []), { id: crypto.randomUUID(), tipo: "ferias", inicio: p.inicio, dias: p.dias, obs: (p.obs || "").trim() }] }))}><Plus size={13} /> Lançar no ponto</button>
+                  </div>
+                ))}
                 <Field label="Atestado, férias ou licença — data de início e quantidade de dias">
                   <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
                     <select style={selStyle} value={novoAfast.tipo} onChange={(e) => setNovoAfast({ ...novoAfast, tipo: e.target.value })}>
@@ -2148,6 +3463,11 @@ function LancamentosView({ funcionarios, cargos, lancamentos, setLancamentos, me
                 <span style={{ fontFamily: FONT_MONO }}>{brl(preview.totalValorExcedentes)}</span>
               </div>
             )}
+            {(bancoMes.credito > 0 || bancoMes.usado > 0) && (
+              <div style={{ fontSize: 12, marginTop: 8, padding: "6px 8px", borderRadius: 6, background: "rgba(255,255,255,0.08)" }}>
+                <b>Banco de horas:</b> crédito {minHHMM(bancoMes.credito)}{bancoMes.folgas ? ` · folgas ${minHHMM(bancoMes.folgas)}` : ""}{bancoMes.compUsado ? ` · cobriu saídas ${minHHMM(bancoMes.compUsado)}` : ""} · saldo <b>{minHHMM(bancoMes.saldo)}</b>{bancoMes.pagarMin ? " → entra como 100% abaixo" : ""}
+              </div>
+            )}
             {preview.totalDescontos > 0 && (
               <div style={{ display: "flex", justifyContent: "space-between", fontSize: 13, color: "#FF9DA8", marginTop: 6 }}>
                 <span>Descontos (faltas/DSR)</span><span style={{ fontFamily: FONT_MONO }}>- {brl(preview.totalDescontos)}</span>
@@ -2168,6 +3488,7 @@ function LancamentosView({ funcionarios, cargos, lancamentos, setLancamentos, me
 // =========================================================
 function RelatoriosView({ funcionarios, cargos, lancamentos, mesRef, setMesRef, session, setErro }) {
   const [registrosSemanas, setRegistrosSemanas] = useState([]);
+  const bancoMovsRel = useBancoMovs(session, mesRef, null, 0);
   // semanas inteiras (escala 5x2) → marca descanso trabalhado → fica só o mês
   const registrosMes = useMemo(() => {
     const out = [];
@@ -2198,11 +3519,12 @@ function RelatoriosView({ funcionarios, cargos, lancamentos, mesRef, setMesRef, 
     const agregado = agregarMes(registrosFunc);
     const afasts = afastamentosNoMes(lancamentos, f.id, mesRef, null);
     const atrasos = lancFaltas.atrasosManual ? (lancFaltas.faltasHoras || 0) : calcularAtrasosMes(registrosFunc, diasSemAtraso(lancFaltas, afasts)).horas;
-    const lanc = { ...agregado, mes: mesRef, faltasDias: lancFaltas.faltasDias || 0, faltasHoras: atrasos, dsrDias: lancFaltas.dsrDias || 0 };
+    const banco = resumoBancoMes(registrosFunc, bancoMovsRel.filter((m) => String(m.funcionario_id) === String(f.id)), atrasos);
+    const lanc = aplicarBancoNoLanc({ ...agregado, mes: mesRef, faltasDias: lancFaltas.faltasDias || 0, faltasHoras: atrasos, dsrDias: lancFaltas.dsrDias || 0 }, banco);
     const calc = calcularLancamento(f, cargos, lanc);
     const cargo = cargos.find((c) => c.id === f.cargoId);
-    return { f, cargo, lanc, calc, horasNormais: agregado.normal };
-  }), [funcionarios, cargos, lancamentos, registrosMes, mesRef]);
+    return { f, cargo, lanc, calc, horasNormais: agregado.normal, banco };
+  }), [funcionarios, cargos, lancamentos, registrosMes, mesRef, bancoMovsRel]);
 
   const rows = useMemo(
     () => (funcSelId === "todos" ? rowsTodas : rowsTodas.filter((r) => String(r.f.id) === String(funcSelId))),
@@ -2470,7 +3792,7 @@ function RelatoriosView({ funcionarios, cargos, lancamentos, mesRef, setMesRef, 
                         </td>
                         <td style={{ padding: "10px 14px" }}>
                           {tags.length === 0 ? <span style={{ color: MUTED }}>só horas normais ({decimalToHHMM(c.normal)})</span> : tags.map(([k, v]) => (
-                            <div key={k} style={{ color: BAR_COLORS[k] || MUTED }}>{CAMPOS_LANC.find((c2) => c2.key === k)?.label || k}: {decimalToHHMM(v)}</div>
+                            <div key={k} style={{ color: BAR_COLORS[k] || MUTED }}>{k === "banco" ? "→ Banco de horas" : CAMPOS_LANC.find((c2) => c2.key === k)?.label || k}: {decimalToHHMM(v)}</div>
                           ))}
                         </td>
                         <td style={{ padding: "10px 14px", fontFamily: FONT_MONO, fontWeight: 600, color: GOLD }}>{brl(valorDia)}</td>
@@ -2608,7 +3930,7 @@ function ConsultaView({ funcionarios, cargos, lancamentos, session, setErro }) {
                       </td>
                       <td style={{ padding: "10px 14px" }}>
                         {tags.length === 0 ? <span style={{ color: MUTED }}>só horas normais ({decimalToHHMM(c.normal)})</span> : tags.map(([k, v]) => (
-                          <div key={k} style={{ color: BAR_COLORS[k] || MUTED }}>{CAMPOS_LANC.find((c2) => c2.key === k)?.label || k}: {decimalToHHMM(v)}</div>
+                          <div key={k} style={{ color: BAR_COLORS[k] || MUTED }}>{k === "banco" ? "→ Banco de horas" : CAMPOS_LANC.find((c2) => c2.key === k)?.label || k}: {decimalToHHMM(v)}</div>
                         ))}
                       </td>
                       <td style={{ padding: "10px 14px", fontFamily: FONT_MONO, fontWeight: 600, color: GOLD }}>{brl(valorDia)}</td>
@@ -2675,9 +3997,10 @@ function UsuariosView({ session, setErro, meuId }) {
       chamarFuncao("usuarios-admin", session, { acao: "listar" }).then((r) => { setSemFuncao(false); return r.usuarios || []; }).catch(() => { setSemFuncao(true); return null; }),
     ])
       .then(([p, ua, us]) => {
-        const lista = [...(p || [])];
+        const lista = [...(p || [])].filter((x) => x.tipo !== "funcionario");
         const mapaContas = {};
         (us || []).forEach((u) => {
+          if (String(u.email || "").endsWith("@" + DOMINIO_LOGIN_FUNC)) return; // logins do Meu ponto ficam em RH › Ponto externo
           mapaContas[u.id] = u;
           // login que existe no Supabase mas ficou sem perfil (acesso removido antes)
           if (!lista.some((x) => x.id === u.id)) lista.push({ id: u.id, email: u.email, nome: null, is_admin: false, semPerfil: true });
@@ -3308,7 +4631,7 @@ function OrcamentosComercialView({ session, setErro, clientes }) {
       if (mudouChave) {
         const dups = await possiveisDuplicados().catch(() => []);
         if (dups.length && !window.confirm(
-          `ATENÇÃO: parece que esta venda já foi lançada:\n\n${dups.slice(0, 6).map((d) => `• ${d.numero_or ? `PR ${d.numero_or} · ` : ""}${d.evento} · ${brl(Number(d.valor))} · ${STATUS_ORCAMENTO.find((s) => s.id === d.status)?.label || d.status} · ${d.mes_ref ? d.mes_ref.slice(5, 7) + "/" + d.mes_ref.slice(0, 4) : ""}`).join("\n")}\n\nSalvar mesmo assim? (Cancelar = não salva)`
+          `ATENÇÃO: parece que esta venda já foi lançada:\n\n${dups.slice(0, 6).map((d) => `• ${d.numero_or ? `${fmtPR(d.numero_or)} · ` : ""}${d.evento} · ${brl(Number(d.valor))} · ${STATUS_ORCAMENTO.find((s) => s.id === d.status)?.label || d.status} · ${d.mes_ref ? d.mes_ref.slice(5, 7) + "/" + d.mes_ref.slice(0, 4) : ""}`).join("\n")}\n\nSalvar mesmo assim? (Cancelar = não salva)`
         )) { setSalvando(false); return; }
       }
       const mesRefCalc = form.dataEvento ? `${form.dataEvento.slice(0, 7)}-01` : `${mesRef}-01`;
@@ -3553,7 +4876,7 @@ function OrcamentosComercialView({ session, setErro, clientes }) {
             </Field>
             <Field label="Local"><input style={inputStyle} value={form.local} onChange={(e) => setForm({ ...form, local: e.target.value })} /></Field>
             <Field label="Data do evento"><input type="date" style={inputStyle} value={form.dataEvento} onChange={(e) => setForm({ ...form, dataEvento: e.target.value })} /></Field>
-            <Field label="PR (nº)"><input style={inputStyle} value={form.numeroOr} onChange={(e) => setForm({ ...form, numeroOr: e.target.value })} placeholder="839/26" /></Field>
+            <Field label="PR (nº)"><input style={inputStyle} value={form.numeroOr} onChange={(e) => setForm({ ...form, numeroOr: e.target.value })} placeholder="automático ao salvar" title="Deixe em branco: o sistema gera o próximo número (PR1020/26…)" /></Field>
             <Field label={editing?.temComposicao ? "Valor (R$) — vem da composição" : "Valor (R$) — opcional, a composição calcula"}><input type="number" step="0.01" style={inputStyle} disabled={!!editing?.temComposicao} value={form.valor} onChange={(e) => setForm({ ...form, valor: parseFloat(e.target.value) || 0 })} /></Field>
             <Field label="Empresa">
               <select style={inputStyle} value={form.empresa} onChange={(e) => setForm({ ...form, empresa: e.target.value })}>
@@ -3707,6 +5030,42 @@ function custoDoItem(it) {
 }
 
 // p = { bv, simples, comissao, margem } em fração (0.12 = 12%), ajuste em R$
+// abaixo deste markup multiplicador (preço ÷ custos) o orçamento mostra alerta
+// margem de contribuição: mínimo aceitável e ideal (padrão das composições novas).
+// O markup mínimo NÃO é fixo: é o markup equivalente à margem mínima com os impostos (BV+Simples+comissão)
+// do orçamento — assim o alerta de margem e o de markup sempre batem.
+// Os valores vêm de config_sistema (Cadastros › Configurações, só administradores). Estes são o padrão até carregar.
+const CFG_MARGEM = { min: 0.505, ideal: 0.6, teto: 0.85, diverg: 0.15 };
+const CHAVES_CFG_MARGEM = { margem_minima: "min", margem_ideal: "ideal", margem_teto_alerta: "teto", margem_divergencia_real: "diverg" };
+let cfgMargemPromise = null;
+function carregarCfgMargem(session, forcar) {
+  if (cfgMargemPromise && !forcar) return cfgMargemPromise;
+  cfgMargemPromise = sbRequest(`config_sistema?select=chave,valor&chave=in.(${Object.keys(CHAVES_CFG_MARGEM).join(",")})`, session)
+    .then((rows) => {
+      (rows || []).forEach((r) => { const k = CHAVES_CFG_MARGEM[r.chave]; const v = Number(r.valor); if (k && Number.isFinite(v)) CFG_MARGEM[k] = v; });
+      try { window.dispatchEvent(new Event("psv-cfg-margem")); } catch (e) { /* sem window */ }
+      return CFG_MARGEM;
+    })
+    .catch(() => { cfgMargemPromise = null; return CFG_MARGEM; });
+  return cfgMargemPromise;
+}
+// re-renderiza o componente quando a configuração de margens carrega ou muda
+function useCfgMargem(session) {
+  const [, setV] = useState(0);
+  useEffect(() => {
+    const h = () => setV((x) => x + 1);
+    window.addEventListener("psv-cfg-margem", h);
+    carregarCfgMargem(session).then(h);
+    return () => window.removeEventListener("psv-cfg-margem", h);
+  }, []); // eslint-disable-line
+  return CFG_MARGEM;
+}
+const fmtPctM = (f) => `${(Math.round(f * 1000) / 10).toString().replace(".", ",")}%`;
+const markupDaMargem = (m, impostos) => (1 - impostos - m > 0 ? 1 / (1 - impostos - m) : 0);
+const markupBaixo = (calc) => calc && calc.total6 > 0 && calc.precoFinal > 0 && calc.lucroPct < CFG_MARGEM.min - 1e-9;
+const markupAbaixoIdeal = (calc) => calc && calc.total6 > 0 && calc.precoFinal > 0 && calc.lucroPct < CFG_MARGEM.ideal - 1e-9;
+const fmtX = (v) => `${v.toFixed(2).replace(".", ",")}×`;
+
 function calcularComposicao(itens, p, ajuste) {
   const soma = (cat) => itens.filter((i) => i.categoria === cat).reduce((s, i) => s + custoDoItem(i), 0);
   const totalLona = soma("lona_adesivo");
@@ -3724,7 +5083,13 @@ function calcularComposicao(itens, p, ajuste) {
   // lucro em R$ e em % sobre (custos + BV + Simples + comissão) — o "markup sobre o custo"
   const lucroR = precoFinal - (total6 + bvR + simplesR + comissaoR);
   const lucroSobreCusto = precoFinal - lucroR > 0 ? lucroR / (precoFinal - lucroR) : 0;
-  return { totalLona, totalOutros, totalSub, total3, total4, total6, divisor, precoVenda, precoFinal, bvR, simplesR, comissaoR, margemR, lucroPct, lucroR, lucroSobreCusto };
+  // markup (demonstrativo): preço de venda final ÷ total de custos (Total 6)
+  const markupMult = total6 > 0 ? precoFinal / total6 : 0;
+  const markupPct = total6 > 0 ? markupMult - 1 : 0;
+  const impostosPct = p.bv + p.simples + p.comissao;
+  const markupMin = markupDaMargem(CFG_MARGEM.min, impostosPct);
+  const markupIdeal = markupDaMargem(CFG_MARGEM.ideal, impostosPct);
+  return { markupMin, markupIdeal, impostosPct, totalLona, totalOutros, totalSub, total3, total4, total6, divisor, precoVenda, precoFinal, bvR, simplesR, comissaoR, margemR, lucroPct, lucroR, lucroSobreCusto, markupMult, markupPct };
 }
 
 function itemFromRow(r) {
@@ -3853,7 +5218,7 @@ function gerarPdfComposicao({ orc, itens, calc, params, ajuste, numeroOr, modo, 
       ${linhaR(`BV (${num(params.bv * 100)}%)`, brlR(calc.bvR))}
       ${linhaR(`Simples (${num(params.simples * 100)}%)`, brlR(calc.simplesR))}
       ${linhaR(`Comissão (${num(params.comissao * 100)}%)`, brlR(calc.comissaoR))}
-      ${linhaR(params.modo === "custo" ? `Margem de contribuição — markup ${num((params.markup || 0) * 100)}% sobre custo + impostos` : `Margem de contribuição (${num(params.margem * 100)}% da venda)`, brlR(calc.margemR))}
+      ${linhaR(`Margem de contribuição (${num(params.margem * 100)}% da venda)`, brlR(calc.margemR))}
     </tbody></table>
     <div class="faixa" style="background:#ED1C24">VALOR FINAL</div>
     <table class="resumo"><tbody>
@@ -3862,8 +5227,10 @@ function gerarPdfComposicao({ orc, itens, calc, params, ajuste, numeroOr, modo, 
       ${descontoFinal > 0 ? linhaR("Desconto final ao cliente", "− " + brlR(descontoFinal)) : ""}
       ${linhaR("PREÇO DE VENDA FINAL", brlR(calc.precoFinal), true)}
       ${linhaR("MARGEM DE CONTRIBUIÇÃO (% da venda)", `${(calc.lucroPct * 100).toFixed(2).replace(".", ",")}%`, true)}
-      ${linhaR("MARKUP REALIZADO (sobre custo + impostos)", `${(calc.lucroSobreCusto * 100).toFixed(2).replace(".", ",")}%`, true)}
-    </tbody></table>`;
+      ${linhaR("MARKUP MULTIPLICADOR (preço ÷ custos)", calc.markupMult > 0 ? `${calc.markupMult.toFixed(2).replace(".", ",")}×` : "—", true)}
+      ${linhaR("% MARKUP (sobre os custos)", calc.markupMult > 0 ? `${(calc.markupPct * 100).toFixed(2).replace(".", ",")}%` : "—", true)}
+    </tbody></table>
+    ${markupBaixo(calc) ? `<div style="background:#FFF1B8;color:#7A5200;border:1px solid #E8C547;padding:8px 10px;margin-top:8px;font-weight:600;font-size:12px">⚠️ Abaixo do mínimo: margem ${(calc.lucroPct * 100).toFixed(1).replace(".", ",")}% (mín. ${fmtPctM(CFG_MARGEM.min)}) · markup ${fmtX(calc.markupMult)} (mín. ${fmtX(calc.markupMin)}) — preço final mínimo: ${esc(brlR(calc.total6 * calc.markupMin))}</div>` : ""}`;
 
   const totalCliente = `<div class="total-cliente"><span>VALOR TOTAL</span><b>${esc(brlR(calc.precoFinal))}</b></div>`;
 
@@ -3895,7 +5262,7 @@ function gerarPdfComposicao({ orc, itens, calc, params, ajuste, numeroOr, modo, 
   </style></head><body>
     <div class="topo">
       <div style="display:flex;align-items:center;gap:14px">${orc.empresa === "vs" || !LOGOS_EMPRESA.prosign ? "" : `<img src="${LOGOS_EMPRESA.prosign}" alt="Prosign">`}<img src="${LOGO_PSVIEW_ESCURA}" alt="PSView"></div>
-      <div class="titulo"><b>${interno ? "PREVISÃO DE CUSTO" : "ORÇAMENTO"}${numeroOr ? ` · PR ${esc(numeroOr)}` : ""}</b>
+      <div class="titulo"><b>${interno ? "PREVISÃO DE CUSTO" : "ORÇAMENTO"}${numeroOr ? ` · ${esc(fmtPR(numeroOr))}` : ""}</b>
         ${interno ? '<span class="interno-tag">USO INTERNO — NÃO ENVIAR AO CLIENTE</span>' : `<span>Emitido em ${hoje}</span>`}</div>
     </div>
     <div class="dados">
@@ -4022,7 +5389,81 @@ function gerarOrcamentoCliente({ orc, numeroOr, grupos, total, desconto = 0, obs
   return true;
 }
 
+// Versões do orçamento: guarda cópias congeladas (ex.: a original) para consulta, e o orçamento segue sendo editado
 function ComposicaoOrcamentoView({ orcamentoId, session, setErro, onVoltar }) {
+  const [versoes, setVersoes] = useState([]);
+  const [ver, setVer] = useState(null); // versão aberta para consulta (com os dados)
+  const [aberto, setAberto] = useState(false);
+  const [desc, setDesc] = useState("");
+  const [gravando, setGravando] = useState(false);
+  const [abrindo, setAbrindo] = useState(null);
+  const [semTabela, setSemTabela] = useState(false);
+  const meuNome = useMeuNome(session);
+  const carregarVersoes = () => sbRequest(`orcamento_versoes?select=id,versao,descricao,valor,criado_em,criado_por_nome&orcamento_id=eq.${orcamentoId}&order=versao.asc`, session)
+    .then((r) => { setVersoes(r || []); setSemTabela(false); })
+    .catch((e) => { if (/orcamento_versoes/.test(e.message)) setSemTabela(true); });
+  useEffect(() => { carregarVersoes(); }, [orcamentoId]); // eslint-disable-line
+
+  async function guardar() {
+    setGravando(true); setErro("");
+    try {
+      const padrao = versoes.length ? "" : "Original";
+      await sbRequest("rpc/criar_versao_orcamento", session, { method: "POST", body: { oid: orcamentoId, descricao: desc.trim() || padrao, nome: meuNome || null } });
+      setDesc(""); await carregarVersoes();
+    } catch (e) { setErro(msgSupabase(e)); } finally { setGravando(false); }
+  }
+  async function abrir(v) {
+    setAbrindo(v.id);
+    try {
+      const r = await sbRequest(`orcamento_versoes?select=*&id=eq.${v.id}`, session);
+      if (r?.[0]) { setVer(r[0]); setAberto(false); }
+    } catch (e) { setErro(msgSupabase(e)); } finally { setAbrindo(null); }
+  }
+  const atualN = versoes.length + 1;
+  const rotulo = (v) => `Versão ${v.versao}${v.descricao ? ` · ${v.descricao}` : ""}`;
+
+  const barra = semTabela ? null : (
+    <div style={{ position: "relative" }}>
+      <button onClick={() => setAberto(!aberto)} style={{ ...btnGhostSmall, fontWeight: 700, borderColor: versoes.length ? NAVY : BORDER, color: NAVY }}>
+        📑 {ver ? rotulo(ver) : versoes.length ? `Versão ${atualN} (atual)` : "Versões"} ▾
+      </button>
+      {aberto && (
+        <div style={{ position: "absolute", right: 0, top: "calc(100% + 6px)", zIndex: 50, width: 420, maxWidth: "90vw", background: "#fff", border: `1px solid ${BORDER}`, borderRadius: 10, boxShadow: "0 10px 30px rgba(0,0,0,.15)", padding: 12 }}>
+          <div style={{ fontSize: 12, fontWeight: 700, color: MUTED, textTransform: "uppercase", letterSpacing: 0.4, marginBottom: 6 }}>Versões deste orçamento</div>
+          {versoes.length === 0 && <div style={{ fontSize: 12, color: MUTED, marginBottom: 8 }}>Nenhuma versão guardada ainda. Guarde a <b>original</b> antes de começar a mudar.</div>}
+          {versoes.map((v) => (
+            <div key={v.id} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, padding: "7px 8px", borderRadius: 6, background: ver?.id === v.id ? "#EEF2F8" : "transparent", borderBottom: `1px solid ${BG}` }}>
+              <div style={{ fontSize: 13 }}>
+                <b>{rotulo(v)}</b>
+                <div style={{ fontSize: 11, color: MUTED }}>{fmtDataBR(v.criado_em)}{v.criado_por_nome ? ` · ${v.criado_por_nome}` : ""} · {brl(v.valor)}</div>
+              </div>
+              {ver?.id === v.id ? <span style={{ fontSize: 11, color: NAVY, fontWeight: 700 }}>aberta</span>
+                : <button onClick={() => abrir(v)} disabled={!!abrindo} style={btnGhostSmall}>{abrindo === v.id ? "..." : "Consultar"}</button>}
+            </div>
+          ))}
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, padding: "7px 8px", borderRadius: 6, background: !ver ? "#EEF2F8" : "transparent" }}>
+            <div style={{ fontSize: 13 }}><b>Versão {atualN} · atual</b><div style={{ fontSize: 11, color: MUTED }}>a que está sendo editada</div></div>
+            {ver ? <button onClick={() => { setVer(null); setAberto(false); }} style={btnGhostSmall}>Abrir</button> : <span style={{ fontSize: 11, color: NAVY, fontWeight: 700 }}>aberta</span>}
+          </div>
+          {!ver && (
+            <div style={{ borderTop: `1px solid ${BORDER}`, marginTop: 8, paddingTop: 10 }}>
+              <div style={{ fontSize: 12, color: TEXT, marginBottom: 6 }}>Guardar uma cópia de como o orçamento está <b>agora</b> (salve a composição antes). Depois continue alterando normalmente.</div>
+              <div style={{ display: "flex", gap: 6 }}>
+                <input value={desc} onChange={(e) => setDesc(e.target.value)} placeholder={versoes.length ? "Nome da versão (ex.: após reunião 15/12)" : "Original"} style={{ ...inputStyle, flex: 1, fontSize: 13, padding: "7px 9px" }} />
+                <button onClick={guardar} disabled={gravando} style={btnPrimary}>{gravando ? "Guardando..." : `Guardar versão ${atualN}`}</button>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+
+  if (ver) return <ComposicaoOrcamentoBase key={`v-${ver.id}`} orcamentoId={orcamentoId} session={session} setErro={setErro} onVoltar={() => setVer(null)} versao={ver} barra={barra} />;
+  return <ComposicaoOrcamentoBase key="atual" orcamentoId={orcamentoId} session={session} setErro={setErro} onVoltar={onVoltar} barra={barra} />;
+}
+
+function ComposicaoOrcamentoBase({ orcamentoId, session, setErro, onVoltar, versao, barra }) {
   const [carregando, setCarregando] = useState(true);
   const [salvando, setSalvando] = useState(false);
   const [salvo, setSalvo] = useState(false);
@@ -4033,9 +5474,10 @@ function ComposicaoOrcamentoView({ orcamentoId, session, setErro, onVoltar }) {
   const [bv, setBv] = useState("0");
   const [simples, setSimples] = useState("12");
   const [comissao, setComissao] = useState("0");
-  const [margem, setMargem] = useState("55,5");
+  useCfgMargem(session);
+  const [margem, setMargem] = useState(() => String(Math.round(CFG_MARGEM.ideal * 1000) / 10).replace(".", ",")); // padrão = margem ideal da configuração
   // como o lucro é informado: "custo" = markup sobre (custos + impostos); "venda" = % do preço de venda (modo antigo)
-  const [modoMargem, setModoMargem] = useState("custo");
+  const [modoMargem] = useState("venda"); // preço sempre pela margem de contribuição; markup só demonstrativo
   const [markup, setMarkup] = useState("60");
   const [ajuste, setAjuste] = useState("0");
   const [catalogo, setCatalogo] = useState([]);
@@ -4087,11 +5529,12 @@ function ComposicaoOrcamentoView({ orcamentoId, session, setErro, onVoltar }) {
 
   useEffect(() => {
     setCarregando(true);
-    Promise.all([
+    // versão guardada: tudo vem da cópia congelada
+    (versao ? Promise.resolve([[versao.dados.orcamento], versao.dados.itens || [], versao.dados.cliente_itens || []]) : Promise.all([
       sbRequest(`orcamentos?select=*,clientes:pessoas(nome,documento,contato,telefone,celular,email,end_logradouro,end_numero,end_complemento,end_bairro,end_cidade)&id=eq.${orcamentoId}`, session),
       sbRequest(`orcamento_itens?select=*&orcamento_id=eq.${orcamentoId}&order=ordem.asc`, session),
       sbRequest(`orcamento_cliente_itens?select=*&orcamento_id=eq.${orcamentoId}&order=ordem.asc`, session).catch(() => []),
-    ])
+    ]))
       .then(([o, its, gs]) => {
         const unico = (gs || []).find((g) => g.tipo === "unico");
         if (unico) setItemUnico({ id: unico.id, titulo: unico.titulo || "", descricao: unico.descricao || "" });
@@ -4107,10 +5550,13 @@ function ComposicaoOrcamentoView({ orcamentoId, session, setErro, onVoltar }) {
           setEmpresaFat(row.empresa === "vs" ? "vs" : "prosign");
           setAtendimento(row.responsavel || "");
           const pct = (f) => String(Math.round(Number(f || 0) * 10000) / 100).replace(".", ",");
-          setBv(pct(row.bv_pct)); setSimples(pct(row.simples_pct)); setComissao(pct(row.comissao_pct)); setMargem(pct(row.margem_pct));
+          setBv(pct(row.bv_pct)); setSimples(pct(row.simples_pct)); setComissao(pct(row.comissao_pct));
+          // composição nova (ainda sem itens salvos) abre com a margem ideal da configuração
+          if (row.tem_composicao || versao) setMargem(pct(row.margem_pct));
+          else carregarCfgMargem(session).then((c) => setMargem(pct(c.ideal)));
           // orçamentos antigos ficam como foram salvos (% da venda); composição nova já abre em markup sobre o custo
-          if (row.margem_modo === "custo") { setModoMargem("custo"); setMarkup(pct(row.markup_pct)); }
-          else if (row.tem_composicao) setModoMargem("venda");
+          // o preço é sempre formado pela margem de contribuição; orçamento salvo em markup abre com a margem equivalente (mesmo preço)
+          if (row.margem_modo === "custo" && row.markup_pct != null) { const m = Number(row.markup_pct); setMargem(pct(m > -1 ? m / (1 + m) : 0)); }
           setAjuste(String(Number(row.ajuste || 0)).replace(".", ","));
           setDescontoFinal(Number(row.desconto_final) ? String(Number(row.desconto_final)).replace(".", ",") : "");
           setMostrarDesc(!!row.mostrar_desconto);
@@ -4128,12 +5574,6 @@ function ComposicaoOrcamentoView({ orcamentoId, session, setErro, onVoltar }) {
     modo: modoMargem, markup: modoMargem === "custo" ? markupF : null };
   // troca de modo mantendo o mesmo preço
   const fmtPct = (f) => String(Math.round(f * 10000) / 100).replace(".", ",");
-  const trocarModoMargem = (novo) => {
-    if (novo === modoMargem) return;
-    if (novo === "custo") { const m = numBR(margem) / 100; setMarkup(fmtPct(m < 1 ? m / (1 - m) : 0)); }
-    else setMargem(fmtPct(params.margem));
-    setModoMargem(novo); setSalvo(false);
-  };
   const descFinalR = (() => { const v = numDigitado(descontoFinal); return isNaN(v) ? 0 : Math.max(0, Math.round(v * 100) / 100); })();
   // preço antes do desconto final (o que já estava fechado) e preço final já com o desconto
   const calcSemDesc = useMemo(() => calcularComposicao(itens, params, numBR(ajuste)), [itens, bv, simples, comissao, margem, ajuste, modoMargem, markup]); // eslint-disable-line
@@ -4186,6 +5626,7 @@ function ComposicaoOrcamentoView({ orcamentoId, session, setErro, onVoltar }) {
   }
 
   async function handleSalvar() {
+    if (versao) return;
     setSalvando(true);
     setErro("");
     try {
@@ -4251,7 +5692,7 @@ function ComposicaoOrcamentoView({ orcamentoId, session, setErro, onVoltar }) {
     finally { setSalvando(false); }
   }
 
-  const travado = orc?.status === "faturado";
+  const travado = orc?.status === "faturado" || !!versao;
   async function gravarTextosCliente() {
     const body = { obs_cliente: obsCliente.trim() || null, responsavel: atendimento.trim() || null };
     if (obsCatalogo.length || obsPadrao.length) body.obs_padrao = obsPadrao;
@@ -4267,6 +5708,7 @@ function ComposicaoOrcamentoView({ orcamentoId, session, setErro, onVoltar }) {
     setSalvoTextos(true);
   }
   async function salvarTextosCliente() {
+    if (versao) return;
     setSalvandoTextos(true); setErro("");
     try { await gravarTextosCliente(); } catch (e) { setErro(msgSupabase(e)); }
     finally { setSalvandoTextos(false); }
@@ -4402,17 +5844,26 @@ function ComposicaoOrcamentoView({ orcamentoId, session, setErro, onVoltar }) {
   return (
     <div>
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 14, flexWrap: "wrap", gap: 10 }}>
-        <button onClick={onVoltar} style={btnGhostSmall}>← Voltar aos orçamentos</button>
-        <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+        <button onClick={onVoltar} style={btnGhostSmall}>{versao ? "← Voltar para a versão atual" : "← Voltar aos orçamentos"}</button>
+        <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+          {barra}
           <button onClick={() => abrirPdf("interno")} style={btnGhostSmall} title="Layout da planilha, com custos e margem">PDF interno (custos)</button>
           <button onClick={abrirOrcamentoCliente} style={{ ...btnGhostSmall, borderColor: GOLD, color: GOLD, fontWeight: 600 }} title="Documento para o cliente: um item por centro de resultado, com descrição e valor">Orçamento para cliente</button>
-          <button onClick={handleSalvar} disabled={salvando || travado} style={btnPrimary}>
-            <Save size={15} /> {salvando ? "Salvando..." : salvo ? "Salvo ✓" : "Salvar composição"}
-          </button>
+          {!versao && (
+            <button onClick={handleSalvar} disabled={salvando || travado} style={btnPrimary}>
+              <Save size={15} /> {salvando ? "Salvando..." : salvo ? "Salvo ✓" : "Salvar composição"}
+            </button>
+          )}
         </div>
       </div>
 
-      {travado && (
+      {versao && (
+        <div style={{ background: "#FFF4E0", border: `1px solid ${GOLD}`, color: "#6B4E12", padding: "10px 12px", borderRadius: 8, marginBottom: 14, fontSize: 13 }}>
+          <b>📑 Versão {versao.versao}{versao.descricao ? ` · ${versao.descricao}` : ""}</b> — guardada em {fmtDataBR(versao.criado_em)}{versao.criado_por_nome ? ` por ${versao.criado_por_nome}` : ""}. Somente consulta; os PDFs saem como estavam nesta versão.
+          <div style={{ marginTop: 4 }}>Valor nesta versão: <b>{brl(versao.valor)}</b></div>
+        </div>
+      )}
+      {travado && !versao && (
         <div style={{ background: "#EAF0F8", color: NAVY, padding: 10, borderRadius: 8, marginBottom: 14, fontSize: 13, fontWeight: 600 }}>
           🔒 Orçamento faturado: a composição está somente para consulta. Os PDFs continuam disponíveis.
         </div>
@@ -4422,7 +5873,7 @@ function ComposicaoOrcamentoView({ orcamentoId, session, setErro, onVoltar }) {
         <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 160px", gap: 12, fontSize: 14 }}>
           <div><span style={{ color: MUTED }}>Cliente: </span><b>{orc.clientes?.nome || "-"}</b></div>
           <div><span style={{ color: MUTED }}>Evento: </span><b>{orc.evento}</b></div>
-          <Field label="PR (nº)"><input style={{ ...CELULA_DIGITAVEL, fontSize: 14 }} value={numeroOr} onChange={(e) => { setSalvo(false); setNumeroOr(e.target.value); }} placeholder="839/26" /></Field>
+          <Field label="PR (nº)"><input style={{ ...CELULA_DIGITAVEL, fontSize: 14 }} value={numeroOr} onChange={(e) => { setSalvo(false); setNumeroOr(e.target.value); }} placeholder="automático" title="Gerado pelo sistema ao criar o orçamento" /></Field>
         </div>
       </Card>
 
@@ -4477,26 +5928,15 @@ function ComposicaoOrcamentoView({ orcamentoId, session, setErro, onVoltar }) {
               <LinhaPct rotulo="BV" valor={bv} setValor={setBv} valorR={calc.bvR} onEdit={() => setSalvo(false)} />
               <LinhaPct rotulo="Simples" valor={simples} setValor={setSimples} valorR={calc.simplesR} onEdit={() => setSalvo(false)} />
               <LinhaPct rotulo="Comissão" valor={comissao} setValor={setComissao} valorR={calc.comissaoR} onEdit={() => setSalvo(false)} />
+              <LinhaPct rotulo="Margem de contribuição (% da venda)" valor={margem} setValor={setMargem} valorR={calc.margemR} verde onEdit={() => setSalvo(false)} />
+              {markupBaixo(calc) ? (
+                <tr><td colSpan={3} style={{ padding: "6px 12px", fontSize: 12, fontWeight: 700, color: DANGER, background: "#FDECEC", textAlign: "right" }}>⚠️ Margem abaixo do mínimo: {fmtPctM(CFG_MARGEM.min)} = markup {fmtX(calc.markupMin)} (ideal: {fmtPctM(CFG_MARGEM.ideal)} = {fmtX(calc.markupIdeal)}).</td></tr>
+              ) : markupAbaixoIdeal(calc) ? (
+                <tr><td colSpan={3} style={{ padding: "6px 12px", fontSize: 12, fontWeight: 600, color: "#7A5200", background: "#FFF1B8", textAlign: "right" }}>Margem acima do mínimo ({fmtPctM(CFG_MARGEM.min)} = {fmtX(calc.markupMin)}), mas abaixo do ideal de {fmtPctM(CFG_MARGEM.ideal)} = {fmtX(calc.markupIdeal)}.</td></tr>
+              ) : null}
               <tr>
-                <td colSpan={3} style={{ padding: "8px 12px 2px", fontSize: 12 }}>
-                  <span style={{ color: MUTED, marginRight: 8 }}>Formar o preço por:</span>
-                  {[["custo", "markup sobre o custo"], ["venda", "margem de contribuição (% da venda)"]].map(([k, rot]) => (
-                    <label key={k} style={{ marginRight: 12, cursor: "pointer", fontWeight: modoMargem === k ? 700 : 400 }}>
-                      <input type="radio" name="modoMargem" checked={modoMargem === k} onChange={() => trocarModoMargem(k)} /> {rot}
-                    </label>
-                  ))}
-                </td>
-              </tr>
-              {modoMargem === "custo" ? (
-                <LinhaPct rotulo="Markup (sobre custo + impostos)" valor={markup} setValor={setMarkup} valorR={calc.margemR} verde onEdit={() => setSalvo(false)} />
-              ) : (
-                <LinhaPct rotulo="Margem de contribuição (% da venda)" valor={margem} setValor={setMargem} valorR={calc.margemR} verde onEdit={() => setSalvo(false)} />
-              )}
-              <tr>
-                <td colSpan={3} style={{ padding: "2px 12px 8px", fontSize: 11, color: MUTED, textAlign: "right" }}>
-                  {modoMargem === "custo"
-                    ? `Margem de contribuição = ${markup || 0}% em cima de custos + BV + Simples + comissão (equivale a ${fmtPct(params.margem)}% do preço de venda). Ainda não desconta o custo fixo.`
-                    : `Equivale a markup de ${fmtPct(params.margem < 1 ? params.margem / (1 - params.margem) : 0)}% sobre custos + impostos. Ainda não desconta o custo fixo.`}
+                <td colSpan={3} style={{ padding: "2px 12px 8px", fontSize: 11, color: markupBaixo(calc) ? DANGER : MUTED, fontWeight: markupBaixo(calc) ? 700 : 400, textAlign: "right" }}>
+                  {markupBaixo(calc) ? "⚠️ " : ""}Equivale a markup de {calc.markupMult > 0 ? `${calc.markupMult.toFixed(2).replace(".", ",")}× (${(calc.markupPct * 100).toFixed(1).replace(".", ",")}%)` : "—"} sobre os custos. Ainda não desconta o custo fixo.
                 </td>
               </tr>
             </tbody>
@@ -4509,6 +5949,11 @@ function ComposicaoOrcamentoView({ orcamentoId, session, setErro, onVoltar }) {
         {calc.divisor <= 0 && (
           <div style={{ background: "#FDECEC", color: DANGER, padding: 10, fontSize: 12 }}>
             A soma de margem + BV + Simples + comissão chegou a 100% ou mais (ou o markup ficou alto demais para os impostos) — não dá pra calcular o preço de venda.
+          </div>
+        )}
+        {markupBaixo(calc) && (
+          <div style={{ background: "#FFF1B8", color: "#7A5200", padding: "10px 12px", fontSize: 13, fontWeight: 600, borderBottom: "1px solid #E8C547" }}>
+            ⚠️ Atenção: margem de {(calc.lucroPct * 100).toFixed(1).replace(".", ",")}% / markup {fmtX(calc.markupMult)} — abaixo do mínimo de {fmtPctM(CFG_MARGEM.min)} / {fmtX(calc.markupMin)}. O preço final deveria ser de pelo menos {brl(calc.total6 * calc.markupMin)} (ideal {fmtPctM(CFG_MARGEM.ideal)}: {brl(calc.total6 * calc.markupIdeal)}).
           </div>
         )}
         <table style={{ width: "100%", borderCollapse: "collapse" }}>
@@ -4545,8 +5990,12 @@ function ComposicaoOrcamentoView({ orcamentoId, session, setErro, onVoltar }) {
               <td style={{ ...CELULA_CALCULADA, width: 220, background: "#DD0806", color: "#fff", fontWeight: 700 }}>{(calc.lucroPct * 100).toFixed(2).replace(".", ",")}%</td>
             </tr>
             <tr>
-              <td style={{ padding: "8px 12px", textAlign: "right", fontWeight: 700 }}>% MARKUP REALIZADO<div style={{ fontSize: 11, fontWeight: 400, color: MUTED }}>em cima de custos + BV + Simples + comissão · {brl(calc.lucroR)}</div></td>
-              <td style={{ ...CELULA_CALCULADA, width: 220, background: "#2E7D5B", color: "#fff", fontWeight: 700 }}>{(calc.lucroSobreCusto * 100).toFixed(2).replace(".", ",")}%</td>
+              <td style={{ padding: "8px 12px", textAlign: "right", fontWeight: 700 }}>MARKUP MULTIPLICADOR<div style={{ fontSize: 11, fontWeight: 400, color: MUTED }}>demonstrativo · preço de venda final ÷ total de custos ({brl(calc.total6)})</div></td>
+              <td style={{ ...CELULA_CALCULADA, width: 220, background: markupBaixo(calc) ? DANGER : "#2E7D5B", color: "#fff", fontWeight: 700 }}>{calc.markupMult > 0 ? `${markupBaixo(calc) ? "⚠️ " : ""}${calc.markupMult.toFixed(2).replace(".", ",")}×` : "—"}</td>
+            </tr>
+            <tr>
+              <td style={{ padding: "8px 12px", textAlign: "right", fontWeight: 700 }}>% MARKUP<div style={{ fontSize: 11, fontWeight: 400, color: MUTED }}>demonstrativo · quanto o preço está acima do total de custos</div></td>
+              <td style={{ ...CELULA_CALCULADA, width: 220, background: "#2E7D5B", color: "#fff", fontWeight: 700 }}>{calc.markupMult > 0 ? `${(calc.markupPct * 100).toFixed(2).replace(".", ",")}%` : "—"}</td>
             </tr>
           </tbody>
         </table>
@@ -4720,8 +6169,8 @@ function ComposicaoOrcamentoView({ orcamentoId, session, setErro, onVoltar }) {
               onChange={(e) => { setSalvo(false); setSalvoTextos(false); setObsCliente(e.target.value); }} />
           </Field>
           <div style={{ display: "flex", justifyContent: "flex-end", alignItems: "center", gap: 10, marginTop: 8 }}>
-            <span style={{ fontSize: 12, color: MUTED }}>{travado ? "Pode ser alterado mesmo com o orçamento faturado." : "Também é gravado ao clicar em Salvar composição."}</span>
-            <button type="button" onClick={salvarTextosCliente} disabled={salvandoTextos} style={btnGhostSmall}>{salvandoTextos ? "Salvando..." : salvoTextos ? "Salvo ✓" : "Salvar atendimento e observação"}</button>
+            <span style={{ fontSize: 12, color: MUTED }}>{versao ? "" : travado ? "Pode ser alterado mesmo com o orçamento faturado." : "Também é gravado ao clicar em Salvar composição."}</span>
+            {!versao && <button type="button" onClick={salvarTextosCliente} disabled={salvandoTextos} style={btnGhostSmall}>{salvandoTextos ? "Salvando..." : salvoTextos ? "Salvo ✓" : "Salvar atendimento e observação"}</button>}
           </div>
         </div>
       </div>
@@ -5230,6 +6679,15 @@ function FaturamentoFinanceiroView({ session, setErro }) {
     finally { setSalvando(false); }
   }
 
+  const [confExcluirFat, setConfExcluirFat] = useState(false);
+  async function excluirFaturamento(id) {
+    setSalvando(true); setErro("");
+    try {
+      await sbRequest(`faturamento?id=eq.${id}`, session, { method: "DELETE" });
+      setEditReceb(null); setConfExcluirFat(false); carregar();
+    } catch (e) { setErro(msgSupabase(e)); }
+    finally { setSalvando(false); }
+  }
   async function salvarReceb() {
     setSalvando(true); setErro("");
     try {
@@ -5252,7 +6710,7 @@ function FaturamentoFinanceiroView({ session, setErro }) {
       else if (unico && (unico.titulo || unico.descricao)) itensTxt = [unico.titulo, unico.descricao].filter((x) => (x || "").trim()).join(" - ");
     } catch { /* sem itens do orçamento do cliente */ }
     const o = f.orcamentos || {};
-    const cab = [o.numero_or ? `PR ${o.numero_or}` : "", o.evento, o.local, o.data_evento ? `em ${fmtData(o.data_evento)}` : ""].filter(Boolean).join(" - ");
+    const cab = [o.numero_or ? `${fmtPR(o.numero_or)}` : "", o.evento, o.local, o.data_evento ? `em ${fmtData(o.data_evento)}` : ""].filter(Boolean).join(" - ");
     let cfg = null;
     try { [cfg] = (await sbRequest(`nfse_config?select=ambiente,codigo_municipio,iss_retido_padrao&empresa=eq.${o.empresa === "vs" ? "vs" : "prosign"}`, session)) || []; } catch { /* */ }
     setEmitindo({ fat: f, descricao: `Prestação de serviços de comunicação visual: ${cab}${itensTxt ? "\n" + itensTxt : ""}`, retido: !!cfg?.iss_retido_padrao, municipio: cfg?.codigo_municipio || "3205309", ambiente: cfg?.ambiente || "homologacao" });
@@ -5524,6 +6982,11 @@ function FaturamentoFinanceiroView({ session, setErro }) {
                           </Field>
                           <button onClick={salvarReceb} disabled={salvando} style={btnPrimary}>{salvando ? "Salvando..." : "Salvar"}</button>
                           <span style={{ fontSize: 12, color: MUTED }}>Deixe o recebimento em branco enquanto o dinheiro não entrou.</span>
+                          <span style={{ marginLeft: "auto" }}>
+                            {confExcluirFat
+                              ? <span style={{ fontSize: 12 }}>Excluir este faturamento (ex.: lançado em duplicidade)? <button onClick={() => excluirFaturamento(editReceb.id)} disabled={salvando} style={btnDangerSmall}>Sim, excluir</button> <button onClick={() => setConfExcluirFat(false)} style={btnGhostSmall}>Não</button></span>
+                              : <button onClick={() => setConfExcluirFat(true)} style={btnDangerSmall}><Trash2 size={12} /> Excluir faturamento</button>}
+                          </span>
                         </div>
                       </td>
                     </tr>
@@ -5756,7 +7219,7 @@ function BuscaOrcamento({ session, setErro, onEscolher }) {
         <div style={{ marginTop: 8, border: `1px solid ${BORDER}`, borderRadius: 8, maxHeight: 220, overflowY: "auto", background: "#fff" }}>
           {res.map((o) => (
             <div key={o.id} onClick={() => onEscolher(o)} style={{ padding: "8px 10px", cursor: "pointer", borderBottom: `1px solid ${BORDER}`, fontSize: 12 }}>
-              <b>{o.evento}</b> · {o.clientes?.nome || "sem cliente"} · {fmtDataBR(o.data_evento)} · {brl(o.valor)} {o.numero_or ? `· PR ${o.numero_or}` : ""} · {nomeEmpresa(o.empresa || "prosign")}
+              <b>{o.evento}</b> · {o.clientes?.nome || "sem cliente"} · {fmtDataBR(o.data_evento)} · {brl(o.valor)} {o.numero_or ? `· ${fmtPR(o.numero_or)}` : ""} · {nomeEmpresa(o.empresa || "prosign")}
             </div>
           ))}
         </div>
@@ -5792,25 +7255,35 @@ function somarDiasFin(iso, n) {
 function datasDaSerie(f, n) {
   return Array.from({ length: n }, (_, i) => (f.datasEditadas && f.datasEditadas[i]) || (f.intervalo === "quinzenal" ? somarDiasFin(f.vencimento, 15 * i) : somarMeses(f.vencimento, i)));
 }
+const COR_AGUARDA_DESM = "#F1ECFA"; // lilás claro: OS já montada, aguardando desmontagem
+// "PR1020/26" já vem com o prefixo; números antigos ("839/26") ganham "PR "
+const fmtPR = (n) => { const t = String(n || "").trim(); return !t ? "" : /^PR/i.test(t) ? t : `PR ${t}`; };
 const fimMesISO = (iso) => { const d = new Date(Number(iso.slice(0, 4)), Number(iso.slice(5, 7)), 0); return `${iso.slice(0, 8)}${String(d.getDate()).padStart(2, "0")}`; };
 const fmtNumBR = (v) => (v === null || v === undefined || v === "" ? "" : Number(v).toLocaleString("pt-BR", { minimumFractionDigits: 2, maximumFractionDigits: 2 }));
 
-// cadastro de pessoas (fornecedores/clientes) — carregado uma vez por sessão
+// cadastro de pessoas (fornecedores/clientes): mostra o que já tem na memória e sempre busca de novo ao abrir a tela,
+// e recarrega quando alguém salva um cadastro (assim quem foi cadastrado agora já aparece na lista)
 let _cachePessoasFin = null;
+async function buscarPessoasFin(session) {
+  let todas = [];
+  for (let off = 0; off < 20000; off += 1000) {
+    const pg = (await sbRequest(`pessoas?select=id,nome,documento,cliente,fornecedor&ativo=eq.true&order=nome.asc&limit=1000&offset=${off}`, session).catch(() => null));
+    if (pg === null) return null;
+    todas = todas.concat(pg || []);
+    if ((pg || []).length < 1000) break;
+  }
+  _cachePessoasFin = todas;
+  return todas;
+}
+const avisarPessoasMudaram = () => { try { window.dispatchEvent(new Event("psv-pessoas-mudou")); } catch { /* nada */ } };
 function usePessoasFin(session) {
   const [pessoas, setPessoas] = useState(_cachePessoasFin || []);
   useEffect(() => {
-    if (_cachePessoasFin) return;
-    (async () => {
-      let todas = [];
-      for (let off = 0; off < 20000; off += 1000) {
-        const pg = (await sbRequest(`pessoas?select=id,nome,documento,cliente,fornecedor&ativo=eq.true&order=nome.asc&limit=1000&offset=${off}`, session).catch(() => [])) || [];
-        todas = todas.concat(pg);
-        if (pg.length < 1000) break;
-      }
-      _cachePessoasFin = todas;
-      setPessoas(todas);
-    })();
+    let vivo = true;
+    const atualizar = () => buscarPessoasFin(session).then((t) => { if (vivo && t) setPessoas(t); });
+    atualizar();
+    window.addEventListener("psv-pessoas-mudou", atualizar);
+    return () => { vivo = false; window.removeEventListener("psv-pessoas-mudou", atualizar); };
   }, []); // eslint-disable-line
   return pessoas;
 }
@@ -5833,15 +7306,29 @@ function FormLancamento({ session, setErro, centros, valorInicial, ehNovo, onSal
   const n = Math.max(1, Math.min(120, parseInt(f.qtdVezes, 10) || 1));
   // ---- rateio: um boleto dividido em partes, cada uma com sua conta e seu PR (ex.: 10 metalons p/ o evento, 20 p/ estoque)
   const parteVazia = () => ({ _k: Math.random().toString(36).slice(2), valorTxt: "", centroCustoId: null, orcamentoId: null, orcamentoRotulo: "", orcMes: null });
+  // total que o rateio divide = valor da NOTA: em "Repetir" são N boletos iguais (valor × N); em "Parcelado" o valor já é o total
+  const nSerie = f.repeticao === "unica" ? 1 : Math.max(2, n);
+  const totalRateio = f.repeticao === "mensal" ? r2(valorNum * nSerie) : valorNum;
   const ativarRateio = () => setF((x) => ({ ...x, rateio: [
-    { ...parteVazia(), valorTxt: x.valorTxt, centroCustoId: x.centroCustoId, orcamentoId: x.orcamentoId, orcamentoRotulo: x.orcamentoRotulo },
+    { ...parteVazia(), valorTxt: fmtNumBR(totalRateio), centroCustoId: x.centroCustoId, orcamentoId: x.orcamentoId, orcamentoRotulo: x.orcamentoRotulo },
     parteVazia(),
   ] }));
   const setParte = (k, campos) => setF((x) => ({ ...x, rateio: x.rateio.map((pt) => (pt._k === k ? { ...pt, ...campos } : pt)) }));
   const somaRateio = (f.rateio || []).reduce((a, pt) => a + (numDigitado(pt.valorTxt) || 0), 0);
-  const restanteRateio = r2(valorNum - somaRateio);
+  const restanteRateio = r2(totalRateio - somaRateio);
   const rateioOk = !f.rateio || (Math.abs(restanteRateio) < 0.01 && f.rateio.every((pt) => numDigitado(pt.valorTxt) > 0 && pt.centroCustoId));
 
+  const [cadastrando, setCadastrando] = useState(false);
+  async function salvarNoCadastro() {
+    const nome = f.fornecedorCliente.trim();
+    if (!nome) return;
+    setCadastrando(true); setErro("");
+    try {
+      const id = await sbRequest("rpc/cadastrar_pessoa_rapida", session, { method: "POST", body: { p_nome: nome, p_documento: f.cnpj.trim() || null, p_tipo: f.tipo === "receber" ? "cliente" : "fornecedor" } });
+      setF((x) => ({ ...x, pessoaId: id }));
+      avisarPessoasMudaram();
+    } catch (e) { setErro(msgSupabase(e)); } finally { setCadastrando(false); }
+  }
   function escolherPessoa(nome) {
     const p = pessoas.find((x) => x.nome.trim().toUpperCase() === nome.trim().toUpperCase());
     setF((x) => ({ ...x, fornecedorCliente: nome, pessoaId: p ? p.id : null, cnpj: p && !x.cnpj ? (p.documento || "") : x.cnpj }));
@@ -5876,7 +7363,12 @@ function FormLancamento({ session, setErro, centros, valorInicial, ehNovo, onSal
         <Field label={f.tipo === "receber" ? "Cliente" : "Fornecedor / favorecido"}>
           <input list={listaId} value={f.fornecedorCliente} onChange={(e) => escolherPessoa(e.target.value)} style={inputStyle} placeholder="digite para buscar no cadastro" />
           <datalist id={listaId}>{candidatos.slice(0, 3000).map((p) => <option key={p.id} value={p.nome}>{p.documento || ""}</option>)}</datalist>
-          <div style={{ fontSize: 11, marginTop: 3, color: f.pessoaId ? "#2E7D5B" : MUTED }}>{f.pessoaId ? "✓ do cadastro" : f.fornecedorCliente ? "não está no cadastro (fica só o nome)" : ""}</div>
+          <div style={{ fontSize: 11, marginTop: 3, color: f.pessoaId ? "#2E7D5B" : MUTED, display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+            {f.pessoaId ? "✓ do cadastro" : f.fornecedorCliente.trim() ? <>
+              <span>não está no cadastro</span>
+              <button type="button" onClick={salvarNoCadastro} disabled={cadastrando} style={{ ...btnGhostSmall, padding: "2px 8px", fontSize: 11, color: NAVY, borderColor: NAVY }}>{cadastrando ? "Salvando..." : `+ Salvar no cadastro${f.cnpj.trim() ? " (com CNPJ/CPF)" : ""}`}</button>
+            </> : ""}
+          </div>
         </Field>
         <Field label="CNPJ / CPF"><input value={f.cnpj} onChange={(e) => set("cnpj", e.target.value)} style={inputStyle} /></Field>
         <Field label="Histórico"><input value={f.historico} onChange={(e) => set("historico", e.target.value)} style={inputStyle} /></Field>
@@ -5931,7 +7423,7 @@ function FormLancamento({ session, setErro, centros, valorInicial, ehNovo, onSal
               <input type="checkbox" checked={!!f.jaPago} onChange={(e) => set("jaPago", e.target.checked)} /> Já foi {f.tipo === "receber" ? "recebido" : "pago"}
             </label>
           )}
-          {f.repeticao === "unica" && !f.rateio && (
+          {!f.rateio && (
             <button onClick={() => (valorNum > 0 ? ativarRateio() : setErro("Preencha o valor total antes de dividir."))}
               style={{ ...btnGhostSmall, borderColor: NAVY, color: NAVY, fontWeight: 600, marginBottom: 8 }} title="Dividir o valor entre eventos (PR) e/ou estoque">÷ Dividir em partes (rateio)</button>
           )}
@@ -5963,7 +7455,7 @@ function FormLancamento({ session, setErro, centros, valorInicial, ehNovo, onSal
       {f.rateio ? (
         <div style={{ background: "#F3F6FB", border: `1px solid ${BORDER}`, borderRadius: 8, padding: 12 }}>
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
-            <b style={{ fontSize: 13, color: NAVY }}>Rateio — {brl(valorNum)} dividido em {f.rateio.length} partes</b>
+            <b style={{ fontSize: 13, color: NAVY }}>Rateio — {brl(totalRateio)}{nSerie > 1 ? ` (total da nota: ${nSerie} boletos de ${brl(f.repeticao === "mensal" ? valorNum : r2(valorNum / nSerie))})` : ""} dividido em {f.rateio.length} partes</b>
             <button onClick={() => set("rateio", null)} style={{ ...btnGhostSmall, padding: "3px 10px" }}>Desfazer rateio</button>
           </div>
           {f.rateio.map((pt, i) => {
@@ -5975,7 +7467,7 @@ function FormLancamento({ session, setErro, centros, valorInicial, ehNovo, onSal
                 <div style={{ display: "flex", gap: 8, alignItems: "flex-end", flexWrap: "wrap" }}>
                   <b style={{ fontSize: 12, color: MUTED, paddingBottom: 9 }}>Parte {i + 1}</b>
                   <Field label="Valor (R$)"><input value={pt.valorTxt} inputMode="decimal" onChange={(e) => setParte(pt._k, { valorTxt: e.target.value })} style={{ ...inputStyle, width: 120 }} placeholder="0,00" /></Field>
-                  <span style={{ fontSize: 12, color: MUTED, paddingBottom: 10, width: 48 }}>{valorNum > 0 ? `${Math.round((vp / valorNum) * 1000) / 10}%` : ""}</span>
+                  <span style={{ fontSize: 12, color: MUTED, paddingBottom: 10, width: 48 }}>{totalRateio > 0 ? `${Math.round((vp / totalRateio) * 1000) / 10}%` : ""}</span>
                   <div style={{ flex: 1, minWidth: 240 }}><Field label="Conta"><SelectConta centros={centros} value={pt.centroCustoId} onChange={(v) => setParte(pt._k, { centroCustoId: v })} natureza={natureza} /></Field></div>
                   {f.rateio.length > 2 && <button onClick={() => set("rateio", f.rateio.filter((x) => x._k !== pt._k))} style={{ ...btnGhostSmall, padding: "6px 10px", marginBottom: 2 }} title="Tirar esta parte">✕</button>}
                 </div>
@@ -5999,7 +7491,7 @@ function FormLancamento({ session, setErro, centros, valorInicial, ehNovo, onSal
             )}
             {Math.abs(restanteRateio) < 0.01 && <span style={{ fontSize: 13, color: OK, fontWeight: 600 }}>✓ Partes somam o total</span>}
           </div>
-          <div style={{ fontSize: 11, color: MUTED, marginTop: 8 }}>Cada parte vira um lançamento com o mesmo fornecedor, nota e vencimento. Parte com PR entra na competência do evento. Para pagar, marque as partes e dê baixa juntas. Estoque: conta 02.08.01 Compras para Estoque.</div>
+          <div style={{ fontSize: 11, color: MUTED, marginTop: 8 }}>{nSerie > 1 ? `Informe o valor de cada parte no TOTAL da nota: cada um dos ${nSerie} boletos é dividido na mesma proporção. ` : ""}Cada parte vira um lançamento com o mesmo fornecedor, nota e vencimento. Parte com PR entra na competência do evento. Para pagar, marque as partes e dê baixa juntas. Estoque: conta 02.08.01 Compras para Estoque.</div>
         </div>
       ) : (
       <div style={pedeEvento ? { background: "#FFF8E6", border: `1px solid ${GOLD}`, borderRadius: 8, padding: 10 } : undefined}>
@@ -6028,7 +7520,7 @@ function FormLancamento({ session, setErro, centros, valorInicial, ehNovo, onSal
         ) : (
           <>
             {!rateioOk && <span style={{ fontSize: 12, color: DANGER, alignSelf: "center" }}>Rateio: cada parte precisa de valor e conta, e a soma tem que dar o total.</span>}
-            <button onClick={() => (pedeEvento ? setConfirmaSemEvento(true) : onSalvar(f))} disabled={salvando || !rateioOk} style={btnPrimary}><Save size={15} /> {salvando ? "Salvando..." : ehNovo && n > 1 && f.repeticao !== "unica" ? `Salvar ${n} lançamentos` : "Salvar"}</button>
+            <button onClick={() => (pedeEvento ? setConfirmaSemEvento(true) : onSalvar(f))} disabled={salvando || !rateioOk} style={btnPrimary}><Save size={15} /> {salvando ? "Salvando..." : ehNovo && f.rateio ? `Salvar ${nSerie * f.rateio.length} lançamentos` : ehNovo && n > 1 && f.repeticao !== "unica" ? `Salvar ${n} lançamentos` : "Salvar"}</button>
             <button onClick={onCancelar} style={btnGhostSmall}>Cancelar</button>
           </>
         )}
@@ -6291,23 +7783,51 @@ function LancamentosFinView({ session, setErro, centros }) {
     const n = f.repeticao === "unica" ? 1 : Math.max(2, Math.min(120, parseInt(f.qtdVezes, 10) || 2));
     setSalvando(true); setErro("");
     try {
-      if (f.rateio && n === 1) {
-        const partes = f.rateio.map((pt) => ({ ...pt, v: r2(numDigitado(pt.valorTxt) || 0) }));
-        if (partes.some((pt) => !(pt.v > 0) || !pt.centroCustoId) || Math.abs(r2(partes.reduce((a, pt) => a + pt.v, 0)) - r2(v)) >= 0.01) {
-          setErro("Rateio: cada parte precisa de valor e conta, e a soma tem que dar o total."); setSalvando(false); return;
-        }
-        const rateioId = crypto.randomUUID();
-        const base = camposComuns(f);
-        const pagoAgora = !!f.jaPago;
-        const rows = partes.map((pt, i) => ({
-          ...base, centro_custo_id: pt.centroCustoId, orcamento_id: pt.orcamentoId || null,
-          numero_conta: null, origem: "manual", valor: pt.v, vencimento: f.vencimento,
-          competencia: `${pt.orcamentoId && pt.orcMes ? pt.orcMes : f.competencia}-01`,
-          historico: `${f.historico.trim()} (rateio ${i + 1}/${partes.length})`.trim(),
-          situacao: pagoAgora ? "quitada" : f.vencimento < hoje ? "vencida" : "aberta",
-          pagamento: pagoAgora ? (f.pagamento || hoje) : null, valor_pago: pagoAgora ? pt.v : null,
-          rateio_id: rateioId,
+      if (f.rateio) {
+        // série de boletos (1 ou N) — mesmas datas/valores/competências do lançamento sem rateio
+        const vP = f.repeticao === "parcelado" ? r2(v / n) : r2(v);
+        const datasR = datasDaSerie(f, n);
+        const parcelas = Array.from({ length: n }, (_, i) => ({
+          venc: datasR[i],
+          valor: f.repeticao === "parcelado" && i === n - 1 ? r2(v - vP * (n - 1)) : vP,
+          comp: n === 1 ? f.competencia : f.repeticao === "mensal" && !f.competenciaMexida ? datasR[i].slice(0, 7) : f.repeticao === "mensal" && f.intervalo !== "quinzenal" ? somarMeses(`${f.competencia}-01`, i).slice(0, 7) : f.competencia,
         }));
+        const total = r2(parcelas.reduce((a2, pc) => a2 + pc.valor, 0));
+        const partes = f.rateio.map((pt) => ({ ...pt, v: r2(numDigitado(pt.valorTxt) || 0) }));
+        if (partes.some((pt) => !(pt.v > 0) || !pt.centroCustoId) || Math.abs(r2(partes.reduce((a2, pt) => a2 + pt.v, 0)) - total) >= 0.01) {
+          setErro(`Rateio: cada parte precisa de valor e conta, e a soma tem que dar o total da nota (${brl(total)}).`); setSalvando(false); return;
+        }
+        const base = camposComuns(f);
+        const pagoAgora = n === 1 && !!f.jaPago;
+        const gruposParte = partes.map(() => (n > 1 ? crypto.randomUUID() : null));
+        // valor de cada parte em cada boleto: proporcional; a última parcela de cada parte fecha o total da parte,
+        // e a última parte fecha o valor de cada boleto — assim os dois totais batem no centavo
+        const m = partes.length;
+        const aloc = parcelas.map(() => Array(m).fill(0));
+        for (let j = 0; j < m - 1; j++) {
+          let acum = 0;
+          parcelas.forEach((pc, i) => {
+            aloc[i][j] = i === n - 1 ? r2(partes[j].v - acum) : r2(pc.valor * (partes[j].v / total));
+            acum = r2(acum + aloc[i][j]);
+          });
+        }
+        parcelas.forEach((pc, i) => { aloc[i][m - 1] = r2(pc.valor - aloc[i].slice(0, m - 1).reduce((a2, x) => a2 + x, 0)); });
+        const rows = [];
+        parcelas.forEach((pc, i) => {
+          const rateioId = crypto.randomUUID(); // todas as partes do mesmo boleto
+          partes.forEach((pt, j) => {
+            const val = aloc[i][j];
+            rows.push({
+              ...base, centro_custo_id: pt.centroCustoId, orcamento_id: pt.orcamentoId || null,
+              numero_conta: null, origem: "manual", valor: val, vencimento: pc.venc,
+              competencia: `${pt.orcamentoId && pt.orcMes ? pt.orcMes : pc.comp}-01`,
+              historico: `${f.historico.trim()}${n > 1 ? ` (${i + 1}/${n})` : ""} (rateio ${j + 1}/${partes.length})`.trim(),
+              situacao: pagoAgora ? "quitada" : pc.venc < hoje ? "vencida" : "aberta",
+              pagamento: pagoAgora ? (f.pagamento || hoje) : null, valor_pago: pagoAgora ? val : null,
+              rateio_id: rateioId, grupo_id: gruposParte[j], parcela_num: n > 1 ? i + 1 : null, parcela_total: n > 1 ? n : null,
+            });
+          });
+        });
         await sbRequest("lancamentos_fin", session, { method: "POST", body: rows });
         setNovo(false);
         carregar();
@@ -6560,7 +8080,7 @@ function LancamentosFinView({ session, setErro, centros }) {
                       <div style={{ marginBottom: 3 }}><ChipClassif valor={c?.classificacao || "a_classificar"} /></div>
                       <SelectConta centros={centros} value={l.centro_custo_id} natureza={l.tipo === "receber" ? "receita" : "despesa"} onChange={(v) => trocarConta([l.id], v)} style={{ padding: "3px 6px", fontSize: 11, maxWidth: 220, opacity: trocando === l.id ? 0.5 : 1 }} />
                     </td>
-                    <td style={{ ...tdS, fontSize: 12 }}>{l.orcamentos ? `${l.orcamentos.numero_or ? `PR ${l.orcamentos.numero_or} · ` : ""}${l.orcamentos.evento}` : <span style={{ color: MUTED }}>—</span>}</td>
+                    <td style={{ ...tdS, fontSize: 12 }}>{l.orcamentos ? `${l.orcamentos.numero_or ? `${fmtPR(l.orcamentos.numero_or)} · ` : ""}${l.orcamentos.evento}` : <span style={{ color: MUTED }}>—</span>}</td>
                     <td style={{ ...tdS, textAlign: "right", fontFamily: FONT_MONO, color: l.tipo === "receber" ? "#2E7D5B" : TEXT, whiteSpace: "nowrap" }}>
                       {brl(l.valor)}
                       {l.valor_pago != null && Math.abs(Number(l.valor_pago) - Number(l.valor)) > 0.009 && <div style={{ fontSize: 11, color: MUTED }}>{l.tipo === "receber" ? "recebido" : "pago"} {brl(l.valor_pago)}{Number(l.antecipacao) ? <div>antecip. {brl(l.antecipacao)}</div> : null}</div>}
@@ -6727,7 +8247,7 @@ function ResultadoFinView({ session, setErro, centros, onAbrirEvento }) {
             {eventosVis.map((e) => (
               <tr key={e.id} style={{ borderTop: `1px solid ${BORDER}` }}>
                 <td style={tdS}><ChipEmpresa id={e.empresa} /></td>
-                <td style={{ ...tdS, fontWeight: 600 }}>{onAbrirEvento && e.receita > 0 ? <span onClick={() => onAbrirEvento(e.id)} style={{ cursor: "pointer", color: NAVY, textDecoration: "underline" }}>{e.evento}</span> : e.evento}{e.numeroOr ? <span style={{ color: MUTED, fontWeight: 400 }}> · PR {e.numeroOr}</span> : ""}{e.contrato && <span style={{ marginLeft: 6, fontSize: 10, fontWeight: 700, color: "#fff", background: "#1D6FA5", borderRadius: 4, padding: "1px 5px" }}>CONTRATO</span>}</td>
+                <td style={{ ...tdS, fontWeight: 600 }}>{onAbrirEvento && e.receita > 0 ? <span onClick={() => onAbrirEvento(e.id)} style={{ cursor: "pointer", color: NAVY, textDecoration: "underline" }}>{e.evento}</span> : e.evento}{e.numeroOr ? <span style={{ color: MUTED, fontWeight: 400 }}> · {fmtPR(e.numeroOr)}</span> : ""}{e.contrato && <span style={{ marginLeft: 6, fontSize: 10, fontWeight: 700, color: "#fff", background: "#1D6FA5", borderRadius: 4, padding: "1px 5px" }}>CONTRATO</span>}</td>
                 <td style={tdS}>{e.cliente || "—"}</td>
                 <td style={{ ...tdS, textAlign: "right", fontFamily: FONT_MONO }}>{brl(e.receita)}</td>
                 <td style={{ ...tdS, textAlign: "right", fontFamily: FONT_MONO }}>{brl(e.direto)}</td>
@@ -7027,7 +8547,7 @@ function CustosEventoView({ orcamentoId, session, setErro, onVoltar }) {
     <div>
       <button onClick={onVoltar} style={{ ...btnGhostSmall, marginBottom: 14 }}>← Voltar aos orçamentos</button>
       <div style={{ marginBottom: 16 }}>
-        <h3 style={{ margin: 0, color: NAVY }}>Custos do evento · {orc.evento} {orc.numero_or ? <span style={{ color: MUTED, fontWeight: 400, fontSize: 14 }}>· PR {orc.numero_or}</span> : null}</h3>
+        <h3 style={{ margin: 0, color: NAVY }}>Custos do evento · {orc.evento} {orc.numero_or ? <span style={{ color: MUTED, fontWeight: 400, fontSize: 14 }}>· {fmtPR(orc.numero_or)}</span> : null}</h3>
         <div style={{ fontSize: 13, color: MUTED, marginTop: 4, display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
           <ChipEmpresa id={empresa} />
           <span>{orc.clientes?.nome || "—"}</span>
@@ -7788,7 +9308,7 @@ function imprimirOrdemPagamento(op) {
     <table>
       ${linha("Situação", `<span class="status">${esc(OP_STATUS[situacaoOP(op)]?.label || op.status)}</span>`)}
       ${linha("Empresa pagadora", esc(DADOS_EMPRESA[emp].nome))}
-      ${linha("Projeto (PR)", esc([o.numero_or ? `PR ${o.numero_or}` : "", o.evento].filter(Boolean).join(" - ")))}
+      ${linha("Projeto (PR)", esc([o.numero_or ? `${fmtPR(o.numero_or)}` : "", o.evento].filter(Boolean).join(" - ")))}
       ${linha("Cliente", esc(o.clientes?.nome || "—"))}
       ${linha("Data do evento", esc(fmtDataBR(o.data_evento)))}
     </table>
@@ -7928,7 +9448,7 @@ function FormNovaOrdemPagamento({ session, setErro, orc = null, itens = [], porI
         .then((r) => setOrcsAprovados(r || [])).catch(() => {});
     }
   }, []); // eslint-disable-line
-  const rotuloOrc = (o) => `${o.numero_or ? `PR ${o.numero_or} · ` : ""}${o.evento}${o.data_evento ? ` (${fmtDataBR(o.data_evento)})` : ""}`;
+  const rotuloOrc = (o) => `${o.numero_or ? `${fmtPR(o.numero_or)} · ` : ""}${o.evento}${o.data_evento ? ` (${fmtDataBR(o.data_evento)})` : ""}`;
   const orcVinculado = modoFinanceiro ? orcsAprovados.find((o) => rotuloOrc(o) === orcTexto.trim()) || null : orc;
   // previsto (composição) x já em ordens: o que falta de cada item
   const saldoItem = (i) => Math.round((custoDoItem(i) - (porItem[i.id]?.gerado || 0)) * 100) / 100;
@@ -8242,7 +9762,7 @@ function OrdemPagamentoOrcamentoView({ orcamentoId, session, setErro, onVoltar }
     <div>
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, flexWrap: "wrap", marginBottom: 14 }}>
         <button onClick={onVoltar} style={btnGhostSmall}>← Voltar</button>
-        <div style={{ fontSize: 15, fontWeight: 700, color: NAVY }}>{orc.numero_or ? `PR ${orc.numero_or} · ` : ""}{orc.evento} <span style={{ fontWeight: 400, color: MUTED }}>· {orc.clientes?.nome || "—"} · {fmtDataBR(orc.data_evento)}</span></div>
+        <div style={{ fontSize: 15, fontWeight: 700, color: NAVY }}>{orc.numero_or ? `${fmtPR(orc.numero_or)} · ` : ""}{orc.evento} <span style={{ fontWeight: 400, color: MUTED }}>· {orc.clientes?.nome || "—"} · {fmtDataBR(orc.data_evento)}</span></div>
       </div>
 
       <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(170px, 1fr))", gap: 12, marginBottom: 16 }}>
@@ -8412,7 +9932,7 @@ function OrdensPagamentoFinanceiroView({ session, setErro }) {
                     </td>
                     <td data-label="Vencimento" style={{ ...td, color: venc ? DANGER : TEXT, fontWeight: venc ? 700 : 400, whiteSpace: "nowrap" }}>{fmtDataBR(p.vencimento)}{venc && <div style={{ fontSize: 10 }}>VENCIDA</div>}</td>
                     <td data-label="Favorecido" style={{ ...td, fontWeight: 600 }}>{o.fornecedor_nome}{o.funcionario_id && <span style={{ marginLeft: 6, fontSize: 10, fontWeight: 700, color: "#1D6FA5" }}>FUNCIONÁRIO</span>}{(p.descricao || o.descricao) && <div style={{ fontSize: 11, color: MUTED, fontWeight: 400 }}>{[p.descricao, o.descricao].filter(Boolean).join(" · ")}</div>}</td>
-                    <td data-label="Projeto" style={td}>{o.orcamentos?.numero_or ? `PR ${o.orcamentos.numero_or} · ` : ""}{o.orcamentos?.evento || "—"}<div style={{ fontSize: 11, color: MUTED }}>{o.orcamentos?.clientes?.nome || ""}</div></td>
+                    <td data-label="Projeto" style={td}>{o.orcamentos?.numero_or ? `${fmtPR(o.orcamentos.numero_or)} · ` : ""}{o.orcamentos?.evento || "—"}<div style={{ fontSize: 11, color: MUTED }}>{o.orcamentos?.clientes?.nome || ""}</div></td>
                     <td data-label="Valor" style={{ ...td, textAlign: "right", fontFamily: FONT_MONO, fontWeight: 700 }}>
                       {brl(Number(p.valor))}
                       {nParc > 1 && <div style={{ fontSize: 11, color: MUTED, fontWeight: 400 }}>de {brl(Number(o.valor))}</div>}
@@ -8566,13 +10086,13 @@ function FinanceiroInicioView({ session, setErro, irPara }) {
     return {
       id: p.id, venc: p.vencimento, valor: p.valor,
       titulo: `${o.fornecedor_nome || "—"}${n > 1 ? ` · parcela ${p.numero}/${n}` : ""}`,
-      sub: [numeroOP(o.numero), o.orcamentos?.numero_or ? `PR ${o.orcamentos.numero_or}` : "", o.orcamentos?.evento, p.descricao].filter(Boolean).join(" · "),
+      sub: [numeroOP(o.numero), o.orcamentos?.numero_or ? `${fmtPR(o.orcamentos.numero_or)}` : "", o.orcamentos?.evento, p.descricao].filter(Boolean).join(" · "),
     };
   });
   const lancItem = (l) => ({ id: l.id, venc: l.vencimento, valor: l.valor, titulo: l.fornecedor_cliente || l.historico || "—", sub: [l.empresa === "vs" ? "VS" : "Prosign", l.numero_conta, l.historico && l.fornecedor_cliente ? l.historico : ""].filter(Boolean).join(" · ") });
   const pagar = contas.filter((l) => l.tipo === "pagar").map(lancItem);
   const receber = contas.filter((l) => l.tipo === "receber").map(lancItem);
-  const itensFat = faturas.map((f) => ({ id: f.id, venc: f.previsao_recebimento, valor: f.valor, titulo: f.clientes?.nome || "—", sub: [f.orcamentos?.numero_or ? `PR ${f.orcamentos.numero_or}` : "", f.orcamentos?.evento, f.nota_fiscal ? `NF ${f.nota_fiscal}` : "", `faturado em ${fmtDataBR(f.data_faturamento)}`].filter(Boolean).join(" · ") }));
+  const itensFat = faturas.map((f) => ({ id: f.id, venc: f.previsao_recebimento, valor: f.valor, titulo: f.clientes?.nome || "—", sub: [f.orcamentos?.numero_or ? `${fmtPR(f.orcamentos.numero_or)}` : "", f.orcamentos?.evento, f.nota_fiscal ? `NF ${f.nota_fiscal}` : "", `faturado em ${fmtDataBR(f.data_faturamento)}`].filter(Boolean).join(" · ") }));
 
   const urgente = (l) => l.filter((i) => ["vencida", "hoje"].includes(faixaVencimento(i.venc, hoje)));
   const somaL = (l) => l.reduce((s, i) => s + Number(i.valor || 0), 0);
@@ -8716,7 +10236,7 @@ function RelatoriosFinView({ session, setErro, centros }) {
       case "dia": return l[f.campo] ? fmtDataBR(l[f.campo]) : "Sem data";
       case "empresa": return nomeEmpresa(l.empresa);
       case "tipo": return l.tipo === "pagar" ? "Contas a pagar" : "Contas a receber";
-      case "evento": return l.orcamentos ? `${l.orcamentos.numero_or ? `PR ${l.orcamentos.numero_or} · ` : ""}${l.orcamentos.evento}` : "Sem evento";
+      case "evento": return l.orcamentos ? `${l.orcamentos.numero_or ? `${fmtPR(l.orcamentos.numero_or)} · ` : ""}${l.orcamentos.evento}` : "Sem evento";
       case "situacao": return { quitada: "Quitadas", vencida: "Vencidas", aberta: "Em aberto" }[situacaoDe(l)];
       default: return "";
     }
@@ -8883,7 +10403,7 @@ function RelatoriosFinView({ session, setErro, centros }) {
                             <td style={td}><b>{l.fornecedor_cliente || "—"}</b>{l.historico && <div style={{ fontSize: 11, color: MUTED }}>{l.historico}</div>}</td>
                             <td style={{ ...td, fontSize: 12 }}>{c ? <>{c.codigo} {c.nome} <ChipClassif valor={c.classificacao} /></> : <ChipClassif valor="a_classificar" />}</td>
                             <td style={{ ...td, fontSize: 12, whiteSpace: "nowrap" }}>{l.tipo === "pagar" ? "Pagar" : "Receber"} <ChipEmpresa id={l.empresa} /></td>
-                            <td style={{ ...td, fontSize: 12 }}>{l.orcamentos ? `${l.orcamentos.numero_or ? `PR ${l.orcamentos.numero_or} · ` : ""}${l.orcamentos.evento}` : "—"}</td>
+                            <td style={{ ...td, fontSize: 12 }}>{l.orcamentos ? `${l.orcamentos.numero_or ? `${fmtPR(l.orcamentos.numero_or)} · ` : ""}${l.orcamentos.evento}` : "—"}</td>
                             <td style={{ ...td, fontSize: 12, fontWeight: 700, color: corSit[sit] }}>{{ quitada: "Quitada", vencida: "Vencida", aberta: "Em aberto" }[sit]}{sit === "quitada" && l.pagamento && <div style={{ fontWeight: 400, color: MUTED }}>{fmtDataBR(l.pagamento)}</div>}</td>
                             <td style={{ ...td, textAlign: "right", fontFamily: FONT_MONO, color: l.tipo === "pagar" ? DANGER : OK }}>{brl(Number(l.valor))}</td>
                           </tr>
@@ -9219,9 +10739,22 @@ function BotaoFoto({ onArquivo, enviando, rotulo = "📷 Foto" }) {
 // campo de equipe: nomes em "chips", com sugestões dos funcionários
 // na escala aparece só o primeiro nome, em maiúsculas (ALEX, FABIO…); a lista mostra o nome completo para escolher
 const primeiroNome = (n) => { const t = String(n || "").trim(); return t.toLowerCase() === "todos" ? "TODOS" : (t.split(/\s+/)[0] || "").toUpperCase(); };
+// nome como fica na equipe: nome completo de funcionário → 1º nome; nome da escala (já curto, em maiúsculas, ex.: JOÃO VYTOR) fica igual
+const nomeEquipe = (n) => { const t = String(n || "").trim(); return t && t === t.toUpperCase() && t.toLowerCase() !== "todos" ? t : primeiroNome(t); };
 function OpcoesNomes({ nomes }) {
   const vistos = new Set();
-  return nomes.map((n) => { const c = primeiroNome(n); if (!c || vistos.has(c)) return null; vistos.add(c); return <option key={n} value={c}>{n}</option>; });
+  return nomes.map((n) => { const c = nomeEquipe(n); if (!c || vistos.has(c)) return null; vistos.add(c); return <option key={n} value={c}>{c === n ? `${n} (prestador)` : n}</option>; });
+}
+// funcionários ativos + pessoas da escala semanal (prestadores/freelas), para os campos de equipe
+async function carregarNomesEquipe(session) {
+  const [fs, eq] = await Promise.all([
+    sbRequest("funcionarios?select=nome&ativo=eq.true&order=nome.asc", session).catch(() => []),
+    sbRequest("escala_equipe?select=nome,origem&ativo=eq.true&order=ordem.asc", session).catch(() => []),
+  ]);
+  const func = (fs || []).map((f) => f.nome);
+  const primeiros = new Set(func.map(primeiroNome));
+  const extras = (eq || []).filter((e) => e.origem !== "funcionario" && !primeiros.has(e.nome)).map((e) => String(e.nome).toUpperCase());
+  return [...func, ...extras];
 }
 // freelancers contratados de uma empresa (fornecedor) + quantidade, sem nomes
 const totalFreelas = (lista) => (lista || []).reduce((a, f) => a + (Number(f.qtd) || 0), 0);
@@ -9250,13 +10783,18 @@ function CampoFreelas({ label, valor, onChange, fornecedores, listaId }) {
 
 function CampoEquipe({ label, valor, onChange, sugestoes, listaId }) {
   const [txt, setTxt] = useState("");
-  const add = () => { const t = primeiroNome(txt); if (t && !valor.map(primeiroNome).includes(t)) onChange([...valor, t]); setTxt(""); };
+  const add = () => {
+    const bruto = txt.trim().toUpperCase();
+    // nome da lista que já é curto (prestador da escala, ex.: JOÃO VYTOR) fica inteiro; o resto vira 1º nome
+    const t = (sugestoes || []).some((n) => n === n.toUpperCase() && n.toUpperCase() === bruto) ? bruto : primeiroNome(txt);
+    if (t && !valor.map(nomeEquipe).includes(t)) onChange([...valor, t]); setTxt("");
+  };
   return (
     <Field label={label}>
       <div style={{ display: "flex", flexWrap: "wrap", gap: 6, alignItems: "center", border: `1px solid ${BORDER}`, borderRadius: 8, padding: 6, background: "#fff", minHeight: 40 }}>
         {valor.map((n) => (
           <span key={n} style={{ background: "#EEF2F8", color: NAVY, borderRadius: 999, padding: "3px 10px", fontSize: 12, fontWeight: 600 }}>
-            {primeiroNome(n)} <button type="button" onClick={() => onChange(valor.filter((x) => x !== n))} style={{ border: "none", background: "none", cursor: "pointer", color: MUTED, padding: 0, marginLeft: 4 }}>×</button>
+            {nomeEquipe(n)} <button type="button" onClick={() => onChange(valor.filter((x) => x !== n))} style={{ border: "none", background: "none", cursor: "pointer", color: MUTED, padding: 0, marginLeft: 4 }}>×</button>
           </span>
         ))}
         <input list={listaId} value={txt} onChange={(e) => setTxt(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); add(); } }} onBlur={add}
@@ -9303,10 +10841,12 @@ function imprimirOS(os, itens, pr, catItens = null) {
   const html = `<!doctype html><html lang="pt-BR"><head><meta charset="utf-8"><title>${e(numOS(os.numero))} · ${e(os.evento)}</title><style>
   @page { size: A4; margin: 8mm; }
   * { box-sizing: border-box; }
-  body { margin: 0; font-family: Arial, sans-serif; font-size: 10.5px; color: #111; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
-  table { width: 100%; border-collapse: collapse; margin-bottom: 6px; } td, th { border: 1px solid #333; padding: 3px 5px; vertical-align: top; }
-  .h { background: #E6E6E6; font-weight: 700; text-align: center; font-size: 11px; } .l { font-weight: 700; font-size: 9.5px; color: #333; } .c { text-align: center; width: 32px; }
-  .cx { display: inline-block; width: 11px; height: 11px; border: 1px solid #333; line-height: 11px; font-size: 9px; } .s { color: #555; font-size: 9.5px; }
+  body { margin: 0; font-family: Arial, sans-serif; font-size: 13px; line-height: 1.3; color: #111; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+  table { width: 100%; border-collapse: collapse; margin-bottom: 8px; } td, th { border: 1px solid #333; padding: 4px 6px; vertical-align: top; }
+  .h { background: #E6E6E6; font-weight: 700; text-align: center; font-size: 13px; } .l { font-weight: 700; font-size: 11px; color: #333; } .c { text-align: center; width: 36px; }
+  .cx { display: inline-block; width: 13px; height: 13px; border: 1px solid #333; line-height: 13px; font-size: 11px; } .s { color: #555; font-size: 11.5px; }
+  /* pode ocupar mais de uma folha: não corta linha de tabela no meio */
+  tr { page-break-inside: avoid; break-inside: avoid; } .h { page-break-after: avoid; break-after: avoid; }
   .topo { display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px; } .topo img { height: 42px; }
   .topo h1 { font-size: 17px; margin: 0; text-align: right; }
   /* bloco principal: letras maiores */
@@ -9316,7 +10856,7 @@ function imprimirOS(os, itens, pr, catItens = null) {
   .ass { height: 26px; }
   #pg { width: 194mm; }
   </style></head><body><div id="pg">
-  <div class="topo"><img src="${LOGO_PROSIGN}" alt="Prosign"><div><h1>ORDEM DE SERVIÇO · ${e(numOS(os.numero))}</h1><div style="text-align:right">${pr ? `PR ${e(pr)} · ` : ""}emitida em ${e(new Date().toLocaleDateString("pt-BR"))}</div></div></div>
+  <div class="topo"><img src="${LOGO_PROSIGN}" alt="Prosign"><div><h1>ORDEM DE SERVIÇO · ${e(numOS(os.numero))}</h1><div style="text-align:right">${pr ? `${e(fmtPR(pr))} · ` : ""}emitida em ${e(new Date().toLocaleDateString("pt-BR"))}</div></div></div>
   <table class="big">
     <tr><td class="l" style="width:50%">EMPRESA CONTRATANTE</td><td class="l">CONTATO</td></tr>
     <tr><td class="v"><b>${e(os.cliente_nome)}</b></td><td class="v">${e(os.contato)}${os.telefone ? ` · ${e(os.telefone)}` : ""}</td></tr>
@@ -9366,14 +10906,8 @@ function imprimirOS(os, itens, pr, catItens = null) {
   </table>
   </div>
   <script>
-    // cabe numa folha: se passar da altura útil do A4, reduz tudo na mesma proporção
-    window.onload = function () {
-      var pg = document.getElementById("pg");
-      var util = (297 - 16) * 96 / 25.4 - 4; // altura útil em px (A4 com margem de 8 mm)
-      var h = pg.scrollHeight;
-      if (h > util) pg.style.zoom = (util / h).toFixed(3);
-      setTimeout(function () { window.print(); }, 300);
-    };
+    // tamanho normal de letra; se não couber, continua na próxima folha (sem reduzir)
+    window.onload = function () { setTimeout(function () { window.print(); }, 300); };
   <\/script></body></html>`;
   const w = window.open("", "_blank");
   if (!w) { alert("O navegador bloqueou a janela de impressão. Libere pop-ups para este site."); return; }
@@ -9391,7 +10925,7 @@ function BotoesOSOrcamento({ lista, onAbrir, onNova }) {
   useEffect(() => {
     if (!aberto) return;
     const fechar = (e) => { if (ref.current && !ref.current.contains(e.target)) setAberto(false); };
-    const fecharScroll = () => setAberto(false);
+    const fecharScroll = (e) => { if (ref.current && e.target instanceof Node && ref.current.contains(e.target)) return; setAberto(false); };
     document.addEventListener("mousedown", fechar);
     window.addEventListener("scroll", fecharScroll, true);
     return () => { document.removeEventListener("mousedown", fechar); window.removeEventListener("scroll", fecharScroll, true); };
@@ -9399,7 +10933,15 @@ function BotoesOSOrcamento({ lista, onAbrir, onNova }) {
   const btn = { ...btnGhostSmall, borderColor: NAVY, color: NAVY, fontWeight: 600 };
   if (!lista.length) return <button onClick={() => onNova(null)} style={{ ...btn, background: NAVY, color: "#fff" }}>Gerar OS</button>;
   const ultima = lista[lista.length - 1];
-  const abrirMenu = (e) => { const r = e.currentTarget.getBoundingClientRect(); setPos({ top: r.bottom + 4, right: window.innerWidth - r.right }); setAberto((a) => !a); };
+  // menu sempre dentro da tela: abre para cima se faltar espaço embaixo, com rolagem na lista de OS
+  const abrirMenu = (e) => {
+    const r = e.currentTarget.getBoundingClientRect();
+    const vh = window.innerHeight;
+    const embaixo = vh - r.bottom - 12, emcima = r.top - 12;
+    const paraCima = embaixo < 320 && emcima > embaixo;
+    setPos({ ...(paraCima ? { bottom: vh - r.top + 4 } : { top: r.bottom + 4 }), right: Math.max(8, window.innerWidth - r.right), maxH: Math.max(220, paraCima ? emcima : embaixo) });
+    setAberto((a) => !a);
+  };
   return (
     <span ref={ref} style={{ display: "inline-flex", gap: 4 }}>
       {lista.length === 1 ? (
@@ -9409,17 +10951,19 @@ function BotoesOSOrcamento({ lista, onAbrir, onNova }) {
       )}
       <button onClick={abrirMenu} style={{ ...btn, padding: "5px 8px" }} title="Gerar mais uma OS para este orçamento">+</button>
       {aberto && pos && (
-        <div style={{ position: "fixed", top: pos.top, right: pos.right, zIndex: 50, background: "#fff", border: `1px solid ${BORDER}`, borderRadius: 8, boxShadow: "0 6px 20px rgba(0,0,0,0.15)", minWidth: 240, textAlign: "left", whiteSpace: "normal" }}>
-          <div style={{ padding: "8px 12px", fontSize: 11, color: MUTED, borderBottom: `1px solid ${BORDER}` }}>OS deste orçamento</div>
+        <div style={{ position: "fixed", top: pos.top, bottom: pos.bottom, right: pos.right, zIndex: 50, background: "#fff", border: `1px solid ${BORDER}`, borderRadius: 8, boxShadow: "0 6px 20px rgba(0,0,0,0.15)", width: 300, maxHeight: pos.maxH, display: "flex", flexDirection: "column", textAlign: "left", whiteSpace: "normal" }}>
+          <div style={{ padding: 8, display: "flex", flexDirection: "column", gap: 6, borderBottom: `1px solid ${BORDER}`, flexShrink: 0 }}>
+            <button onClick={() => { setAberto(false); onNova(ultima.id); }} style={{ ...btnPrimary, padding: "7px 10px", fontSize: 12 }}>+ Nova OS copiando a {numOS(ultima.numero)}</button>
+            <button onClick={() => { setAberto(false); onNova(null); }} style={{ ...btnGhostSmall, fontSize: 12 }}>+ Nova OS em branco (itens do orçamento)</button>
+          </div>
+          <div style={{ padding: "8px 12px 4px", fontSize: 11, color: MUTED, flexShrink: 0 }}>{lista.length} OS deste orçamento</div>
+          <div style={{ overflowY: "auto", flex: 1, paddingBottom: 4 }}>
           {lista.map((o, i) => (
             <button key={o.id} onClick={() => { setAberto(false); onAbrir(o.id); }}
               style={{ display: "block", width: "100%", textAlign: "left", padding: "7px 12px", border: "none", background: "transparent", cursor: "pointer", fontSize: 13 }}>
               <b style={{ color: NAVY }}>{numOS(o.numero)}</b> <span style={{ color: MUTED }}>· ação {i + 1} · {o.montagem_inicio ? fmtDH(o.montagem_inicio) : "sem data"}{o.status === "concluida" ? " · concluída" : ""}</span>
             </button>
           ))}
-          <div style={{ borderTop: `1px solid ${BORDER}`, padding: 8, display: "flex", flexDirection: "column", gap: 6 }}>
-            <button onClick={() => { setAberto(false); onNova(ultima.id); }} style={{ ...btnPrimary, padding: "6px 10px", fontSize: 12 }}>+ Nova OS copiando a {numOS(ultima.numero)}</button>
-            <button onClick={() => { setAberto(false); onNova(null); }} style={{ ...btnGhostSmall, fontSize: 12 }}>+ Nova OS em branco (itens do orçamento)</button>
           </div>
         </div>
       )}
@@ -9448,7 +10992,7 @@ function FormOS({ session, setErro, osId, orcamentoInicial, copiarDeOsId, acaoNu
   const setIt = (k, campo, v) => setItens((xs) => xs.map((x) => (x._k === k ? { ...x, [campo]: v } : x)));
 
   useEffect(() => {
-    sbRequest("funcionarios?select=nome&ativo=eq.true&order=nome.asc", session).then((r) => setNomesEquipe((r || []).map((f) => f.nome))).catch(() => {});
+    carregarNomesEquipe(session).then(setNomesEquipe).catch(() => {});
     sbRequest("ordens_servico?select=veiculos&order=criado_em.desc&limit=300", session)
       .then((r) => setVeiculosConhecidos([...new Set((r || []).flatMap((o) => (o.veiculos || []).filter((v) => !v.terceiro && v.veiculo).map((v) => v.veiculo)))].sort()))
       .catch(() => {});
@@ -9602,7 +11146,7 @@ function FormOS({ session, setErro, osId, orcamentoInicial, copiarDeOsId, acaoNu
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
         <div>
           <div style={{ fontSize: 20, fontWeight: 700, color: NAVY }}>{os.id ? numOS(os.numero) : "Nova OS"} {os.evento && <span style={{ fontWeight: 400 }}>· {os.evento}</span>}</div>
-          <div style={{ fontSize: 12, color: MUTED }}>{pr ? `PR ${pr} · ` : ""}{os.cliente_nome || "sem cliente"}{os.criado_por_nome ? ` · criada por ${os.criado_por_nome}` : ""}</div>
+          <div style={{ fontSize: 12, color: MUTED }}>{pr ? `${fmtPR(pr)} · ` : ""}{os.cliente_nome || "sem cliente"}{os.criado_por_nome ? ` · criada por ${os.criado_por_nome}` : ""}</div>
         </div>
         <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
           <select value={os.status} onChange={(e) => set("status", e.target.value)} style={selStyle}>{STATUS_OS.map((s) => <option key={s.id} value={s.id}>{s.label}</option>)}</select>
@@ -9662,8 +11206,10 @@ function FormOS({ session, setErro, osId, orcamentoInicial, copiarDeOsId, acaoNu
         <div>
           <CampoEquipe label="Desmontagem" valor={os.equipe_desmontagem || []} onChange={(v) => set("equipe_desmontagem", v)} sugestoes={nomesEquipe} listaId="eq-desm" />
           <CampoFreelas label="Desmontagem" valor={os.freelas_desmontagem} onChange={(v) => set("freelas_desmontagem", v)} fornecedores={fornecedores} listaId="fr-desm" />
-          {(os.equipe_montagem || []).length > 0 && !(os.equipe_desmontagem || []).length && (
-            <button type="button" onClick={() => set("equipe_desmontagem", [...os.equipe_montagem])} style={{ ...btnGhostSmall, fontSize: 11, marginTop: 4 }}>copiar a equipe da montagem</button>
+          {((os.equipe_montagem || []).length > 0 || totalFreelas(os.freelas_montagem) > 0) && (
+            <button type="button" title="Copia a equipe e os freelancers da montagem para a desmontagem (substitui o que estiver aqui)"
+              onClick={() => { set("equipe_desmontagem", [...(os.equipe_montagem || [])]); set("freelas_desmontagem", (os.freelas_montagem || []).map((f) => ({ ...f }))); }}
+              style={{ ...btnGhostSmall, fontSize: 11, marginTop: 4 }}>copiar equipe e freelancers da montagem</button>
           )}
         </div>
       </div>
@@ -9863,7 +11409,7 @@ function LogisticaView({ session, setErro }) {
   const [soPendentes, setSoPendentes] = useState(false);
   const [origem, setOrigem] = useState("todas"); // todas | comercial | sem
   useEffect(() => {
-    sbRequest("funcionarios?select=nome&ativo=eq.true&order=nome.asc", session).then((r) => setNomesEquipe((r || []).map((f) => f.nome))).catch(() => {});
+    carregarNomesEquipe(session).then(setNomesEquipe).catch(() => {});
   }, []); // eslint-disable-line
 
   async function carregar() {
@@ -9891,13 +11437,19 @@ function LogisticaView({ session, setErro }) {
   const aCompletar = (o) => o.status === "aberta" && !o.montagem_inicio;
   const pendentes = lista.filter(aCompletar);
   const concluidas = lista.filter((o) => o.status === "concluida");
-  const filtradas = lista.filter((o) => o.status !== "cancelada" && (sub === "concluidas" ? o.status === "concluida" : o.status !== "concluida") && (sub === "concluidas" || !soPendentes || aCompletar(o)) && (origem === "todas" || (origem === "sem" ? !o.orcamento_id : !!o.orcamento_id)) && (!t || `${o.evento} ${o.cliente_nome || ""} ${o.local || ""} ${o.orcamentos?.numero_or || ""} ${numOS(o.numero)}`.toLowerCase().includes(t)));
+  // toda OS já montada (status Evento/Desmontagem ou montagem já começou): fica na lista com cor diferente, aguardando desmontagem
+  const agoraISO = new Date().toISOString().slice(0, 16);
+  const aguardaDesmontagem = (o) => o.status !== "concluida" && o.status !== "cancelada"
+    && (["evento", "desmontagem"].includes(o.status) || (!!o.montagem_inicio && String(o.montagem_inicio).slice(0, 16) <= agoraISO));
+  const desmontagens = lista.filter(aguardaDesmontagem);
+  const naAba = (o) => (sub === "concluidas" ? o.status === "concluida" : o.status !== "concluida");
+  const filtradas = lista.filter((o) => o.status !== "cancelada" && naAba(o) && (sub !== "lista" || !soPendentes || aCompletar(o)) && (origem === "todas" || (origem === "sem" ? !o.orcamento_id : !!o.orcamento_id)) && (!t || `${o.evento} ${o.cliente_nome || ""} ${o.local || ""} ${o.orcamentos?.numero_or || ""} ${numOS(o.numero)}`.toLowerCase().includes(t)));
 
   return (
     <div>
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, flexWrap: "wrap", marginBottom: 16 }}>
         <div style={{ display: "flex", gap: 6 }}>
-          {[["agenda", "Agenda"], ["lista", "Ordens de serviço"], ["concluidas", `OS concluídas (${concluidas.length})`]].map(([id, lb]) => (
+          {[["agenda", "Agenda"], ["escala", "Escala semanal"], ["ferias", "Férias e folgas"], ["lista", "Ordens de serviço"], ["concluidas", `OS concluídas (${concluidas.length})`]].map(([id, lb]) => (
             <button key={id} onClick={() => setSub(id)} style={{ ...btnGhostSmall, fontWeight: 700, background: sub === id ? NAVY : "#fff", color: sub === id ? "#fff" : TEXT, borderColor: sub === id ? NAVY : BORDER }}>{lb}</button>
           ))}
         </div>
@@ -9923,11 +11475,20 @@ function LogisticaView({ session, setErro }) {
         <AgendaLogistica session={session} setErro={setErro} lista={lista} nomesEquipe={nomesEquipe} onAbrirOS={(id) => setAberta({ id })} />
       )}
 
+      {!carregando && sub === "ferias" && <FeriasFolgasLogistica session={session} />}
+      {!carregando && sub === "escala" && <EscalaSemanalLogistica session={session} setErro={setErro} lista={lista} />}
+
       {!carregando && sub === "lista" && soPendentes && (
         <div style={{ fontSize: 13, marginBottom: 8 }}>Mostrando só as OS a completar · <button onClick={() => setSoPendentes(false)} style={{ ...btnGhostSmall, padding: "3px 8px" }}>ver todas</button></div>
       )}
       {!carregando && sub === "concluidas" && (
         <div style={{ fontSize: 13, color: MUTED, marginBottom: 8 }}>OS com status <b>Concluída</b>, da mais recente para a mais antiga. Para reabrir, abra a OS e mude o status.</div>
+      )}
+      {!carregando && sub === "lista" && desmontagens.length > 0 && (
+        <div style={{ fontSize: 13, color: MUTED, marginBottom: 8, display: "flex", alignItems: "center", gap: 8 }}>
+          <span style={{ display: "inline-block", width: 14, height: 14, borderRadius: 3, background: COR_AGUARDA_DESM, border: "1px solid #C9B8E8" }} />
+          Linha lilás = <b style={{ color: "#5B4B8A" }}>já montada, aguardando desmontagem</b> ({desmontagens.length})
+        </div>
       )}
       {!carregando && (sub === "lista" || sub === "concluidas") && (
         <Card style={{ padding: 0, overflowX: "auto" }}>
@@ -9936,17 +11497,18 @@ function LogisticaView({ session, setErro }) {
             <tbody>
               {filtradas.length === 0 && <tr><td colSpan={8} style={{ ...tdS, color: MUTED }}>Nenhuma OS.</td></tr>}
               {(sub === "concluidas" ? [...filtradas].sort((a, b) => String(b.desmontagem_inicio || b.montagem_inicio || "").localeCompare(String(a.desmontagem_inicio || a.montagem_inicio || ""))) : filtradas).map((o) => { const r = resumo(o); return (
-                <tr key={o.id} onClick={() => setAberta({ id: o.id })} style={{ borderTop: `1px solid ${BORDER}`, cursor: "pointer" }}>
+                <tr key={o.id} onClick={() => setAberta({ id: o.id })} style={{ borderTop: `1px solid ${BORDER}`, cursor: "pointer", ...(sub === "lista" && aguardaDesmontagem(o) ? { background: COR_AGUARDA_DESM, boxShadow: "inset 4px 0 0 #7B61B8" } : {}) }}>
                   <td style={{ ...tdS, fontFamily: FONT_MONO }}>{numOS(o.numero)}{o.orcamento_id
-                    ? (o.orcamentos?.numero_or && <div style={{ fontSize: 11, color: MUTED }}>PR {o.orcamentos.numero_or}</div>)
+                    ? (o.orcamentos?.numero_or && <div style={{ fontSize: 11, color: MUTED }}>{fmtPR(o.orcamentos.numero_or)}</div>)
                     : <div><span style={{ fontFamily: FONT_BODY, fontSize: 10, fontWeight: 700, color: "#5B4B8A", background: "#EEEAF7", borderRadius: 999, padding: "1px 7px", whiteSpace: "nowrap" }}>sem orçamento</span></div>}</td>
                   <td style={{ ...tdS, fontWeight: 600 }}>{o.evento}<div style={{ fontSize: 11, color: MUTED, fontWeight: 400 }}>{o.local}</div></td>
                   <td style={tdS}>{o.cliente_nome || "—"}</td>
                   <td style={{ ...tdS, whiteSpace: "nowrap" }}>{fmtDH(o.montagem_inicio)}</td>
-                  <td style={{ ...tdS, whiteSpace: "nowrap" }}>{fmtDH(o.desmontagem_inicio)}</td>
+                  <td style={{ ...tdS, whiteSpace: "nowrap" }}>{o.desmontagem_inicio ? fmtDH(o.desmontagem_inicio) : sub === "lista" && aguardaDesmontagem(o) ? <span style={{ fontSize: 12, color: "#8A6A00", background: "#FFF8E6", borderRadius: 999, padding: "2px 8px" }}>marcar data</span> : fmtDH(o.desmontagem_inicio)}</td>
                   <td style={{ ...tdS, color: r.prod && r.prontos === r.prod ? OK : TEXT }}>{r.prod ? `${r.prontos}/${r.prod}` : "—"}</td>
                   <td style={tdS}>ida {r.ida}/{r.total} · volta {r.volta}/{r.total}</td>
-                  <td style={tdS}>{aCompletar(o) ? <span style={{ fontSize: 11, fontWeight: 700, color: "#8A6D1F", background: "#FFF4D6", borderRadius: 999, padding: "2px 8px" }}>Nova · falta completar</span> : nomeStatusOS(o.status)}</td>
+                  <td style={tdS}>{aCompletar(o) ? <span style={{ fontSize: 11, fontWeight: 700, color: "#8A6D1F", background: "#FFF4D6", borderRadius: 999, padding: "2px 8px" }}>Nova · falta completar</span> : nomeStatusOS(o.status)}
+                    {sub === "lista" && aguardaDesmontagem(o) && <div><span style={{ fontSize: 11, fontWeight: 700, color: "#5B4B8A", background: "#fff", border: "1px solid #C9B8E8", borderRadius: 999, padding: "1px 8px", whiteSpace: "nowrap" }}>Aguardando desmontagem</span></div>}</td>
                 </tr>
               ); })}
             </tbody>
@@ -10064,7 +11626,7 @@ function ProducaoView({ session, setErro }) {
                   </div>
                   <div style={{ fontWeight: 700, color: NAVY, fontSize: 15 }}>{Number(x.qtd) !== 1 ? `${String(x.qtd).replace(".", ",")} × ` : ""}{x.descricao}</div>
                   {(Number(x.largura) > 0 || x.obs) && <div style={{ fontSize: 12, color: TEXT }}>{Number(x.largura) > 0 && Number(x.altura) > 0 ? `${String(x.largura).replace(".", ",")} x ${String(x.altura).replace(".", ",")} m · ${fmtM2(m2)}` : ""}{x.obs ? ` · ${x.obs}` : ""}</div>}
-                  {!dentroDoGrupo && <div style={{ fontSize: 12, color: MUTED, marginTop: 2 }}>{x.os?.orcamentos?.numero_or ? `PR ${x.os.orcamentos.numero_or} · ` : ""}{x.os?.evento} · {x.os?.cliente_nome || "—"} · {numOS(x.os?.numero)}</div>}
+                  {!dentroDoGrupo && <div style={{ fontSize: 12, color: MUTED, marginTop: 2 }}>{x.os?.orcamentos?.numero_or ? `${fmtPR(x.os.orcamentos.numero_or)} · ` : ""}{x.os?.evento} · {x.os?.cliente_nome || "—"} · {numOS(x.os?.numero)}</div>}
                   {!dentroDoGrupo && <div style={{ fontSize: 12, color: TEXT, marginTop: 2 }}>👤 Comercial: <b>{x.os?.orcamentos?.responsavel || "não definido"}</b></div>}
                   <div style={{ fontSize: 12, color: TEXT, marginTop: 4, display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                     🛠 Produção:
@@ -10195,7 +11757,7 @@ function ProducaoView({ session, setErro }) {
                   <span style={{ fontSize: 16, color: MUTED, width: 14 }}>{aberto ? "▾" : "▸"}</span>
                   <div style={{ flex: 1, minWidth: 240 }}>
                     <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", marginBottom: 3 }}>
-                      <span style={{ fontFamily: FONT_MONO, fontWeight: 700, color: NAVY, fontSize: 15 }}>{g.pr ? `PR ${g.pr}` : numOS(g.os?.numero)}</span>
+                      <span style={{ fontFamily: FONT_MONO, fontWeight: 700, color: NAVY, fontSize: 15 }}>{g.pr ? fmtPR(g.pr) : numOS(g.os?.numero)}</span>
                       {g.pr && <span style={{ fontSize: 11, color: MUTED }}>{numOS(g.os?.numero)}</span>}
                       {!g.pr && !g.os?.orcamento_id && <span style={{ fontSize: 10, fontWeight: 700, color: "#5B4B8A", background: "#EEEAF7", borderRadius: 999, padding: "1px 7px" }}>sem orçamento</span>}
                       {!g.pr && g.os?.orcamento_id && <span title="O orçamento existe, mas está sem número de PR" style={{ fontSize: 10, fontWeight: 700, color: "#8A5A00", background: "#FFF3D6", borderRadius: 999, padding: "1px 7px" }}>orçamento sem nº de PR</span>}
@@ -10270,6 +11832,7 @@ const TIPOS_TAREFA = [
   { id: "retirada", label: "Retirada / recolher", cor: "#6B2FA0" },
   { id: "carregamento", label: "Carregar caminhão", cor: "#5A5A5A" },
   { id: "tarefa", label: "Tarefa na empresa", cor: "#7A7A7A" },
+  { id: "viagem", label: "Viagem", cor: "#3B6E8F" },
 ];
 const tipoTarefa = (id) => TIPOS_TAREFA.find((t) => t.id === id) || TIPOS_TAREFA[7];
 const somaDias = (iso, n) => { const d = new Date(`${iso}T12:00:00`); d.setDate(d.getDate() + n); return diaISO(d); };
@@ -10304,7 +11867,688 @@ function datasRepeticao(inicio, n, soUteis) {
 }
 const SERVICOS_TERCEIRO = ["Motorista", "Técnico / manutenção de equipamento", "Montador", "Eletricista", "Frete / transporte", "Locação de equipamento", "Segurança", "Limpeza"];
 const faixaHora = (a) => { const h1 = a.hora ? a.hora.slice(0, 5) : ""; const h2 = a.hora_fim ? a.hora_fim.slice(0, 5) : ""; return h1 && h2 ? `${h1}–${h2}` : h1 || (h2 ? `até ${h2}` : ""); };
-const tarefaVazia = (data) => ({ data, hora: "", tipo: "montagem", descricao: "", equipe: [], freelas: 0, veiculo: "", os_id: "", obs: "" });
+const tarefaVazia = (data) => ({ data, hora: "", tipo: "montagem", descricao: "", equipe: [], freelas: 0, veiculo: "", os_id: "", obs: "", campanha: "" });
+
+// ---------------------------------------------------------
+// Ausências para a Logística: férias, atestado, licença (lançados no ponto) e folgas
+// (ponto, escala 5x2 e folga marcada na agenda). Resultado: { nome: { "AAAA-MM-DD": { tipo, obs } } }
+// ---------------------------------------------------------
+const TIPOS_AUSENCIA = {
+  ferias: { label: "Férias", sigla: "FÉR", prio: 4, cor: "#C62828" },
+  licenca: { label: "Licença", sigla: "LIC", prio: 3, cor: "#9A6B12" },
+  atestado: { label: "Atestado", sigla: "AT", prio: 3, cor: "#7A5C99" },
+  folga: { label: "Folga", sigla: "FOL", prio: 1, cor: "#2E7D5B" },
+};
+const mesesAntes = (iso, n) => { const d = new Date(`${iso.slice(0, 7)}-01T12:00:00`); d.setMonth(d.getMonth() - n); return d.toISOString().slice(0, 7); };
+function useAusencias(session, ini, fim, semAgenda) {
+  const [res, setRes] = useState({ porNome: {}, funcionarios: [], afastamentos: [], carregado: false });
+  useEffect(() => {
+    let vivo = true;
+    Promise.all([
+      sbRequest("funcionarios?select=id,nome&ativo=eq.true&order=nome.asc", session).catch(() => []),
+      // afastamento lançado em meses anteriores pode entrar no período (férias que viram o mês)
+      sbRequest(`lancamentos?select=funcionario_id,mes_referencia,afastamentos,folgas_datas,folgas_obs&mes_referencia=gte.${mesesAntes(ini, 3)}&mes_referencia=lte.${fim.slice(0, 7)}`, session).catch(() => []),
+      sbRequest(`escala_revezamento?select=funcionario_id,data,tipo&tipo=eq.F&data=gte.${ini}&data=lte.${fim}`, session).catch(() => []),
+      sbRequest(`ferias_programadas?select=funcionario_id,inicio,dias,obs&inicio=lte.${fim}&inicio=gte.${somaDias(ini, -62)}`, session).catch(() => []),
+      semAgenda ? Promise.resolve([]) : sbRequest(`agenda_dias?select=data,folga&data=gte.${ini}&data=lte.${fim}`, session).catch(() => []),
+    ]).then(([fs, ls, esc, fp, ag]) => {
+      if (!vivo) return;
+      const nomePor = Object.fromEntries((fs || []).map((f) => [String(f.id), f.nome]));
+      const porNome = {};
+      const marca = (nome, d, tipo, obs) => {
+        if (!nome || d < ini || d > fim) return;
+        const m = (porNome[nome] = porNome[nome] || {});
+        if (!m[d] || TIPOS_AUSENCIA[tipo].prio > TIPOS_AUSENCIA[m[d].tipo].prio) m[d] = { tipo, obs: obs || "" };
+      };
+      const afastamentos = [];
+      const vistos = new Set();
+      // férias programadas pelo RH (a mesma férias lançada depois no ponto não duplica)
+      (fp || []).forEach((p) => {
+        const nome = nomePor[String(p.funcionario_id)];
+        if (!nome) return;
+        vistos.add(`${p.funcionario_id}|${p.inicio}|ferias`);
+        const ds = diasDoAfastamento({ inicio: p.inicio, dias: p.dias });
+        if (!ds.length) return;
+        afastamentos.push({ nome, tipo: "ferias", inicio: ds[0], fim: ds[ds.length - 1], dias: ds.length, obs: p.obs || "" });
+        ds.forEach((d) => marca(nome, d, "ferias", p.obs));
+      });
+      (ls || []).forEach((l) => {
+        const nome = nomePor[String(l.funcionario_id)];
+        if (!nome) return;
+        (Array.isArray(l.afastamentos) ? l.afastamentos : []).forEach((a) => {
+          const chave = `${l.funcionario_id}|${a.inicio}|${a.tipo}`;
+          if (vistos.has(chave)) return; vistos.add(chave);
+          const ds = diasDoAfastamento(a);
+          if (!ds.length) return;
+          afastamentos.push({ nome, tipo: a.tipo, inicio: ds[0], fim: ds[ds.length - 1], dias: ds.length, obs: a.obs || "" });
+          ds.forEach((d) => marca(nome, d, TIPOS_AUSENCIA[a.tipo] ? a.tipo : "licenca", a.obs));
+        });
+        (l.folgas_datas || []).forEach((d) => marca(nome, d, "folga", (l.folgas_obs || {})[d]));
+      });
+      (esc || []).forEach((e) => { const wd = new Date(`${e.data}T12:00:00`).getDay(); if (wd !== 0 && wd !== 6) marca(nomePor[String(e.funcionario_id)], e.data, "folga", "escala 5x2"); });
+      const porPrimeiro = Object.fromEntries((fs || []).map((f) => [primeiroNome(f.nome), f.nome]));
+      (ag || []).forEach((d) => (d.folga || []).forEach((n) => marca(porPrimeiro[primeiroNome(n)] || n, d.data, "folga", "agenda")));
+      setRes({ porNome, funcionarios: (fs || []).map((f) => f.nome), afastamentos, carregado: true });
+    });
+    return () => { vivo = false; };
+  }, [ini, fim]); // eslint-disable-line
+  return res;
+}
+// quem está ausente no dia: [{ nome, tipo, obs }]
+const ausentesNoDia = (porNome, d) => Object.entries(porNome).filter(([, m]) => m[d]).map(([nome, m]) => ({ nome, ...m[d] }))
+  .sort((a, b) => TIPOS_AUSENCIA[b.tipo].prio - TIPOS_AUSENCIA[a.tipo].prio || a.nome.localeCompare(b.nome));
+const nomeAusente = (n) => String(n || "").trim().split(/\s+/).slice(0, 2).join(" ");
+
+function FeriasFolgasLogistica({ session }) {
+  const hoje = diaISO(new Date());
+  const [mes, setMes] = useState(hoje.slice(0, 7));
+  const { inicio, fimExclusivo } = mesRange(mes);
+  const fimMes = somaDias(fimExclusivo, -1);
+  const doMes = useAusencias(session, inicio, fimMes);
+  // férias de hoje até 1 ano para frente (lista de acompanhamento)
+  const futuro = useAusencias(session, hoje, somaDias(hoje, 365));
+  const dias = [];
+  for (let d = inicio; d <= fimMes; d = somaDias(d, 1)) dias.push(d);
+  const mudaMes = (n) => { const d = new Date(`${mes}-01T12:00:00`); d.setMonth(d.getMonth() + n); setMes(d.toISOString().slice(0, 7)); };
+  const nomeMes = new Date(`${mes}-01T12:00:00`).toLocaleDateString("pt-BR", { month: "long", year: "numeric" });
+  const proximas = futuro.afastamentos.filter((a) => a.tipo === "ferias" && a.fim >= hoje).sort((a, b) => a.inicio.localeCompare(b.inicio));
+  const ausentesHoje = ausentesNoDia(futuro.porNome, hoje);
+  const RED = "#C62828";
+
+  return (
+    <div>
+      <Card style={{ padding: 16, marginBottom: 14, borderLeft: `4px solid ${RED}` }}>
+        <div style={{ fontWeight: 700, color: NAVY, fontSize: 15, marginBottom: 8 }}>Hoje · {fmtDataBR(hoje)}</div>
+        {ausentesHoje.length === 0
+          ? <div style={{ fontSize: 13, color: OK }}>Ninguém de férias ou de folga hoje.</div>
+          : <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>{ausentesHoje.map((a) => (
+              <span key={a.nome} style={{ background: "#fff", color: TIPOS_AUSENCIA[a.tipo].cor, border: `1px solid ${TIPOS_AUSENCIA[a.tipo].cor}`, borderRadius: 999, padding: "3px 10px", fontSize: 13, fontWeight: 700 }}>{a.nome} · {TIPOS_AUSENCIA[a.tipo].label.toLowerCase()}</span>
+            ))}</div>}
+      </Card>
+
+      <Card style={{ padding: 0, marginBottom: 14, overflowX: "auto" }}>
+        <div style={{ padding: "12px 14px", fontWeight: 700, color: NAVY, fontSize: 15 }}>Férias programadas <span style={{ fontSize: 12, color: MUTED, fontWeight: 400 }}>— não contar com essas pessoas nesses dias</span></div>
+        {proximas.length === 0 && <div style={{ padding: "0 14px 14px", fontSize: 13, color: MUTED }}>Nenhuma férias lançada daqui para frente.</div>}
+        {proximas.length > 0 && (
+          <table style={{ width: "100%", borderCollapse: "collapse", minWidth: 640 }}>
+            <thead><tr style={{ background: BG }}><th style={thS}>Colaborador</th><th style={thS}>Sai</th><th style={thS}>Último dia</th><th style={thS}>Volta</th><th style={thS}>Dias</th><th style={thS}>Situação</th></tr></thead>
+            <tbody>{proximas.map((a, i) => {
+              const agora = a.inicio <= hoje;
+              const falta = Math.round((new Date(`${a.inicio}T12:00:00`) - new Date(`${hoje}T12:00:00`)) / 86400000);
+              return (
+                <tr key={i} style={{ borderTop: `1px solid ${BORDER}`, background: agora ? "#FDECEC" : "#fff" }}>
+                  <td style={{ ...tdS, fontWeight: 700, color: RED }}>{a.nome}</td>
+                  <td style={tdS}>{fmtDataBR(a.inicio)}</td>
+                  <td style={tdS}>{fmtDataBR(a.fim)}</td>
+                  <td style={{ ...tdS, fontWeight: 600 }}>{fmtDataBR(somaDias(a.fim, 1))}</td>
+                  <td style={tdS}>{a.dias}</td>
+                  <td style={{ ...tdS, color: agora ? RED : MUTED, fontWeight: agora ? 700 : 400 }}>{agora ? "De férias agora" : falta === 1 ? "Sai amanhã" : `Sai em ${falta} dias`}</td>
+                </tr>
+              );
+            })}</tbody>
+          </table>
+        )}
+      </Card>
+
+      <Card style={{ padding: 0, overflowX: "auto" }}>
+        <div style={{ padding: "12px 14px", display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <button onClick={() => mudaMes(-1)} style={btnGhostSmall}>‹</button>
+            <b style={{ fontSize: 15, color: NAVY, minWidth: 150, textAlign: "center", textTransform: "capitalize" }}>{nomeMes}</b>
+            <button onClick={() => mudaMes(1)} style={btnGhostSmall}>›</button>
+          </div>
+          <div style={{ display: "flex", gap: 12, fontSize: 12, color: MUTED, alignItems: "center", flexWrap: "wrap" }}>
+            {Object.entries(TIPOS_AUSENCIA).map(([k, t]) => <span key={k}><span style={{ display: "inline-block", background: t.cor, color: "#fff", borderRadius: 3, padding: "0 4px", fontSize: 9, fontWeight: 700 }}>{t.sigla}</span> {t.label}</span>)}
+            <span><span style={{ display: "inline-block", width: 12, height: 12, background: "#EEF0F3", borderRadius: 2, verticalAlign: "middle" }} /> sáb/dom</span>
+          </div>
+        </div>
+        {!doMes.carregado ? <div style={{ padding: 14, color: MUTED }}>Carregando...</div> : (
+          <table style={{ borderCollapse: "collapse", fontSize: 11 }}>
+            <thead><tr>
+              <th style={{ ...thS, position: "sticky", left: 0, background: "#fff", zIndex: 1, minWidth: 170 }}>Colaborador</th>
+              {dias.map((d) => { const wd = new Date(`${d}T12:00:00`).getDay(); const fds = wd === 0 || wd === 6; return (
+                <th key={d} style={{ padding: "4px 0", width: 30, minWidth: 30, textAlign: "center", fontSize: 10, color: d === hoje ? RED : MUTED, background: fds ? "#EEF0F3" : "#fff", fontWeight: d === hoje ? 800 : 600 }}>{d.slice(8)}<div style={{ fontWeight: 400 }}>{DIAS_SEMANA[wd].slice(0, 1)}</div></th>
+              ); })}
+            </tr></thead>
+            <tbody>{doMes.funcionarios.map((nome) => {
+              const m = doMes.porNome[nome] || {};
+              const qtd = Object.keys(m).length;
+              return (
+                <tr key={nome} style={{ borderTop: `1px solid ${BORDER}` }}>
+                  <td style={{ padding: "5px 10px", position: "sticky", left: 0, background: "#fff", whiteSpace: "nowrap", fontSize: 12, fontWeight: qtd ? 700 : 400, color: Object.values(m).some((x) => x.tipo === "ferias") ? RED : TEXT }}>{nomeAusente(nome)}</td>
+                  {dias.map((d) => { const a = m[d]; const wd = new Date(`${d}T12:00:00`).getDay(); const fds = wd === 0 || wd === 6; return (
+                    <td key={d} title={a ? `${nome} · ${TIPOS_AUSENCIA[a.tipo].label}${a.obs ? " · " + a.obs : ""} · ${fmtDataBR(d)}` : ""}
+                      style={{ padding: 1, textAlign: "center", background: a ? TIPOS_AUSENCIA[a.tipo].cor : fds ? "#EEF0F3" : "#fff", color: "#fff", fontSize: 8, fontWeight: 700, borderLeft: `1px solid ${d === hoje ? RED : "#F2F3F5"}` }}>{a ? TIPOS_AUSENCIA[a.tipo].sigla : ""}</td>
+                  ); })}
+                </tr>
+              );
+            })}</tbody>
+          </table>
+        )}
+        <div style={{ padding: "10px 14px", fontSize: 12, color: MUTED }}>Férias vêm da programação do RH (RH › Férias) e do ponto; atestados e licenças, do ponto. Folgas são marcadas no campo “Folga” da agenda (e também vêm do ponto e da escala 5x2).</div>
+      </Card>
+    </div>
+  );
+}
+
+// ---------------------------------------------------------
+// Logística › Escala semanal: equipe × dias (como a planilha de escala), com folgas e conflitos
+// ---------------------------------------------------------
+const PREFIXO_ESCALA = { montagem: "Mont.", desmontagem: "Desm.", evento: "Evento", carregamento: "Carregar", viagem: "Viagem", visita: "Visita", entrega: "Entrega", retirada: "Retirada", tarefa: "" };
+const lugarEscala = (s) => String(s || "").toLowerCase().replace(/^chega junto\s*[—–-]\s*/, "").replace(/tv vit[oó]ria\s*[—–-]?\s*/g, "").replace(/\(.*?\)/g, "").replace(/\s+/g, " ").trim();
+const chaveEquipe = (n) => String(n || "").trim().toUpperCase();
+// região do lugar: fora da Grande Vitória por cidade; o resto (Vitória, Vila Velha, Serra, Cariacica, Viana, empresa) = "gv"
+const REGIOES_LONGE = [
+  ["Guarapari", /guarapari|mea[ií]pe|peracanga|praia do morro|praias do centro|enseada azul|setiba|muquiçaba|muquicaba/],
+  ["Anchieta / Iriri", /anchieta|iriri|ubu\b|parati/],
+  ["Piúma", /pi[uú]ma/],
+  ["Marataízes / Itapemirim", /marata[ií]zes|itapemirim|itaoca/],
+  ["Linhares / Pontal", /linhares|pontal|regen[cç]ia/],
+  ["São Mateus / Guriri", /guriri|s[aã]o mateus|ita[uú]nas|concei[cç][aã]o da barra/],
+  ["Aracruz", /aracruz|santa cruz|barra do sahy|coqueiral/],
+  ["Montanhas", /pedra azul|domingos martins|venda nova|santa teresa|marechal floriano/],
+  ["Cachoeiro", /cachoeiro/],
+  ["Colatina", /colatina/],
+  ["Norte do estado", /\bnorte\b/],
+];
+const regiaoEscala = (s) => { const t = String(s || "").toLowerCase(); const r = REGIOES_LONGE.find(([, re]) => re.test(t)); return r ? r[0] : "gv"; };
+// nome curto da pessoa na escala: funcionário = 1º nome; freela = dois primeiros nomes (maiúsculas)
+const nomeNaEscala = (nome, freela) => { const ps = String(nome || "").trim().split(/\s+/).filter(Boolean); return (freela ? ps.slice(0, 2) : ps.slice(0, 1)).join(" ").toUpperCase(); };
+const formAtivVazio = (data, pessoas, campanha) => ({ id: null, data, tipo: "montagem", evento: "", descricao: "", hora: "", obs: "", equipe: pessoas || [], freelas: 0, campanha: campanha || "" });
+function EscalaSemanalLogistica({ session, setErro, lista }) {
+  const hoje = diaISO(new Date());
+  const [inicioSemana, setInicioSemana] = useState(() => { try { return localStorage.getItem("psv_escala_ini") || "sexta"; } catch { return "sexta"; } });
+  const recuo = (iso) => { const wd = new Date(`${iso}T12:00:00`).getDay(); const alvo = inicioSemana === "sexta" ? 5 : 1; return somaDias(iso, -((wd - alvo + 7) % 7)); };
+  const [ini, setIni] = useState(() => recuo(hoje));
+  useEffect(() => { setIni((x) => recuo(x)); try { localStorage.setItem("psv_escala_ini", inicioSemana); } catch { /* sem storage */ } }, [inicioSemana]); // eslint-disable-line
+  const fim = somaDias(ini, 6);
+  const dias = Array.from({ length: 7 }, (_, i) => somaDias(ini, i));
+  const [tarefas, setTarefas] = useState([]);
+  const [agDias, setAgDias] = useState({});
+  const [equipe, setEquipe] = useState([]); // linhas da escala (escala_equipe)
+  const [funcs, setFuncs] = useState([]);
+  const [freelas, setFreelas] = useState([]);
+  const [orcs, setOrcs] = useState([]);
+  const [campanha, setCampanha] = useState(() => { try { return localStorage.getItem("psv_escala_camp") || "Verão 2027"; } catch { return "Verão 2027"; } });
+  const [versao, setVersao] = useState(0);
+  const [cel, setCel] = useState(null); // { k, d } célula aberta
+  const [form, setForm] = useState(null); // atividade sendo criada/editada
+  const [addPessoa, setAddPessoa] = useState(null); // { modo, valor, nome, celular }
+  const [salvando, setSalvando] = useState(false);
+  const [excluir, setExcluir] = useState(null);
+  const meuNome = useMeuNome(session);
+  const aus = useAusencias(session, ini, fim, true);
+  const [nomesSug, setNomesSug] = useState([]); // funcionários + prestadores (o mesmo da agenda)
+  useEffect(() => { carregarNomesEquipe(session).then(setNomesSug).catch(() => {}); }, [versao]); // eslint-disable-line
+
+  useEffect(() => {
+    sbRequest("escala_equipe?select=*&ativo=eq.true&order=ordem.asc", session).then((r) => setEquipe(r || [])).catch(() => setEquipe([]));
+  }, [versao]); // eslint-disable-line
+  useEffect(() => {
+    sbRequest("funcionarios?select=id,nome&ativo=eq.true&order=nome.asc", session).then((r) => setFuncs(r || [])).catch(() => {});
+    sbRequest("pessoas?select=id,nome,celular,categoria&fornecedor=eq.true&ativo=eq.true&order=nome.asc&limit=2000", session).then((r) => setFreelas(r || [])).catch(() => {});
+    sbRequest("orcamentos?select=id,numero_or,evento,status,data_evento&status=in.(aprovado,autorizado_faturamento,orcado,em_analise)&order=data_evento.desc.nullslast&limit=400", session).then((r) => setOrcs(r || [])).catch(() => {});
+  }, []); // eslint-disable-line
+  useEffect(() => {
+    Promise.all([
+      sbRequest(`agenda_tarefas?select=*&data=gte.${ini}&data=lte.${fim}&order=data.asc,hora.asc.nullsfirst`, session),
+      sbRequest(`agenda_dias?select=*&data=gte.${ini}&data=lte.${fim}`, session).catch(() => []),
+    ]).then(([ts, ds]) => { setTarefas(ts || []); setAgDias(Object.fromEntries((ds || []).map((d) => [d.data, d]))); })
+      .catch((e) => setErro(msgSupabase(e)));
+  }, [ini, versao]); // eslint-disable-line
+  useEffect(() => { try { localStorage.setItem("psv_escala_camp", campanha); } catch { /* sem storage */ } }, [campanha]);
+  const recarregar = () => setVersao((v) => v + 1);
+
+  // atividades da semana: tarefas + etapas das OS (a etapa some se já tem tarefa ligada à OS no mesmo dia)
+  const ativs = [];
+  tarefas.forEach((t) => {
+    const os = lista.find((o) => o.id === t.os_id);
+    ativs.push({ chave: t.id, tarefa: t, data: t.data, tipo: t.tipo, descricao: t.descricao, hora: t.hora ? t.hora.slice(0, 5) : "", obs: t.obs || "", equipe: t.equipe || [], freelas: t.freelas || 0, campanha: t.campanha || os?.campanha || "", os, orc: orcs.find((o) => o.id === t.orcamento_id) });
+  });
+  lista.filter((o) => o.status !== "cancelada").forEach((o) => {
+    [["montagem_inicio", "montagem", o.equipe_montagem], ["evento_inicio", "evento", o.equipe_operacao], ["desmontagem_inicio", "desmontagem", o.equipe_desmontagem]].forEach(([k, tipo, eq]) => {
+      if (!o[k]) return;
+      const d = diaISO(o[k]);
+      if (d < ini || d > fim) return;
+      if (tipo === "evento" && !(eq || []).length) return;
+      if (tarefas.some((t) => t.os_id === o.id && t.data === d)) return;
+      ativs.push({ chave: `${o.id}-${k}`, data: d, tipo, descricao: `${o.evento}${o.local ? ` — ${o.local}` : ""}`, hora: horaDe(o[k]), obs: "", equipe: eq || [], freelas: 0, campanha: o.campanha || "", os: o });
+    });
+  });
+  const campanhas = [...new Set([...ativs.map((a) => a.campanha).filter(Boolean), "Verão 2027"])].sort();
+  const visiveis = ativs.filter((a) => campanha === "todas" || a.campanha === campanha);
+  const ORDEM_TIPO = { carregamento: 0, viagem: 1, montagem: 2, evento: 3, desmontagem: 4 };
+  const temHora = (x) => x.hora && x.hora !== "00:00";
+  // no mesmo dia: pela hora quando as duas têm hora; senão pela ordem natural (carregar, viagem, montagem, evento, desmontagem)
+  visiveis.sort((a, b) => a.data.localeCompare(b.data) || (temHora(a) && temHora(b) ? a.hora.localeCompare(b.hora) : 0) || (ORDEM_TIPO[a.tipo] ?? 5) - (ORDEM_TIPO[b.tipo] ?? 5) || (a.hora || "99").localeCompare(b.hora || "99"));
+
+  const porPessoaDia = {};
+  visiveis.forEach((a) => a.equipe.forEach((n) => { const k = chaveEquipe(n); if (!k) return; ((porPessoaDia[k] = porPessoaDia[k] || {})[a.data] = porPessoaDia[k][a.data] || []).push(a); }));
+  const folgaDe = (k, d) => (agDias[d]?.folga || []).some((n) => chaveEquipe(n) === k || primeiroNome(n) === k);
+  const ausDe = (k, d) => { const e = Object.entries(aus.porNome).find(([nome, m]) => m[d] && (primeiroNome(nome) === k || chaveEquipe(nome) === k)); return e ? e[1][d] : null; };
+  // linhas: equipe da escala (na ordem) + quem aparece nas atividades da semana e não está na lista
+  const linhas = [...equipe.map((e) => e.nome)];
+  Object.keys(porPessoaDia).forEach((k) => { if (!linhas.includes(k)) linhas.push(k); });
+  const origemDe = (k) => equipe.find((e) => e.nome === k)?.origem;
+
+  async function moverLinha(k, delta) {
+    const atual = linhas.filter((x) => equipe.some((e) => e.nome === x));
+    const i = atual.indexOf(k), j = i + delta;
+    if (i < 0 || j < 0 || j >= atual.length) return;
+    [atual[i], atual[j]] = [atual[j], atual[i]];
+    setEquipe((eq) => atual.map((n, idx) => ({ ...eq.find((e) => e.nome === n), ordem: idx + 1 })));
+    try { await sbRequest("escala_equipe?on_conflict=nome", session, { method: "POST", body: atual.map((n, idx) => ({ nome: n, ordem: idx + 1, origem: equipe.find((e) => e.nome === n)?.origem || "outro" })), extraHeaders: { Prefer: "resolution=merge-duplicates,return=minimal" } }); }
+    catch (e) { setErro(msgSupabase(e)); }
+  }
+  async function tirarLinha(k) {
+    try { await sbRequest(`escala_equipe?nome=eq.${encodeURIComponent(k)}`, session, { method: "PATCH", body: { ativo: false } }); setExcluir(null); recarregar(); }
+    catch (e) { setErro(msgSupabase(e)); }
+  }
+  async function incluirPessoa() {
+    const a = addPessoa;
+    setSalvando(true); setErro("");
+    try {
+      let nome = "", origem = "outro", pessoa_id = null;
+      if (a.modo === "funcionario") { const f = funcs.find((x) => String(x.id) === String(a.valor)); if (!f) throw new Error("Escolha o funcionário."); nome = nomeNaEscala(f.nome, false); origem = "funcionario"; }
+      else if (a.modo === "freela") { const p = freelas.find((x) => x.id === a.valor); if (!p) throw new Error("Escolha o freelancer do cadastro."); nome = nomeNaEscala(p.nome, true); origem = "freela"; pessoa_id = p.id; }
+      else {
+        if (!a.nome.trim()) throw new Error("Informe o nome do freelancer.");
+        pessoa_id = await sbRequest("rpc/cadastrar_freela", session, { method: "POST", body: { p_nome: a.nome.trim(), p_celular: a.celular || null } });
+        nome = nomeNaEscala(a.nome, true); origem = "freela";
+        sbRequest("pessoas?select=id,nome,celular,categoria&fornecedor=eq.true&ativo=eq.true&order=nome.asc&limit=2000", session).then((r) => setFreelas(r || [])).catch(() => {});
+      }
+      const ordem = Math.max(0, ...equipe.map((e) => e.ordem || 0)) + 1;
+      await sbRequest("escala_equipe?on_conflict=nome", session, { method: "POST", body: { nome, ordem, origem, pessoa_id, ativo: true }, extraHeaders: { Prefer: "resolution=merge-duplicates,return=minimal" } });
+      setAddPessoa(null); recarregar();
+    } catch (e) { setErro(msgSupabase(e)); } finally { setSalvando(false); }
+  }
+  async function alternarFolga(k, d) {
+    const atual = agDias[d]?.folga || [];
+    const tem = atual.some((n) => chaveEquipe(n) === k || primeiroNome(n) === k);
+    const nova = tem ? atual.filter((n) => !(chaveEquipe(n) === k || primeiroNome(n) === k)) : [...atual, k];
+    try {
+      await sbRequest("agenda_dias?on_conflict=data", session, { method: "POST", body: { data: d, folga: nova, empresa: agDias[d]?.empresa || [], obs: agDias[d]?.obs || null }, extraHeaders: { Prefer: "return=representation,resolution=merge-duplicates" } });
+      setAgDias((x) => ({ ...x, [d]: { ...(x[d] || { data: d, empresa: [] }), folga: nova } }));
+    } catch (e) { setErro(msgSupabase(e)); }
+  }
+  async function tirarDaTarefa(t, k) {
+    const eq = (t.equipe || []).filter((n) => chaveEquipe(n) !== k);
+    try {
+      if (eq.length) await sbRequest(`agenda_tarefas?id=eq.${t.id}`, session, { method: "PATCH", body: { equipe: eq } });
+      else await sbRequest(`agenda_tarefas?id=eq.${t.id}`, session, { method: "DELETE" });
+      recarregar();
+    } catch (e) { setErro(msgSupabase(e)); }
+  }
+  // eventos do sistema para escolher o nome certo
+  const osOpcoes = lista.filter((o) => o.status !== "cancelada" && (o.montagem_inicio || o.evento_inicio) && diaISO(o.montagem_inicio || o.evento_inicio) >= somaDias(ini, -30) && diaISO(o.montagem_inicio || o.evento_inicio) <= somaDias(fim, 45));
+  function escolherEvento(v) {
+    const [tipoRef, id] = v.split(":");
+    let descricao = form.descricao;
+    if (tipoRef === "os") { const o = lista.find((x) => x.id === id); if (o) descricao = `${o.evento}${o.local ? ` — ${o.local}` : ""}`; }
+    if (tipoRef === "orc") { const o = orcs.find((x) => x.id === id); if (o) descricao = String(o.evento || "").trim(); }
+    setForm({ ...form, evento: v, descricao });
+  }
+  function abrirForm(t, d, pessoas) {
+    if (t) setForm({ id: t.id, data: t.data, tipo: t.tipo, evento: t.os_id ? `os:${t.os_id}` : t.orcamento_id ? `orc:${t.orcamento_id}` : "", descricao: t.descricao || "", hora: t.hora ? t.hora.slice(0, 5) : "", obs: t.obs || "", equipe: t.equipe || [], freelas: t.freelas || 0, campanha: t.campanha || "" });
+    else setForm(formAtivVazio(d || ini, pessoas, campanha !== "todas" ? campanha : ""));
+  }
+  async function salvarForm() {
+    const f = form;
+    if (!f.descricao.trim()) { setErro("Escolha o evento ou escreva o local / descrição."); return; }
+    setSalvando(true); setErro("");
+    const [tipoRef, refId] = (f.evento || "").split(":");
+    const corpo = { data: f.data, tipo: f.tipo, descricao: f.descricao.trim(), hora: f.hora || null, obs: f.obs.trim() || null, equipe: f.equipe, freelas: Math.max(0, Math.round(Number(f.freelas) || 0)), campanha: f.campanha.trim() || null, os_id: tipoRef === "os" ? refId : null, orcamento_id: tipoRef === "orc" ? refId : null };
+    try {
+      if (f.id) await sbRequest(`agenda_tarefas?id=eq.${f.id}`, session, { method: "PATCH", body: corpo });
+      else {
+        // mesma atividade no mesmo dia: só junta as pessoas
+        const igual = tarefas.find((t) => t.data === f.data && t.tipo === f.tipo && String(t.descricao || "").trim().toLowerCase() === corpo.descricao.toLowerCase());
+        if (igual) await sbRequest(`agenda_tarefas?id=eq.${igual.id}`, session, { method: "PATCH", body: { equipe: [...new Set([...(igual.equipe || []), ...f.equipe])], freelas: Math.max(igual.freelas || 0, Number(f.freelas) || 0) } });
+        else await sbRequest("agenda_tarefas", session, { method: "POST", body: { ...corpo, criado_por_nome: meuNome || null } });
+      }
+      setForm(null); recarregar();
+    } catch (e) { setErro(/orcamento_id|viagem|campanha/.test(e.message) ? "Falta atualizar o banco para a escala editável." : msgSupabase(e)); }
+    finally { setSalvando(false); }
+  }
+  async function excluirTarefa(id) {
+    try { await sbRequest(`agenda_tarefas?id=eq.${id}`, session, { method: "DELETE" }); setForm(null); setExcluir(null); recarregar(); }
+    catch (e) { setErro(msgSupabase(e)); }
+  }
+
+  // conflito (laranja): folga/férias, ou lugares em regiões diferentes (ex.: Vila Velha × Marataízes).
+  // atenção (amarelo): lugares diferentes na mesma região (ex.: dois pontos da Grande Vitória) — dá para fazer um depois do outro.
+  function conflito(k, d, itens) {
+    if (!itens.length) return null;
+    if (folgaDe(k, d)) return { nivel: "conflito", msg: "Escalado no dia de folga" };
+    const a = ausDe(k, d); if (a && a.tipo !== "folga") return { nivel: "conflito", msg: `Escalado de ${TIPOS_AUSENCIA[a.tipo].label.toLowerCase()}` };
+    const evs = itens.filter((x) => x.tipo === "evento");
+    const lugaresEv = new Set(evs.map((x) => lugarEscala(x.descricao)));
+    const outros = itens.filter((x) => ["montagem", "viagem", "carregamento"].includes(x.tipo) && !lugaresEv.has(lugarEscala(x.descricao)));
+    let pares = [];
+    if (lugaresEv.size >= 2) pares = evs;
+    else if (lugaresEv.size === 1 && outros.length) pares = [...evs, ...outros];
+    if (!pares.length) return null;
+    const regioes = new Set(pares.map((x) => (x.tipo === "carregamento" ? "gv" : regiaoEscala(x.descricao)))); // carregar é na empresa
+    const quais = [...regioes].map((r) => (r === "gv" ? "Grande Vitória" : r)).join(" × ");
+    if (regioes.size >= 2) return { nivel: "conflito", msg: `Lugares distantes no mesmo dia (${quais})` };
+    return { nivel: "atencao", msg: `Atenção: dois lugares no mesmo dia (${quais}) — confira os horários` };
+  }
+  const textoAtiv = (a) => `${PREFIXO_ESCALA[a.tipo] ? PREFIXO_ESCALA[a.tipo] + " " : ""}${a.descricao}${a.hora && a.hora !== "00:00" ? ` (${a.hora})` : ""}`;
+  const contaNivel = (nv) => linhas.reduce((s, k) => s + dias.filter((d) => conflito(k, d, (porPessoaDia[k] || {})[d] || [])?.nivel === nv).length, 0);
+  const nConflitos = contaNivel("conflito"), nAtencao = contaNivel("atencao");
+  const VERDE = "#C6EFCE", LARANJA = "#FFC7A0", VERMELHO = "#F8D0D0", AMARELO = "#FFF1B8";
+  const corConflito = (c) => (c?.nivel === "conflito" ? LARANJA : AMARELO);
+  const cabDia = (d) => { const wd = new Date(`${d}T12:00:00`).getDay(); return `${DIAS_SEMANA[wd]} ${d.slice(8, 10)}/${d.slice(5, 7)}`; };
+
+  function imprimir() {
+    const e = (v) => String(v ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+    const grade = linhas.map((k) => `<tr><th class="n">${e(k)}</th>${dias.map((d) => {
+      const it = (porPessoaDia[k] || {})[d] || []; const c = conflito(k, d, it); const fol = folgaDe(k, d); const a = ausDe(k, d);
+      const bg = c ? corConflito(c) : fol ? VERDE : a && a.tipo !== "folga" ? VERMELHO : "#fff";
+      const txt = it.length ? it.map(textoAtiv).map(e).join("<br>") : fol ? "FOLGA" : a ? e(TIPOS_AUSENCIA[a.tipo].label.toUpperCase()) : "";
+      return `<td style="background:${bg}">${txt}</td>`;
+    }).join("")}</tr>`).join("");
+    const lst = visiveis.map((a) => `<tr><td>${e(fmtDataBR(a.data))}</td><td>${e(DIAS_SEMANA[new Date(a.data + "T12:00:00").getDay()])}</td><td>${e(tipoTarefa(a.tipo).label)}</td><td>${e(a.descricao)}</td><td>${e(a.equipe.join(", ") || "A definir")}</td><td>${e([a.hora && a.hora !== "00:00" ? a.hora : "", a.obs].filter(Boolean).join(" · "))}</td></tr>`).join("");
+    const html = `<!doctype html><html lang="pt-BR"><head><meta charset="utf-8"><title>Escala ${e(fmtDataBR(ini))} a ${e(fmtDataBR(fim))}</title><style>
+      @page { size: A4 landscape; margin: 8mm; } body { font-family: Arial, sans-serif; font-size: 11px; color: #111; }
+      h1 { font-size: 16px; margin: 0 0 2px; } .sub { color: #555; margin-bottom: 8px; } h2 { font-size: 13px; margin: 14px 0 6px; }
+      table { width: 100%; border-collapse: collapse; } th, td { border: 1px solid #999; padding: 4px 5px; vertical-align: top; text-align: left; } th { background: #1F3864; color: #fff; } th.n { background: #D9E1F2; color: #111; width: 90px; }
+      tr { page-break-inside: avoid; }</style></head><body>
+      <h1>ESCALA – ${e(fmtDataBR(ini))} a ${e(fmtDataBR(fim))}${campanha !== "todas" ? " · " + e(campanha) : ""}</h1>
+      <div class="sub">Verde = folga · Amarelo = atenção (dois lugares na mesma região, conferir horário) · Laranja = conflito (lugares distantes, ou escalado de folga) · Vermelho = férias/atestado</div>
+      <table><tr><th>Equipe</th>${dias.map((d) => `<th>${e(cabDia(d))}</th>`).join("")}</tr>${grade}</table>
+      <h2>ATIVIDADES DA SEMANA</h2><table><tr><th>Data</th><th>Dia</th><th>Tipo</th><th>Local</th><th>Equipe</th><th>Obs. / Horário</th></tr>${lst}</table>
+      <script>window.onload = () => window.print();<\/script></body></html>`;
+    const w = window.open("", "_blank"); if (!w) { setErro("O navegador bloqueou a janela de impressão."); return; }
+    w.document.write(html); w.document.close();
+  }
+
+  // impressão individual: uma folha por colaborador, letras grandes, para entregar à pessoa
+  const [impPessoa, setImpPessoa] = useState("todos");
+  const [previa, setPrevia] = useState(null); // html das folhas individuais
+  const temAlgoNaSemana = (k) => dias.some((d) => ((porPessoaDia[k] || {})[d] || []).length || folgaDe(k, d) || ausDe(k, d));
+  // monta as folhas (uma por pessoa); mostra numa prévia na própria tela — sem janela nova, que o iPhone bloqueia
+  function imprimirPorPessoa(quem) {
+    const e = (v) => String(v ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+    const pessoas = quem === "todos" ? linhas.filter(temAlgoNaSemana) : linhas.includes(quem) ? [quem] : [];
+    if (!pessoas.length) { alert("Ninguém tem atividade, folga ou férias nesta semana."); return; }
+    const folhas = pessoas.map((k) => {
+      const celulas = dias.map((d) => {
+        const it = (porPessoaDia[k] || {})[d] || []; const fol = folgaDe(k, d); const a = ausDe(k, d);
+        const bg = it.length ? "#fff" : fol ? VERDE : a && a.tipo !== "folga" ? VERMELHO : a ? VERDE : "#fff";
+        const conteudo = it.length
+          ? it.map((x) => {
+              const junto = x.equipe.filter((n) => chaveEquipe(n) !== k);
+              return `<div class="psvp-at"><div class="psvp-tp" style="color:${tipoTarefa(x.tipo).cor}">${e(tipoTarefa(x.tipo).label.toUpperCase())}${x.hora && x.hora !== "00:00" ? ` · ${e(x.hora)}` : ""}</div>`
+                + `<div class="psvp-ds">${e(x.descricao)}</div>`
+                + (x.obs ? `<div class="psvp-ob">${e(x.obs)}</div>` : "")
+                + (junto.length || x.freelas ? `<div class="psvp-jt">Com: ${e(junto.join(", "))}${x.freelas ? `${junto.length ? " + " : ""}${x.freelas} freela(s)` : ""}</div>` : "")
+                + `</div>`;
+            }).join("")
+          : `<div class="psvp-vz">${fol ? "FOLGA" : a ? e(TIPOS_AUSENCIA[a.tipo].label.toUpperCase()) : "—"}</div>`;
+        return `<td style="background:${bg}">${conteudo}</td>`;
+      }).join("");
+      return `<section class="psvp-folha"><div class="psvp-topo"><div><div class="psvp-nome">${e(k)}</div><div class="psvp-sem">Escala de ${e(fmtDataBR(ini))} a ${e(fmtDataBR(fim))}${campanha !== "todas" ? " · " + e(campanha) : ""}</div></div><div class="psvp-marca">PROSIGN</div></div>
+        <table><tr>${dias.map((d) => `<th>${e(cabDia(d))}</th>`).join("")}</tr><tr>${celulas}</tr></table>
+        <div class="psvp-rod"><span>Verde = folga · Vermelho = férias / atestado</span><span>Recebi: _______________________________ &nbsp; Data: ___/___/______</span></div></section>`;
+    }).join("");
+    setPrevia(folhas);
+  }
+  const CSS_PREVIA = `
+    #psv-print-overlay { position: fixed; inset: 0; z-index: 99999; background: #E9ECF1; overflow: auto; -webkit-overflow-scrolling: touch; font-family: Arial, sans-serif; color: #111; }
+    #psv-print-overlay .psvp-barra { position: sticky; top: 0; left: 0; display: flex; gap: 10px; align-items: center; padding: 10px 14px; background: #1F3864; color: #fff; z-index: 2; }
+    #psv-print-overlay .psvp-barra button { font-size: 16px; font-weight: 700; padding: 10px 18px; border-radius: 8px; border: none; cursor: pointer; }
+    #psv-print-overlay .psvp-papel { width: 1040px; margin: 14px auto; }
+    #psv-print-overlay .psvp-folha { background: #fff; padding: 14px; margin-bottom: 14px; box-shadow: 0 1px 4px rgba(0,0,0,.15); page-break-after: always; break-after: page; }
+    #psv-print-overlay .psvp-folha:last-child { page-break-after: auto; break-after: auto; }
+    #psv-print-overlay .psvp-topo { display: flex; justify-content: space-between; align-items: flex-end; border-bottom: 4px solid #1F3864; padding-bottom: 6px; margin-bottom: 10px; }
+    #psv-print-overlay .psvp-nome { font-size: 40px; font-weight: 800; letter-spacing: 1px; } #psv-print-overlay .psvp-sem { font-size: 20px; color: #333; margin-top: 2px; } #psv-print-overlay .psvp-marca { font-size: 18px; font-weight: 800; color: #1F3864; }
+    #psv-print-overlay table { width: 100%; border-collapse: collapse; table-layout: fixed; } #psv-print-overlay th, #psv-print-overlay td { border: 2px solid #555; vertical-align: top; text-align: left; padding: 8px; }
+    #psv-print-overlay th { background: #1F3864; color: #fff; font-size: 19px; text-align: center; } #psv-print-overlay td { height: 125mm; }
+    #psv-print-overlay .psvp-at { margin-bottom: 12px; padding-bottom: 10px; border-bottom: 1px dashed #999; } #psv-print-overlay .psvp-at:last-child { border-bottom: none; }
+    #psv-print-overlay .psvp-tp { font-size: 16px; font-weight: 800; } #psv-print-overlay .psvp-ds { font-size: 19px; font-weight: 700; line-height: 1.2; margin-top: 3px; }
+    #psv-print-overlay .psvp-ob { font-size: 15px; margin-top: 5px; background: #FFF6CC; padding: 3px 4px; } #psv-print-overlay .psvp-jt { font-size: 14px; color: #333; margin-top: 5px; }
+    #psv-print-overlay .psvp-vz { font-size: 24px; font-weight: 800; text-align: center; margin-top: 40px; color: #333; }
+    #psv-print-overlay .psvp-rod { display: flex; justify-content: space-between; font-size: 14px; margin-top: 10px; color: #333; }
+    #psv-print-overlay * { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+    @page { size: A4 landscape; margin: 10mm; }
+    @media print {
+      body > *:not(#psv-print-overlay) { display: none !important; }
+      html, body { background: #fff !important; height: auto !important; overflow: visible !important; }
+      #psv-print-overlay { position: static !important; overflow: visible !important; background: #fff !important; }
+      #psv-print-overlay .psvp-barra { display: none !important; }
+      #psv-print-overlay .psvp-papel { width: auto; margin: 0; }
+      #psv-print-overlay .psvp-folha { box-shadow: none; padding: 0; margin: 0; }
+    }`;
+
+  // ---- painel da célula
+  function painelCelula() {
+    if (!cel) return null;
+    const { k, d } = cel;
+    const it = (porPessoaDia[k] || {})[d] || [];
+    const fol = folgaDe(k, d);
+    return (
+      <Card style={{ marginBottom: 14, background: "#F6F8FB", borderLeft: `4px solid ${NAVY}` }}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, flexWrap: "wrap", marginBottom: 10 }}>
+          <b style={{ fontSize: 15, color: NAVY }}>{k} · {nomeDiaLongo(d)}</b>
+          <div style={{ display: "flex", gap: 6 }}>
+            <button onClick={() => alternarFolga(k, d)} style={{ ...btnGhostSmall, background: fol ? VERDE : "#fff" }}>{fol ? "✓ De folga (tirar)" : "Marcar folga"}</button>
+            <button onClick={() => abrirForm(null, d, [k])} style={btnPrimary}><Plus size={14} /> Atividade para {k}</button>
+            <button onClick={() => setCel(null)} style={btnGhostSmall}>Fechar</button>
+          </div>
+        </div>
+        {it.length === 0 && <div style={{ fontSize: 13, color: MUTED }}>Nada escalado para {k} neste dia.</div>}
+        {it.map((x) => (
+          <div key={x.chave} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, padding: "6px 0", borderTop: `1px solid ${BORDER}`, fontSize: 13 }}>
+            <span>
+              <b style={{ color: tipoTarefa(x.tipo).cor }}>{tipoTarefa(x.tipo).label}</b> · {x.descricao}{x.hora && x.hora !== "00:00" ? ` (${x.hora})` : ""} <span style={{ color: MUTED }}>· {x.equipe.join(", ")}</span>
+              {x.obs && <div style={{ marginTop: 4, padding: "5px 9px", background: "#FFF8E1", border: "1px solid #F1DFA6", borderRadius: 6, fontSize: 13, color: TEXT }}>📝 {x.obs}</div>}
+            </span>
+            {x.tarefa ? (
+              <span style={{ display: "flex", gap: 6 }}>
+                <button onClick={() => abrirForm(x.tarefa)} style={btnGhostSmall}>Editar</button>
+                <button onClick={() => tirarDaTarefa(x.tarefa, k)} style={btnGhostSmall} title={`Tira só ${k} desta atividade`}>Tirar {k}</button>
+              </span>
+            ) : <span style={{ fontSize: 11, color: MUTED }}>vem da {numOS(x.os?.numero)} — altere na OS</span>}
+          </div>
+        ))}
+      </Card>
+    );
+  }
+  function painelForm() {
+    if (!form) return null;
+    const f = form;
+    const sugestoes = [...new Set([...linhas])];
+    return (
+      <Card style={{ marginBottom: 14, background: "#FFFBEF", borderLeft: `4px solid ${GOLD}` }}>
+        <div style={{ fontWeight: 700, color: NAVY, marginBottom: 10 }}>{f.id ? "Editar atividade" : "Nova atividade"}</div>
+        <div style={{ display: "grid", gridTemplateColumns: "150px 170px minmax(260px, 2fr) 110px", gap: 10, alignItems: "end" }}>
+          <Field label="Data"><input type="date" value={f.data} onChange={(e) => setForm({ ...f, data: e.target.value })} style={inputStyle} /></Field>
+          <Field label="Tipo"><select value={f.tipo} onChange={(e) => setForm({ ...f, tipo: e.target.value })} style={selStyle}>{TIPOS_TAREFA.map((t) => <option key={t.id} value={t.id}>{t.label}</option>)}</select></Field>
+          <Field label="Evento do sistema (nome certo)">
+            <select value={f.evento} onChange={(e) => e.target.value ? escolherEvento(e.target.value) : setForm({ ...f, evento: "" })} style={selStyle}>
+              <option value="">— escolher evento —</option>
+              {osOpcoes.length > 0 && <optgroup label="Ordens de serviço">{osOpcoes.map((o) => <option key={o.id} value={`os:${o.id}`}>{numOS(o.numero)} · {o.evento}{o.local ? ` — ${o.local}` : ""} · {fmtDataBR(diaISO(o.montagem_inicio || o.evento_inicio))}</option>)}</optgroup>}
+              <optgroup label="Orçamentos (sem OS)">{orcs.map((o) => <option key={o.id} value={`orc:${o.id}`}>{fmtPR(o.numero_or) || "sem PR"} · {o.evento}{o.data_evento ? ` · ${fmtDataBR(o.data_evento)}` : ""}</option>)}</optgroup>
+            </select>
+          </Field>
+          <Field label="Hora"><input type="time" value={f.hora} onChange={(e) => setForm({ ...f, hora: e.target.value })} style={inputStyle} /></Field>
+        </div>
+        <div style={{ display: "grid", gridTemplateColumns: "minmax(260px, 2fr) minmax(200px, 1fr) 160px", gap: 10, marginTop: 10 }}>
+          <Field label="Local / descrição (como aparece na escala)"><input value={f.descricao} onChange={(e) => setForm({ ...f, descricao: e.target.value })} style={inputStyle} placeholder="Ex.: Praia da Costa (Arena de Verão)" /></Field>
+          <Field label="Observação"><input value={f.obs} onChange={(e) => setForm({ ...f, obs: e.target.value })} style={inputStyle} placeholder="Ex.: 08h às 12h" /></Field>
+          <Field label="Campanha"><input list="dl-campanhas-esc" value={f.campanha} onChange={(e) => setForm({ ...f, campanha: e.target.value })} style={inputStyle} placeholder="Verão 2027" /><datalist id="dl-campanhas-esc">{campanhas.map((c) => <option key={c} value={c} />)}</datalist></Field>
+        </div>
+        <div style={{ marginTop: 10 }}>
+          <div style={{ display: "grid", gridTemplateColumns: "minmax(280px, 1fr) 130px", gap: 10, alignItems: "start" }}>
+            <CampoEquipe label="Equipe (funcionários e prestadores — nome + Enter)" valor={f.equipe} onChange={(v) => setForm({ ...f, equipe: v })}
+              sugestoes={[...new Set([...nomesSug, ...sugestoes.filter((n) => n !== "FREELANCER")])]} listaId="esc-eq" />
+            <Field label="Freelas (qtd)"><input type="number" min="0" value={f.freelas || 0} onChange={(e) => setForm({ ...f, freelas: e.target.value })} style={inputStyle} /></Field>
+          </div>
+          {(() => {
+            const fora = f.equipe.map(chaveEquipe).map((n) => ({ n, fol: folgaDe(n, f.data), a: ausDe(n, f.data) })).filter((x) => x.fol || (x.a && x.a.tipo !== "folga"));
+            return fora.length > 0 && <div style={{ fontSize: 12, color: "#B35A00", fontWeight: 700, marginTop: 6 }}>⚠ {fora.map((x) => `${x.n} (${x.fol ? "folga" : TIPOS_AUSENCIA[x.a.tipo].label.toLowerCase()})`).join(", ")} neste dia</div>;
+          })()}
+        </div>
+        <div style={{ display: "flex", gap: 8, marginTop: 12, alignItems: "center", flexWrap: "wrap" }}>
+          <button onClick={salvarForm} disabled={salvando} style={btnPrimary}><Save size={14} /> {salvando ? "Salvando..." : "Salvar"}</button>
+          <button onClick={() => setForm(null)} style={btnGhostSmall}>Cancelar</button>
+          {f.id && (excluir === f.id
+            ? <span style={{ fontSize: 12 }}>Excluir esta atividade? <button onClick={() => excluirTarefa(f.id)} style={btnDangerSmall}>Sim</button> <button onClick={() => setExcluir(null)} style={btnGhostSmall}>Não</button></span>
+            : <button onClick={() => setExcluir(f.id)} style={{ ...btnDangerSmall, marginLeft: "auto" }}><Trash2 size={12} /> Excluir</button>)}
+        </div>
+      </Card>
+    );
+  }
+  function painelPessoa() {
+    if (!addPessoa) return null;
+    const a = addPessoa;
+    const naLista = new Set(linhas);
+    return (
+      <Card style={{ marginBottom: 14, background: "#F6F8FB" }}>
+        <div style={{ fontWeight: 700, color: NAVY, marginBottom: 10 }}>Incluir pessoa na escala</div>
+        <div style={{ display: "flex", gap: 6, marginBottom: 10 }}>
+          {[["funcionario", "Funcionário"], ["freela", "Freelancer do cadastro"], ["novo", "Cadastrar freelancer novo"]].map(([m, lb]) => (
+            <button key={m} onClick={() => setAddPessoa({ modo: m, valor: "", nome: "", celular: "" })} style={{ ...btnGhostSmall, fontWeight: 700, background: a.modo === m ? NAVY : "#fff", color: a.modo === m ? "#fff" : TEXT }}>{lb}</button>
+          ))}
+        </div>
+        <div style={{ display: "flex", gap: 8, alignItems: "end", flexWrap: "wrap" }}>
+          {a.modo === "funcionario" && <Field label="Funcionário"><select value={a.valor} onChange={(e) => setAddPessoa({ ...a, valor: e.target.value })} style={{ ...selStyle, minWidth: 280 }}><option value="">— escolha —</option>{funcs.filter((f) => !naLista.has(nomeNaEscala(f.nome, false))).map((f) => <option key={f.id} value={f.id}>{f.nome}</option>)}</select></Field>}
+          {a.modo === "freela" && <Field label="Freelancer (cadastro de fornecedores)"><select value={a.valor} onChange={(e) => setAddPessoa({ ...a, valor: e.target.value })} style={{ ...selStyle, minWidth: 320 }}><option value="">— escolha —</option>{freelas.filter((p) => !naLista.has(nomeNaEscala(p.nome, true))).map((p) => <option key={p.id} value={p.id}>{p.nome}{p.categoria ? ` · ${p.categoria}` : ""}</option>)}</select></Field>}
+          {a.modo === "novo" && <>
+            <Field label="Nome completo"><input value={a.nome} onChange={(e) => setAddPessoa({ ...a, nome: e.target.value })} style={{ ...inputStyle, minWidth: 260 }} placeholder="Ex.: João Vytor Souza" /></Field>
+            <Field label="Celular (opcional)"><input value={a.celular} onChange={(e) => setAddPessoa({ ...a, celular: e.target.value })} style={inputStyle} /></Field>
+          </>}
+          <button onClick={incluirPessoa} disabled={salvando} style={btnPrimary}>{salvando ? "Incluindo..." : "Incluir"}</button>
+          <button onClick={() => setAddPessoa(null)} style={btnGhostSmall}>Cancelar</button>
+        </div>
+        {a.modo === "novo" && <div style={{ fontSize: 11, color: MUTED, marginTop: 6 }}>O freelancer entra no cadastro de fornecedores (categoria “freelancer”), já disponível para pagamento no Financeiro.</div>}
+      </Card>
+    );
+  }
+
+  return (
+    <div>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, flexWrap: "wrap", marginBottom: 12 }}>
+        <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+          <button onClick={() => setIni(somaDias(ini, -7))} style={btnGhostSmall}>‹</button>
+          <b style={{ fontSize: 15, color: NAVY, minWidth: 190, textAlign: "center" }}>{fmtDataBR(ini)} a {fmtDataBR(fim)}</b>
+          <button onClick={() => setIni(somaDias(ini, 7))} style={btnGhostSmall}>›</button>
+          <button onClick={() => setIni(recuo(hoje))} style={btnGhostSmall}>Esta semana</button>
+        </div>
+        <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+          <button onClick={() => abrirForm(null, ini, [])} style={btnPrimary}><Plus size={14} /> Atividade</button>
+          <button onClick={() => setAddPessoa({ modo: "freela", valor: "", nome: "", celular: "" })} style={btnGhostSmall}>+ Pessoa / freelancer</button>
+          <select value={campanha} onChange={(e) => setCampanha(e.target.value)} style={{ ...selStyle, width: "auto" }} title="Campanha">
+            {campanhas.map((c) => <option key={c} value={c}>{c}</option>)}
+            <option value="todas">Todas as atividades</option>
+          </select>
+          <select value={inicioSemana} onChange={(e) => setInicioSemana(e.target.value)} style={{ ...selStyle, width: "auto" }} title="Dia que abre a semana">
+            <option value="sexta">Sexta a quinta</option>
+            <option value="segunda">Segunda a domingo</option>
+          </select>
+          <button onClick={imprimir} style={btnGhostSmall}>🖨 Imprimir</button>
+          <span style={{ display: "inline-flex", border: `1px solid ${BORDER}`, borderRadius: 7, overflow: "hidden" }} title="Uma folha por colaborador, com letras grandes, para entregar">
+            <select value={impPessoa} onChange={(ev) => { setImpPessoa(ev.target.value); imprimirPorPessoa(ev.target.value); }} style={{ ...selStyle, width: "auto", border: "none", borderRadius: 0 }}>
+              <option value="todos">Todos com escala ({linhas.filter(temAlgoNaSemana).length})</option>
+              {linhas.map((k) => <option key={k} value={k}>{k}</option>)}
+            </select>
+            <button onClick={() => imprimirPorPessoa(impPessoa)} style={{ ...btnGhostSmall, border: "none", borderLeft: `1px solid ${BORDER}`, borderRadius: 0 }}>🖨 Por colaborador</button>
+          </span>
+        </div>
+      </div>
+      <div style={{ display: "flex", gap: 14, fontSize: 12, color: MUTED, marginBottom: 8, flexWrap: "wrap", alignItems: "center" }}>
+        <span>Clique num quadro para escalar, editar ou marcar folga.</span>
+        <span><span style={{ display: "inline-block", width: 12, height: 12, background: VERDE, borderRadius: 2, verticalAlign: "middle" }} /> folga</span>
+        <span><span style={{ display: "inline-block", width: 12, height: 12, background: AMARELO, borderRadius: 2, verticalAlign: "middle" }} /> atenção (mesma região)</span>
+        <span><span style={{ display: "inline-block", width: 12, height: 12, background: LARANJA, borderRadius: 2, verticalAlign: "middle" }} /> conflito (lugares distantes ou de folga)</span>
+        <span><span style={{ display: "inline-block", width: 12, height: 12, background: VERMELHO, borderRadius: 2, verticalAlign: "middle" }} /> férias / atestado</span>
+        {nConflitos > 0 && <b style={{ color: "#B35A00" }}>⚠ {nConflitos} conflito(s)</b>}
+        {nAtencao > 0 && <b style={{ color: "#8A6D1F" }}>● {nAtencao} atenção</b>}
+      </div>
+
+      {painelPessoa()}
+      {painelForm()}
+      {previa && createPortal(
+        <div id="psv-print-overlay">
+          <style>{CSS_PREVIA}</style>
+          <div className="psvp-barra">
+            <button onClick={() => window.print()} style={{ background: "#fff", color: "#1F3864" }}>🖨 Imprimir</button>
+            <button onClick={() => setPrevia(null)} style={{ background: "transparent", color: "#fff", border: "1px solid #fff" }}>Fechar</button>
+            <span style={{ fontSize: 13, opacity: 0.85 }}>No celular: Imprimir → escolha a impressora ou "Salvar em PDF / Compartilhar".</span>
+          </div>
+          <div className="psvp-papel" dangerouslySetInnerHTML={{ __html: previa }} />
+        </div>,
+        document.body
+      )}
+      {painelCelula()}
+
+      <Card style={{ padding: 0, overflowX: "auto", marginBottom: 16 }}>
+        <table style={{ width: "100%", borderCollapse: "collapse", minWidth: 1050, tableLayout: "fixed" }}>
+          <thead><tr>
+            <th style={{ ...thS, width: 150, background: NAVY, color: "#fff" }}>Equipe</th>
+            {dias.map((d) => <th key={d} style={{ ...thS, background: d === hoje ? GOLD : NAVY, color: "#fff", textAlign: "center" }}>{cabDia(d)}</th>)}
+          </tr></thead>
+          <tbody>
+            {linhas.map((k, idx) => (
+              <tr key={k} style={{ borderTop: `1px solid ${BORDER}` }}>
+                <td style={{ ...tdS, fontWeight: 700, background: "#EEF2F8", whiteSpace: "nowrap" }}>
+                  {k}{origemDe(k) === "freela" && <div style={{ fontSize: 10, color: MUTED, fontWeight: 400 }}>freelancer</div>}
+                  <span style={{ display: "block", opacity: 0.5, marginTop: 2 }}>
+                    <button onClick={() => moverLinha(k, -1)} disabled={idx === 0} style={{ border: "none", background: "none", cursor: "pointer", padding: "0 2px" }} title="Subir">▲</button>
+                    <button onClick={() => moverLinha(k, 1)} style={{ border: "none", background: "none", cursor: "pointer", padding: "0 2px" }} title="Descer">▼</button>
+                    {equipe.some((e) => e.nome === k) && (excluir === `l-${k}`
+                      ? <><button onClick={() => tirarLinha(k)} style={{ border: "none", background: "none", cursor: "pointer", color: DANGER, fontSize: 11, fontWeight: 700 }}>tirar?</button><button onClick={() => setExcluir(null)} style={{ border: "none", background: "none", cursor: "pointer", fontSize: 11 }}>não</button></>
+                      : <button onClick={() => setExcluir(`l-${k}`)} style={{ border: "none", background: "none", cursor: "pointer", padding: "0 2px" }} title="Tirar da escala">✕</button>)}
+                  </span>
+                </td>
+                {dias.map((d) => {
+                  const it = (porPessoaDia[k] || {})[d] || [];
+                  const c = conflito(k, d, it);
+                  const fol = folgaDe(k, d);
+                  const a = ausDe(k, d);
+                  const aberto = cel && cel.k === k && cel.d === d;
+                  const bg = c ? corConflito(c) : fol ? VERDE : a && a.tipo !== "folga" ? VERMELHO : "#fff";
+                  return (
+                    <td key={d} title={c?.msg || "Clique para editar"} onClick={() => { setCel({ k, d }); setForm(null); }}
+                      style={{ padding: "6px 7px", fontSize: 12, verticalAlign: "top", background: bg, borderLeft: `1px solid ${BORDER}`, lineHeight: 1.35, cursor: "pointer", outline: aberto ? `2px solid ${NAVY}` : "none", outlineOffset: -2, minHeight: 34 }}>
+                      {it.map((x) => <div key={x.chave} style={{ marginBottom: 3 }} title={x.obs ? `Obs.: ${x.obs}` : undefined}><b style={{ color: tipoTarefa(x.tipo).cor }}>{PREFIXO_ESCALA[x.tipo]}</b> {x.descricao}{x.hora && x.hora !== "00:00" ? <span style={{ color: MUTED }}> ({x.hora})</span> : null}{x.freelas > 0 ? <span style={{ color: MUTED }}> · +{x.freelas} freela{x.freelas > 1 ? "s" : ""}</span> : null}{x.obs ? <span style={{ marginLeft: 3 }}>📝</span> : null}</div>)}
+                      {!it.length && fol && <b style={{ color: OK }}>FOLGA</b>}
+                      {!it.length && !fol && a && <b style={{ color: "#C62828" }}>{TIPOS_AUSENCIA[a.tipo].label.toUpperCase()}</b>}
+                      {!it.length && !fol && !a && <span style={{ color: "#D0D5DD" }}>+</span>}
+                      {c && <div style={{ fontSize: 10, color: c.nivel === "conflito" ? "#8A4200" : "#7A6200", fontWeight: 700 }}>{c.nivel === "conflito" ? "⚠" : "●"} {c.msg}</div>}
+                    </td>
+                  );
+                })}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </Card>
+
+      <Card style={{ padding: 0, overflowX: "auto" }}>
+        <div style={{ padding: "12px 14px", fontWeight: 700, color: NAVY, fontSize: 15 }}>Atividades da semana ({visiveis.length})</div>
+        <table style={{ width: "100%", borderCollapse: "collapse", minWidth: 860 }}>
+          <thead><tr style={{ background: BG }}><th style={thS}>Data</th><th style={thS}>Tipo</th><th style={thS}>Local</th><th style={thS}>Equipe</th><th style={thS}>Obs. / horário</th><th style={thS}>Evento</th><th style={thS}></th></tr></thead>
+          <tbody>
+            {visiveis.map((a) => (
+              <tr key={a.chave} style={{ borderTop: `1px solid ${BORDER}` }}>
+                <td style={{ ...tdS, whiteSpace: "nowrap" }}>{fmtDataBR(a.data)} · {DIAS_SEMANA[new Date(`${a.data}T12:00:00`).getDay()]}</td>
+                <td style={{ ...tdS, fontWeight: 700, color: tipoTarefa(a.tipo).cor }}>{tipoTarefa(a.tipo).label}</td>
+                <td style={{ ...tdS, fontWeight: 600 }}>{a.descricao}</td>
+                <td style={tdS}>{a.equipe.length ? a.equipe.join(", ") : <span style={{ color: DANGER }}>A definir</span>}{a.freelas > 0 ? ` + ${a.freelas} freela(s)` : ""}</td>
+                <td style={{ ...tdS, color: MUTED }}>{[a.hora && a.hora !== "00:00" ? a.hora : "", a.obs].filter(Boolean).join(" · ") || "—"}</td>
+                <td style={{ ...tdS, fontSize: 11 }}>{a.os ? `${numOS(a.os.numero)}${a.os.orcamentos?.numero_or ? ` · ${fmtPR(a.os.orcamentos.numero_or)}` : ""}` : a.orc ? `${fmtPR(a.orc.numero_or)} · ${a.orc.evento}` : <span style={{ color: "#B35A00" }}>sem evento ligado</span>}</td>
+                <td style={tdS}>{a.tarefa ? <button onClick={() => abrirForm(a.tarefa)} style={btnGhostSmall}>Editar</button> : null}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </Card>
+      <div style={{ fontSize: 12, color: MUTED, marginTop: 10 }}>Tudo o que é lançado aqui aparece também na <b>Agenda</b> (e vice-versa). Montagem/evento/desmontagem que vêm de uma OS são alterados na própria OS.</div>
+    </div>
+  );
+}
 
 function AgendaLogistica({ session, setErro, lista, nomesEquipe, onAbrirOS }) {
   const [data, setData] = useState(diaISO(new Date()));
@@ -10324,6 +12568,7 @@ function AgendaLogistica({ session, setErro, lista, nomesEquipe, onAbrirOS }) {
   const pessoasAg = usePessoasFin(session);
   const fornecedoresAg = useMemo(() => pessoasAg.filter((p) => p.fornecedor), [pessoasAg]);
   const fornPorNome = (n) => { const t = String(n || "").trim().toLowerCase(); return t ? fornecedoresAg.find((p) => p.nome.trim().toLowerCase() === t) || null : null; };
+  const ausencias = useAusencias(session, inicio, fim, true); // folga da agenda entra direto do dia (atualiza na hora)
 
   async function carregar() {
     try {
@@ -10390,7 +12635,7 @@ function AgendaLogistica({ session, setErro, lista, nomesEquipe, onAbrirOS }) {
     if (!nova.descricao.trim()) { setErro("Descreva a tarefa."); return; }
     setSalvando(true); setErro("");
     try {
-      const corpo = { data: nova.data, hora: nova.hora || null, tipo: nova.tipo, descricao: nova.descricao.trim(), equipe: nova.equipe, freelas: Number(nova.freelas) || 0, veiculo: nova.veiculo || null, os_id: nova.os_id || null, obs: nova.obs || null };
+      const corpo = { data: nova.data, hora: nova.hora || null, tipo: nova.tipo, descricao: nova.descricao.trim(), equipe: nova.equipe, freelas: Number(nova.freelas) || 0, veiculo: nova.veiculo || null, os_id: nova.os_id || null, obs: nova.obs || null, campanha: (nova.campanha || "").trim() || null };
       if (nova.id) await sbRequest(`agenda_tarefas?id=eq.${nova.id}`, session, { method: "PATCH", body: corpo });
       else await sbRequest("agenda_tarefas", session, { method: "POST", body: { ...corpo, criado_por_nome: meuNome || null } });
       setNova(null); carregar();
@@ -10416,7 +12661,7 @@ function AgendaLogistica({ session, setErro, lista, nomesEquipe, onAbrirOS }) {
       [["montagem_inicio", "montagem", o.equipe_montagem], ["evento_inicio", "evento", o.equipe_operacao], ["desmontagem_inicio", "desmontagem", o.equipe_desmontagem || []]].forEach(([k, tipo, eq]) => {
         // evento só aparece quando há equipe de operação (serviço só de montagem fica com uma linha)
         if (tipo === "evento" && !(o.equipe_operacao || []).length) return;
-        if (o[k] && diaISO(o[k]) === d) res.push({ chave: `${o.id}-${k}`, os: o, hora: horaDe(o[k]), tipo, descricao: `${o.evento}${o.local ? ` — ${o.local}` : ""}`, equipe: eq || [], freelas: tipo === "montagem" ? totalFreelas(o.freelas_montagem) : tipo === "desmontagem" ? totalFreelas(o.freelas_desmontagem) : 0, freelasTxt: tipo === "montagem" ? textoFreelas(o.freelas_montagem) : tipo === "desmontagem" ? textoFreelas(o.freelas_desmontagem) : "", veiculo: tipo !== "evento" ? veiculosDaEtapa(o, tipo) : null, doOS: true });
+        if (o[k] && diaISO(o[k]) === d && !tarefas.some((t) => t.os_id === o.id && t.data === d)) res.push({ chave: `${o.id}-${k}`, os: o, hora: horaDe(o[k]), tipo, descricao: `${o.evento}${o.local ? ` — ${o.local}` : ""}`, equipe: eq || [], freelas: tipo === "montagem" ? totalFreelas(o.freelas_montagem) : tipo === "desmontagem" ? totalFreelas(o.freelas_desmontagem) : 0, freelasTxt: tipo === "montagem" ? textoFreelas(o.freelas_montagem) : tipo === "desmontagem" ? textoFreelas(o.freelas_desmontagem) : "", veiculo: tipo !== "evento" ? veiculosDaEtapa(o, tipo) : null, doOS: true });
       });
     });
     tarefas.filter((t) => t.data === d).forEach((t) => res.push({ chave: t.id, tarefa: t, hora: t.hora ? t.hora.slice(0, 5) : "", tipo: t.tipo, descricao: t.descricao, equipe: t.equipe || [], freelas: t.freelas, veiculo: t.veiculo, feito: t.feito, os: lista.find((o) => o.id === t.os_id) }));
@@ -10427,7 +12672,10 @@ function AgendaLogistica({ session, setErro, lista, nomesEquipe, onAbrirOS }) {
     const itens = itensDoDia(d);
     const dia = dias[d] || { folga: [], empresa: [] };
     const trabalham = [...new Set([...itens.flatMap((i) => i.equipe), ...(dia.empresa || [])])];
-    const conflitos = trabalham.filter((n) => (dia.folga || []).includes(n));
+    const ausentes = ausentesNoDia(ausencias.porNome, d);
+    (dia.folga || []).forEach((n) => { if (!ausentes.some((x) => primeiroNome(x.nome) === primeiroNome(n))) ausentes.push({ nome: n, tipo: "folga", obs: "" }); });
+    const nomesAusentes = new Set(ausentes.map((x) => primeiroNome(x.nome)));
+    const conflitos = trabalham.filter((n) => nomesAusentes.has(primeiroNome(n)));
     const hoje = d === diaISO(new Date());
     return (
       <Card style={{ padding: compacto ? 12 : 18, borderTop: `4px solid ${hoje ? DANGER : NAVY}` }}>
@@ -10444,8 +12692,20 @@ function AgendaLogistica({ session, setErro, lista, nomesEquipe, onAbrirOS }) {
             <Field label={`Trabalham hoje (${trabalham.length})`}><div style={{ fontSize: 13, padding: "8px 0", color: TEXT }}>{trabalham.length ? trabalham.join(", ") : <span style={{ color: MUTED }}>ninguém escalado ainda</span>}</div></Field>
           </div>
         )}
-        {conflitos.length > 0 && <div style={{ background: "#FDECEC", color: DANGER, borderRadius: 6, padding: "6px 10px", fontSize: 12, marginBottom: 8 }}>⚠ Escalado(s) mas de folga: <b>{conflitos.join(", ")}</b></div>}
-        {compacto && (dia.folga || []).length > 0 && <div style={{ fontSize: 11, color: MUTED, marginTop: 4 }}>Folga: {dia.folga.join(", ")}</div>}
+        {conflitos.length > 0 && <div style={{ background: "#FDECEC", color: DANGER, borderRadius: 6, padding: "6px 10px", fontSize: 12, marginBottom: 8 }}>⚠ Escalado(s) mas de folga/férias: <b>{conflitos.join(", ")}</b></div>}
+        {ausentes.length > 0 && (
+          <div style={{ marginTop: 4, marginBottom: compacto ? 0 : 6 }}>
+            {[["ferias", "🔴", "Férias"], ["folga", "🟢", "Folga"], ["atestado", "🟣", "Atestado"], ["licenca", "🟤", "Licença"]].map(([tipo, bola, rot]) => {
+              const qs = ausentes.filter((x) => x.tipo === tipo);
+              if (!qs.length) return null;
+              return (
+                <div key={tipo} style={{ fontSize: compacto ? 11 : 12, color: TIPOS_AUSENCIA[tipo].cor, fontWeight: 600, lineHeight: 1.45 }}>
+                  {bola} {rot}: <span style={{ fontWeight: 500 }}>{qs.map((x) => (compacto ? nomeAusente(x.nome) : x.nome)).join(", ")}</span>
+                </div>
+              );
+            })}
+          </div>
+        )}
 
         <div style={{ display: "grid", gap: 6, marginTop: 8 }}>
           {itens.length === 0 && <div style={{ fontSize: 12, color: MUTED }}>Nada agendado.</div>}
@@ -10458,11 +12718,11 @@ function AgendaLogistica({ session, setErro, lista, nomesEquipe, onAbrirOS }) {
                 <div style={{ flex: 1 }}>
                   <div style={{ fontSize: compacto ? 12 : 14, textDecoration: i.feito ? "line-through" : "none" }}>
                     <span style={{ fontSize: 11, fontWeight: 700, color: tp.cor }}>{tp.label.toUpperCase()}</span> · <b>{i.descricao}</b>
-                    {i.os && <span onClick={() => onAbrirOS(i.os.id)} style={{ fontSize: 11, color: NAVY, background: "#EEF2F8", borderRadius: 4, padding: "1px 6px", marginLeft: 6, cursor: "pointer" }}>{numOS(i.os.numero)}{i.os.orcamentos?.numero_or ? ` · PR ${i.os.orcamentos.numero_or}` : ""}</span>}
+                    {i.os && <span onClick={() => onAbrirOS(i.os.id)} style={{ fontSize: 11, color: NAVY, background: "#EEF2F8", borderRadius: 4, padding: "1px 6px", marginLeft: 6, cursor: "pointer" }}>{numOS(i.os.numero)}{i.os.orcamentos?.numero_or ? ` · ${fmtPR(i.os.orcamentos.numero_or)}` : ""}</span>}
                   </div>
                   {(i.equipe.length > 0 || i.freelas > 0 || i.veiculo) && (
                     <div style={{ fontSize: 12, color: TEXT, marginTop: 2 }}>
-                      {i.equipe.length > 0 && <>👷 {i.equipe.map((n) => <span key={n} style={{ color: (dia.folga || []).includes(n) ? DANGER : TEXT }}>{n}</span>).reduce((a, b) => [a, " / ", b])}</>}
+                      {i.equipe.length > 0 && <>👷 {i.equipe.map((n) => <span key={n} style={{ color: nomesAusentes.has(primeiroNome(n)) ? "#C62828" : TEXT, fontWeight: nomesAusentes.has(primeiroNome(n)) ? 700 : 400 }}>{n}</span>).reduce((a, b) => [a, " / ", b])}</>}
                       {i.freelas > 0 && <> + {i.freelasTxt || `${i.freelas} freela(s)`}</>}
                       {i.veiculo && <> · 🚚 {i.veiculo}</>}
                     </div>
@@ -10471,7 +12731,7 @@ function AgendaLogistica({ session, setErro, lista, nomesEquipe, onAbrirOS }) {
                 </div>
                 {!compacto && i.tarefa && (
                   <div style={{ display: "flex", gap: 4 }}>
-                    <button onClick={() => setNova({ ...i.tarefa, hora: i.tarefa.hora ? i.tarefa.hora.slice(0, 5) : "", os_id: i.tarefa.os_id || "", veiculo: i.tarefa.veiculo || "", obs: i.tarefa.obs || "" })} style={btnGhostSmall}>Editar</button>
+                    <button onClick={() => setNova({ ...i.tarefa, hora: i.tarefa.hora ? i.tarefa.hora.slice(0, 5) : "", os_id: i.tarefa.os_id || "", veiculo: i.tarefa.veiculo || "", obs: i.tarefa.obs || "", campanha: i.tarefa.campanha || "" })} style={btnGhostSmall}>Editar</button>
                     <button onClick={() => excluir(i.tarefa)} style={btnDangerSmall}><Trash2 size={12} /></button>
                   </div>
                 )}
@@ -10606,7 +12866,7 @@ function AgendaLogistica({ session, setErro, lista, nomesEquipe, onAbrirOS }) {
       const blocoAnot = anots.length ? `<table class="tanot"><thead><tr><th colspan="6" class="tit">ANOTAÇÕES DO DIA (${anots.length})</th></tr><tr><th class="c">OK</th><th style="width:80px">Horário</th><th style="width:120px">Tipo</th><th style="width:22%">Funcionário / fornecedor</th><th>Anotação</th><th style="width:90px">Anotado por</th></tr></thead><tbody>${anots.map((a) => { const tp = tipoAnotacao(a.tipo); return `<tr><td class="c"><span class="cx">${a.concluida ? "✔" : ""}</span></td><td class="h1">${e(faixaHora(a) || "—")}</td><td><b style="color:${tp.cor}">${e(tp.curto || tp.label)}</b></td><td><b>${e(a.pessoa || "")}</b>${a.tipo === "fornecedor" && a.servico ? `<div class="s">${e(a.servico)}</div>` : ""}</td><td>${a.texto && a.texto !== tp.label && a.texto !== a.servico ? e(a.texto) : ""}</td><td class="s">${e(a.criado_por_nome || "")}</td></tr>`; }).join("")}</tbody></table>` : "";
       const linhas = itens.length ? itens.map((i) => {
         const tp = tipoTarefa(i.tipo);
-        const os = i.os ? `${numOS(i.os.numero)}${i.os.orcamentos?.numero_or ? `<div class="s">PR ${e(i.os.orcamentos.numero_or)}</div>` : ""}` : "";
+        const os = i.os ? `${numOS(i.os.numero)}${i.os.orcamentos?.numero_or ? `<div class="s">${e(fmtPR(i.os.orcamentos.numero_or))}</div>` : ""}` : "";
         const eq = (i.equipe || []).map((n) => folga.includes(n) ? `<b style="color:#B00">${e(n)} (folga!)</b>` : e(n)).join(" / ");
         return `<tr><td class="c"><span class="cx">${i.feito ? "✔" : ""}</span></td><td class="h1">${e(i.hora || "—")}</td><td><span class="tp" style="border-color:${tp.cor};color:${tp.cor}">${e(tp.label)}</span></td><td><b>${e(i.descricao)}</b>${i.tarefa?.obs ? `<div class="s">${e(i.tarefa.obs)}</div>` : ""}</td><td>${os}</td><td>${eq}${i.freelas > 0 ? ` + ${e(i.freelasTxt || i.freelas + " freela(s)")}` : ""}</td><td>${e(i.veiculo || "")}</td></tr>`;
       }).join("") : `<tr><td colspan="7" class="vazio">Nenhum compromisso de OS ou tarefa.</td></tr>`;
@@ -10675,6 +12935,7 @@ function AgendaLogistica({ session, setErro, lista, nomesEquipe, onAbrirOS }) {
             <Field label="Freelas"><input type="number" min={0} value={nova.freelas} onChange={(e) => setNova({ ...nova, freelas: e.target.value })} style={{ ...inputStyle, width: 90 }} /></Field>
             <Field label="Veículo"><input value={nova.veiculo} onChange={(e) => setNova({ ...nova, veiculo: e.target.value })} style={inputStyle} placeholder="Ex.: Strada, caminhão locado" /></Field>
             <Field label="Observação"><input value={nova.obs} onChange={(e) => setNova({ ...nova, obs: e.target.value })} style={inputStyle} /></Field>
+            <Field label="Campanha (opcional)"><input list="dl-campanhas" value={nova.campanha || ""} onChange={(e) => setNova({ ...nova, campanha: e.target.value })} style={inputStyle} placeholder="Ex.: Verão 2027" /><datalist id="dl-campanhas"><option value="Verão 2027" /></datalist></Field>
           </div>
           <div style={{ display: "flex", gap: 8, marginTop: 12 }}>
             <button onClick={salvarTarefa} disabled={salvando} style={btnPrimary}><Save size={14} /> {salvando ? "Salvando..." : "Salvar"}</button>
@@ -10699,6 +12960,404 @@ function AgendaLogistica({ session, setErro, lista, nomesEquipe, onAbrirOS }) {
 }
 
 
+// =========================================================
+// Financeiro › Vendido a faturar: orçamentos aprovados/autorizados ainda sem faturamento (ou com saldo)
+// =========================================================
+// Conferência Faturamento × Contas a Receber — o que falta vincular, dar baixa ou conferir
+function ConferenciaReceberView({ session, setErro }) {
+  const [fats, setFats] = useState([]);
+  const [lancs, setLancs] = useState([]);
+  const [confs, setConfs] = useState([]);
+  const [carregando, setCarregando] = useState(true);
+  const [ocupado, setOcupado] = useState("");
+  const [obsAberta, setObsAberta] = useState(null); // id do faturamento com campo de observação aberto
+  const [obsTxt, setObsTxt] = useState("");
+  const [verConferidos, setVerConferidos] = useState(false);
+  const [verHistorico, setVerHistorico] = useState(false);
+  const [busca, setBusca] = useState("");
+  const hoje = hojeISO();
+
+  function carregar() {
+    setCarregando(true);
+    Promise.all([
+      sbRequest("faturamento?select=id,valor,data_faturamento,previsao_recebimento,data_recebimento,nota_fiscal,orcamento_id,clientes:pessoas(nome),orcamentos(numero_or,evento,empresa)&orcamento_id=not.is.null&order=data_faturamento.desc&limit=5000", session),
+      sbRequest("lancamentos_fin?select=id,numero_conta,valor,valor_pago,vencimento,pagamento,situacao,nota_fiscal,fornecedor_cliente,historico,faturamento_id,orcamento_id,origem&tipo=eq.receber&limit=10000", session),
+      sbRequest("conferencia_fin?select=*", session),
+    ])
+      .then(([f, l, c]) => { setFats(f || []); setLancs(l || []); setConfs(c || []); })
+      .catch((e) => setErro(msgSupabase(e)))
+      .finally(() => setCarregando(false));
+  }
+  useEffect(() => { carregar(); }, []); // eslint-disable-line
+
+  async function acao(chave, fn) {
+    setOcupado(chave);
+    try { await fn(); carregar(); } catch (e) { setErro(msgSupabase(e)); } finally { setOcupado(""); }
+  }
+  const vincular = (fid, lid) => acao("v" + fid + lid, () => sbRequest(`lancamentos_fin?id=eq.${lid}`, session, { method: "PATCH", body: { faturamento_id: fid } }));
+  const criarReceber = (fid) => acao("c" + fid, () => sbRequest("rpc/criar_receber_do_faturamento", session, { method: "POST", body: { fid } }));
+  const baixarNoReceber = (f, l) => acao("b" + f.id, () => sbRequest(`lancamentos_fin?id=eq.${l.id}`, session, { method: "PATCH", body: { situacao: "quitada", pagamento: f.data_recebimento, valor_pago: l.valor_pago || l.valor } }));
+  const baixarNoFaturamento = (f, l) => acao("b" + f.id, () => sbRequest(`faturamento?id=eq.${f.id}`, session, { method: "PATCH", body: { data_recebimento: l.pagamento } }));
+  const marcarConferido = (fid) => acao("k" + fid, async () => {
+    await sbRequest("conferencia_fin", session, { method: "POST", body: { faturamento_id: fid, obs: obsTxt.trim() || null, usuario: session?.user?.email || null } });
+    setObsAberta(null); setObsTxt("");
+  });
+  const desfazerConferido = (fid) => acao("d" + fid, () => sbRequest(`conferencia_fin?faturamento_id=eq.${fid}`, session, { method: "DELETE" }));
+  const [excluirFat, setExcluirFat] = useState(null);
+  const excluirFaturamento = (fid) => acao("x" + fid, async () => { await sbRequest(`faturamento?id=eq.${fid}`, session, { method: "DELETE" }); setExcluirFat(null); });
+
+  // ---- cruzamento
+  const nums = (t) => new Set((String(t || "").match(/\d+/g) || []).map((d) => d.replace(/^0+/, "")).filter((d) => d && d.length <= 4 && !/^2[5-7]$/.test(d)));
+  const confPor = Object.fromEntries(confs.map((c) => [c.faturamento_id, c]));
+  const lancPorFat = {};
+  lancs.forEach((l) => { if (l.faturamento_id) (lancPorFat[l.faturamento_id] = lancPorFat[l.faturamento_id] || []).push(l); });
+  const livres = lancs.filter((l) => !l.faturamento_id);
+  const fatPorId = Object.fromEntries(fats.map((f) => [f.id, f]));
+  const dias = (a, b) => Math.abs((new Date(a) - new Date(b)) / 86400000);
+  function candidatos(f) {
+    const nf = nums(f.nota_fiscal);
+    const ref = f.data_recebimento || f.previsao_recebimento || f.data_faturamento;
+    return livres.map((l) => {
+      let pts = 0;
+      if (l.orcamento_id && l.orcamento_id === f.orcamento_id) pts += 3;
+      if (nf.size && [...nums(l.nota_fiscal)].some((n) => nf.has(n))) pts += 2;
+      if (Math.abs((Number(l.valor) || 0) - (Number(f.valor) || 0)) < 0.01) pts += 2;
+      if (ref && dias(l.pagamento || l.vencimento, ref) <= 45) pts += 1;
+      return { l, pts };
+    }).filter((x) => x.pts >= 3).sort((a, b) => b.pts - a.pts).slice(0, 3).map((x) => x.l);
+  }
+  const t = busca.trim().toLowerCase();
+  const casa = (f) => !t || `${f.orcamentos?.numero_or || ""} ${f.orcamentos?.evento || ""} ${f.clientes?.nome || ""} ${f.nota_fiscal || ""}`.toLowerCase().includes(t);
+  const fs = fats.filter((f) => (Number(f.valor) || 0) > 0 && casa(f));
+
+  const semLancAberto = fs.filter((f) => !lancPorFat[f.id] && !f.data_recebimento && !confPor[f.id]);
+  const semLancRecebido = fs.filter((f) => !lancPorFat[f.id] && f.data_recebimento && !confPor[f.id]);
+  const divBaixa = [];
+  const divValor = [];
+  fs.forEach((f) => (lancPorFat[f.id] || []).forEach((l) => {
+    const recF = !!f.data_recebimento, recL = l.situacao === "quitada";
+    if (recF !== recL) divBaixa.push({ f, l, lado: recF ? "receber" : "faturamento" });
+    else if (Math.abs((Number(l.valor) || 0) - (Number(f.valor) || 0)) >= 0.01 && !confPor[f.id]) divValor.push({ f, l });
+  }));
+  const grupos = {};
+  fs.forEach((f) => { const k = `${String(f.orcamentos?.numero_or || "").replace(/\D/g, "").replace(/^0+/, "") || f.orcamento_id}|${r2(f.valor)}|${String(f.nota_fiscal || "").replace(/\s/g, "").toUpperCase()}`; (grupos[k] = grupos[k] || []).push(f); });
+  const duplicados = Object.values(grupos).filter((g) => g.length > 1 && g.some((f) => !confPor[f.id]));
+  const vencidosAbertos = fs.flatMap((f) => (lancPorFat[f.id] || []).filter((l) => l.situacao !== "quitada" && l.vencimento && l.vencimento < hoje).map((l) => ({ f, l })));
+  const conferidos = fs.filter((f) => confPor[f.id]);
+  const lancsCitados = new Set(confs.flatMap((c) => String(c.obs || "").match(/\b\d{5}\b/g) || []));
+  const receberSemFat = livres.filter((l) => (l.vencimento || "") >= "2025-12-01" && !lancsCitados.has(l.numero_conta)
+    && (!t || `${l.historico} ${l.fornecedor_cliente} ${l.nota_fiscal} ${l.numero_conta}`.toLowerCase().includes(t)));
+
+  const soma = (l) => l.reduce((a, x) => a + (Number((x.f || x).valor) || 0), 0);
+  const pill = (txt, cor, bg) => <span style={{ fontSize: 10, fontWeight: 700, color: cor, background: bg, borderRadius: 999, padding: "1px 7px", whiteSpace: "nowrap" }}>{txt}</span>;
+  const linhaFat = (f) => (
+    <>
+      <td style={{ ...tdS, whiteSpace: "nowrap" }}>{fmtDataBR(f.data_faturamento)}</td>
+      <td style={{ ...tdS, fontFamily: FONT_MONO, whiteSpace: "nowrap" }}>{fmtPR(f.orcamentos?.numero_or) || "—"}</td>
+      <td style={{ ...tdS, fontWeight: 600 }}>{f.orcamentos?.evento || "—"}{f.orcamentos?.empresa === "vs" && <> {pill("VS", "#5B4B8A", "#EEEAF7")}</>}<div style={{ fontSize: 11, color: MUTED, fontWeight: 400 }}>{f.clientes?.nome || "—"}{f.nota_fiscal ? ` · NF ${f.nota_fiscal}` : ""}</div></td>
+      <td style={{ ...tdS, textAlign: "right", whiteSpace: "nowrap", fontWeight: 700 }}>{brl(f.valor)}</td>
+    </>
+  );
+  const descLanc = (l) => `${l.numero_conta || "—"} · ${brl(l.valor)} · ${l.situacao === "quitada" ? "pago " + fmtDataBR(l.pagamento) : "venc. " + fmtDataBR(l.vencimento)}${l.nota_fiscal ? " · NF " + l.nota_fiscal : ""}`;
+  function blocoConferir(f) {
+    if (obsAberta !== f.id) return <button style={btnGhostSmall} onClick={() => { setObsAberta(f.id); setObsTxt(""); }}>✓ Conferido</button>;
+    return (
+      <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
+        <input autoFocus value={obsTxt} onChange={(e) => setObsTxt(e.target.value)} placeholder="Obs. (ex.: recebido junto com NF 30)" style={{ ...inputStyle, fontSize: 12, padding: "6px 8px", minWidth: 220 }} />
+        <button style={{ ...btnGhostSmall, background: OK, color: "#fff", border: "none" }} disabled={ocupado === "k" + f.id} onClick={() => marcarConferido(f.id)}>Salvar</button>
+        <button style={btnGhostSmall} onClick={() => setObsAberta(null)}>Cancelar</button>
+      </div>
+    );
+  }
+  function blocoCandidatos(f) {
+    const cs = candidatos(f);
+    if (!cs.length) return <div style={{ fontSize: 11, color: MUTED, marginBottom: 6 }}>Nenhum lançamento parecido no Contas a Receber.</div>;
+    return cs.map((l) => (
+      <div key={l.id} style={{ display: "flex", gap: 6, alignItems: "center", marginBottom: 5, fontSize: 12 }}>
+        <span style={{ color: MUTED }}>{descLanc(l)}</span>
+        <button style={{ ...btnGhostSmall, padding: "4px 9px" }} disabled={!!ocupado} onClick={() => vincular(f.id, l.id)}>{ocupado === "v" + f.id + l.id ? "..." : "Vincular"}</button>
+      </div>
+    ));
+  }
+  function secao(titulo, nota, qtd, total, cor, conteudo) {
+    return (
+      <Card style={{ padding: 0, overflowX: "auto", marginBottom: 16, borderLeft: `4px solid ${qtd ? cor : OK}` }}>
+        <div style={{ padding: "12px 14px", display: "flex", justifyContent: "space-between", alignItems: "baseline", gap: 10, flexWrap: "wrap" }}>
+          <div><b style={{ fontSize: 15, color: NAVY }}>{titulo}</b><div style={{ fontSize: 12, color: MUTED, marginTop: 2 }}>{nota}</div></div>
+          <b style={{ fontSize: 15, color: qtd ? cor : OK }}>{qtd ? `${qtd}${total != null ? " · " + brl(total) : ""}` : "✓ Tudo certo"}</b>
+        </div>
+        {qtd > 0 && conteudo}
+      </Card>
+    );
+  }
+  const cab = (extra) => <thead><tr style={{ background: BG }}><th style={thS}>Faturado</th><th style={thS}>PR</th><th style={thS}>Evento / cliente</th><th style={{ ...thS, textAlign: "right" }}>Valor</th>{extra}</tr></thead>;
+  const tabela = { width: "100%", borderCollapse: "collapse", minWidth: 900 };
+
+  if (carregando) return <div style={{ color: MUTED, fontSize: 13 }}>Carregando conferência...</div>;
+  const pendencias = semLancAberto.length + divBaixa.length + divValor.length + duplicados.length;
+  return (
+    <div>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, flexWrap: "wrap", marginBottom: 14 }}>
+        <div style={{ fontSize: 13, color: MUTED, maxWidth: 720 }}>
+          Cruza o <b>Faturamento</b> com o <b>Contas a Receber</b>. Faturamento novo já entra sozinho no Contas a Receber, e a baixa feita em um lado aparece no outro.
+          Aqui ficam só os casos que precisam de atenção.
+        </div>
+        <div style={{ display: "flex", gap: 8 }}>
+          <input value={busca} onChange={(e) => setBusca(e.target.value)} placeholder="Buscar PR, evento, cliente, NF" style={{ ...inputStyle, fontSize: 13, minWidth: 240 }} />
+          <button style={btnGhostSmall} onClick={carregar}>Atualizar</button>
+        </div>
+      </div>
+      <div style={{ fontSize: 14, fontWeight: 700, color: pendencias ? DANGER : OK, marginBottom: 12 }}>{pendencias ? `${pendencias} pendência(s) para conferir` : "Nenhuma pendência 🎉"}</div>
+
+      {secao("Divergência de baixa", "Recebido em um lado e em aberto no outro.", divBaixa.length, soma(divBaixa), DANGER,
+        <table style={tabela}>{cab(<><th style={thS}>Faturamento</th><th style={thS}>Contas a Receber</th><th style={thS}></th></>)}<tbody>
+          {divBaixa.map(({ f, l, lado }) => (
+            <tr key={f.id + l.id} style={{ borderTop: `1px solid ${BORDER}` }}>{linhaFat(f)}
+              <td style={tdS}>{f.data_recebimento ? pill("Recebido " + fmtDataBR(f.data_recebimento), OK, "#E8F4EE") : pill("Em aberto", DANGER, "#F8E9EC")}</td>
+              <td style={tdS}>{l.situacao === "quitada" ? pill("Quitado " + fmtDataBR(l.pagamento), OK, "#E8F4EE") : pill("Em aberto", DANGER, "#F8E9EC")}<div style={{ fontSize: 11, color: MUTED }}>{l.numero_conta}</div></td>
+              <td style={tdS}>
+                {lado === "receber"
+                  ? <button style={btnGhostSmall} disabled={!!ocupado} onClick={() => baixarNoReceber(f, l)}>Dar baixa no Contas a Receber</button>
+                  : <button style={btnGhostSmall} disabled={!!ocupado} onClick={() => baixarNoFaturamento(f, l)}>Dar baixa no Faturamento</button>}
+              </td>
+            </tr>
+          ))}
+        </tbody></table>)}
+
+      {secao("Faturado em aberto sem lançamento no Contas a Receber", "Não vai aparecer na previsão de recebimento. Crie o lançamento ou vincule a um existente.", semLancAberto.length, soma(semLancAberto), DANGER,
+        <table style={tabela}>{cab(<><th style={thS}>Previsão</th><th style={thS}>O que fazer</th></>)}<tbody>
+          {semLancAberto.map((f) => (
+            <tr key={f.id} style={{ borderTop: `1px solid ${BORDER}` }}>{linhaFat(f)}
+              <td style={{ ...tdS, whiteSpace: "nowrap" }}>{fmtDataBR(f.previsao_recebimento)}</td>
+              <td style={tdS}>
+                {blocoCandidatos(f)}
+                <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                  <button style={{ ...btnGhostSmall, background: NAVY, color: "#fff", border: "none" }} disabled={!!ocupado} onClick={() => criarReceber(f.id)}>{ocupado === "c" + f.id ? "Criando..." : "+ Criar no Contas a Receber"}</button>
+                  {blocoConferir(f)}
+                </div>
+              </td>
+            </tr>
+          ))}
+        </tbody></table>)}
+
+      {secao("Possíveis faturamentos duplicados", "Mesmo PR, mesmo valor e mesma NF lançados mais de uma vez.", duplicados.length, null, DANGER,
+        <table style={tabela}>{cab(<th style={thS}>O que fazer</th>)}<tbody>
+          {duplicados.flatMap((g) => g.map((f, i) => (
+            <tr key={f.id} style={{ borderTop: `1px solid ${i ? BG : BORDER}` }}>{linhaFat(f)}
+              <td style={tdS}>{confPor[f.id] ? pill("conferido", OK, "#E8F4EE") : <>{i === 0 && <div style={{ fontSize: 11, color: MUTED, marginBottom: 4 }}>Se estiver duplicado, exclua um deles. Se estiver correto, marque como conferido.</div>}
+                <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                  {blocoConferir(f)}
+                  {excluirFat === f.id
+                    ? <span style={{ fontSize: 12 }}>Excluir este? <button onClick={() => excluirFaturamento(f.id)} disabled={!!ocupado} style={btnDangerSmall}>Sim</button> <button onClick={() => setExcluirFat(null)} style={btnGhostSmall}>Não</button></span>
+                    : <button onClick={() => setExcluirFat(f.id)} style={btnDangerSmall}><Trash2 size={12} /> Excluir</button>}
+                </div></>}</td>
+            </tr>
+          )))}
+        </tbody></table>)}
+
+      {secao("Valor diferente entre Faturamento e Contas a Receber", "Pode ser retenção de imposto, desconto ou erro de digitação.", divValor.length, null, GOLD,
+        <table style={tabela}>{cab(<><th style={{ ...thS, textAlign: "right" }}>No Receber</th><th style={{ ...thS, textAlign: "right" }}>Diferença</th><th style={thS}></th></>)}<tbody>
+          {divValor.map(({ f, l }) => (
+            <tr key={f.id + l.id} style={{ borderTop: `1px solid ${BORDER}` }}>{linhaFat(f)}
+              <td style={{ ...tdS, textAlign: "right", whiteSpace: "nowrap" }}>{brl(l.valor)}<div style={{ fontSize: 11, color: MUTED }}>{l.numero_conta}</div></td>
+              <td style={{ ...tdS, textAlign: "right", whiteSpace: "nowrap", color: DANGER, fontWeight: 700 }}>{brl(r2(l.valor - f.valor))}</td>
+              <td style={tdS}>{blocoConferir(f)}</td>
+            </tr>
+          ))}
+        </tbody></table>)}
+
+      {secao("Contas a receber vencidas (de faturamento)", "Já passou do vencimento e não teve baixa. Cobrar o cliente ou dar baixa se já entrou.", vencidosAbertos.length, soma(vencidosAbertos.map((x) => x.l)), GOLD,
+        <table style={tabela}>{cab(<><th style={thS}>Vencimento</th><th style={thS}>Lançamento</th></>)}<tbody>
+          {vencidosAbertos.map(({ f, l }) => (
+            <tr key={l.id} style={{ borderTop: `1px solid ${BORDER}` }}>{linhaFat(f)}
+              <td style={{ ...tdS, whiteSpace: "nowrap", color: DANGER, fontWeight: 700 }}>{fmtDataBR(l.vencimento)}<div style={{ fontSize: 11, fontWeight: 400 }}>há {Math.round(dias(hoje, l.vencimento))} dias</div></td>
+              <td style={{ ...tdS, fontFamily: FONT_MONO }}>{l.numero_conta}</td>
+            </tr>
+          ))}
+        </tbody></table>)}
+
+      <Card style={{ padding: 0, overflowX: "auto", marginBottom: 16 }}>
+        <div onClick={() => setVerHistorico(!verHistorico)} style={{ padding: "12px 14px", display: "flex", justifyContent: "space-between", alignItems: "baseline", gap: 10, cursor: "pointer" }}>
+          <div><b style={{ fontSize: 15, color: NAVY }}>{verHistorico ? "▾" : "▸"} Recebido no Faturamento, sem lançamento no Contas a Receber</b>
+            <div style={{ fontSize: 12, color: MUTED, marginTop: 2 }}>Em geral é histórico do sistema antigo com recebimento agrupado (várias NFs num depósito). Vincule se achar o lançamento, ou marque como conferido.</div></div>
+          <b style={{ fontSize: 15 }}>{semLancRecebido.length} · {brl(soma(semLancRecebido))}</b>
+        </div>
+        {verHistorico && semLancRecebido.length > 0 && (
+          <table style={tabela}>{cab(<><th style={thS}>Recebido</th><th style={thS}>O que fazer</th></>)}<tbody>
+            {semLancRecebido.map((f) => (
+              <tr key={f.id} style={{ borderTop: `1px solid ${BORDER}` }}>{linhaFat(f)}
+                <td style={{ ...tdS, whiteSpace: "nowrap" }}>{fmtDataBR(f.data_recebimento)}</td>
+                <td style={tdS}>{blocoCandidatos(f)}{blocoConferir(f)}</td>
+              </tr>
+            ))}
+          </tbody></table>
+        )}
+      </Card>
+
+      <Card style={{ padding: 0, overflowX: "auto", marginBottom: 16 }}>
+        <div style={{ padding: "12px 14px", display: "flex", justifyContent: "space-between", alignItems: "baseline", gap: 10 }}>
+          <div><b style={{ fontSize: 15, color: NAVY }}>Contas a Receber sem faturamento (desde dez/2025)</b>
+            <div style={{ fontSize: 12, color: MUTED, marginTop: 2 }}>Só para conhecimento: receitas que não vieram de um faturamento (ou cujo faturamento não foi lançado).</div></div>
+          <b style={{ fontSize: 15 }}>{receberSemFat.length} · {brl(soma(receberSemFat))}</b>
+        </div>
+        <table style={tabela}><thead><tr style={{ background: BG }}><th style={thS}>Nº</th><th style={thS}>Vencimento</th><th style={thS}>Cliente / histórico</th><th style={thS}>NF</th><th style={{ ...thS, textAlign: "right" }}>Valor</th><th style={thS}>Situação</th></tr></thead><tbody>
+          {receberSemFat.slice(0, 300).map((l) => (
+            <tr key={l.id} style={{ borderTop: `1px solid ${BORDER}` }}>
+              <td style={{ ...tdS, fontFamily: FONT_MONO }}>{l.numero_conta}</td>
+              <td style={{ ...tdS, whiteSpace: "nowrap" }}>{fmtDataBR(l.vencimento)}</td>
+              <td style={tdS}><b>{l.fornecedor_cliente || "—"}</b><div style={{ fontSize: 11, color: MUTED }}>{l.historico}</div></td>
+              <td style={tdS}>{l.nota_fiscal || "—"}</td>
+              <td style={{ ...tdS, textAlign: "right", whiteSpace: "nowrap" }}>{brl(l.valor)}</td>
+              <td style={tdS}>{l.situacao === "quitada" ? pill("Quitado " + fmtDataBR(l.pagamento), OK, "#E8F4EE") : pill(l.situacao, DANGER, "#F8E9EC")}</td>
+            </tr>
+          ))}
+        </tbody></table>
+      </Card>
+
+      <Card style={{ padding: 0, overflowX: "auto" }}>
+        <div onClick={() => setVerConferidos(!verConferidos)} style={{ padding: "12px 14px", display: "flex", justifyContent: "space-between", cursor: "pointer" }}>
+          <b style={{ fontSize: 15, color: NAVY }}>{verConferidos ? "▾" : "▸"} Já conferidos</b><b style={{ fontSize: 15, color: OK }}>{conferidos.length}</b>
+        </div>
+        {verConferidos && (
+          <table style={tabela}>{cab(<><th style={thS}>Observação</th><th style={thS}></th></>)}<tbody>
+            {conferidos.map((f) => (
+              <tr key={f.id} style={{ borderTop: `1px solid ${BORDER}` }}>{linhaFat(f)}
+                <td style={tdS}>{confPor[f.id].obs || "—"}<div style={{ fontSize: 11, color: MUTED }}>{confPor[f.id].usuario || ""} · {fmtDataBR(confPor[f.id].em)}</div></td>
+                <td style={tdS}><button style={btnGhostSmall} disabled={!!ocupado} onClick={() => desfazerConferido(f.id)}>Desfazer</button></td>
+              </tr>
+            ))}
+          </tbody></table>
+        )}
+      </Card>
+    </div>
+  );
+}
+
+function VendidosAFaturarView({ session, setErro }) {
+  const [rows, setRows] = useState([]);
+  const [carregando, setCarregando] = useState(true);
+  const [empresa, setEmpresa] = useState("todas");
+  const [resp, setResp] = useState("todos");
+  const [busca, setBusca] = useState("");
+  const hoje = hojeISO();
+
+  useEffect(() => {
+    setCarregando(true);
+    sbRequest("orcamentos?select=id,numero_or,evento,empresa,status,data_evento,valor,responsavel,contrato,clientes:pessoas(nome),faturamento(valor)&status=in.(aprovado,autorizado_faturamento)&order=data_evento.asc.nullslast&limit=2000", session)
+      .then((r) => setRows(r || []))
+      .catch((e) => setErro(msgSupabase(e)))
+      .finally(() => setCarregando(false));
+  }, []); // eslint-disable-line
+
+  const base = rows
+    .filter((o) => !/^consolidado/i.test(String(o.evento || "").trim()))
+    .map((o) => {
+      const fat = (o.faturamento || []).reduce((a, f) => a + (Number(f.valor) || 0), 0);
+      const valor = Number(o.valor) || 0;
+      return { ...o, valor, fat, saldo: r2(valor - fat), cliente: o.clientes?.nome || "—" };
+    });
+  const responsaveis = [...new Set(base.map((o) => o.responsavel).filter(Boolean))].sort();
+  const t = busca.trim().toLowerCase();
+  const filtra = (o) => (empresa === "todas" || o.empresa === empresa) && (resp === "todos" || (o.responsavel || "") === (resp === "sem" ? "" : resp))
+    && (!t || `${o.evento} ${o.cliente} ${o.numero_or || ""}`.toLowerCase().includes(t));
+  const pendentes = base.filter((o) => o.valor > 0 && o.saldo > 0.009 && filtra(o));
+  const realizados = pendentes.filter((o) => !o.data_evento || o.data_evento <= hoje);
+  const futuros = pendentes.filter((o) => o.data_evento && o.data_evento > hoje);
+  const atencao = base.filter((o) => filtra(o) && (o.valor <= 0 || o.saldo <= 0.009));
+  const soma = (l) => l.reduce((a, o) => a + o.saldo, 0);
+  const diasDesde = (d) => (d ? Math.floor((new Date(hoje) - new Date(d)) / 86400000) : null);
+
+  function tabela(lista, titulo, nota) {
+    return (
+      <Card style={{ padding: 0, overflowX: "auto", marginBottom: 16 }}>
+        <div style={{ padding: "12px 14px", display: "flex", justifyContent: "space-between", alignItems: "baseline", gap: 10, flexWrap: "wrap" }}>
+          <div><b style={{ fontSize: 15, color: NAVY }}>{titulo}</b> <span style={{ fontSize: 12, color: MUTED }}>{nota}</span></div>
+          <b style={{ fontSize: 15 }}>{lista.length} · {brl(soma(lista))}</b>
+        </div>
+        <table style={{ width: "100%", borderCollapse: "collapse", minWidth: 860 }}>
+          <thead><tr style={{ background: BG }}>
+            <th style={thS}>Data</th><th style={thS}>PR</th><th style={thS}>Evento</th><th style={thS}>Cliente</th><th style={thS}>Resp.</th>
+            <th style={{ ...thS, textAlign: "right" }}>A faturar</th><th style={thS}>Situação</th>
+          </tr></thead>
+          <tbody>
+            {lista.length === 0 && <tr><td colSpan={7} style={{ ...tdS, color: MUTED }}>Nada aqui.</td></tr>}
+            {lista.map((o) => { const dd = diasDesde(o.data_evento); return (
+              <tr key={o.id} style={{ borderTop: `1px solid ${BORDER}` }}>
+                <td style={{ ...tdS, whiteSpace: "nowrap" }}>{o.data_evento ? fmtDataBR(o.data_evento) : "—"}{dd > 60 && <div style={{ fontSize: 11, color: DANGER }}>há {dd} dias</div>}</td>
+                <td style={{ ...tdS, fontFamily: FONT_MONO, whiteSpace: "nowrap" }}>{fmtPR(o.numero_or) || "—"}</td>
+                <td style={{ ...tdS, fontWeight: 600 }}>{o.evento}{o.contrato && <span style={{ marginLeft: 6, fontSize: 10, fontWeight: 700, color: NAVY, background: "#EEF2F8", borderRadius: 999, padding: "1px 7px" }}>contrato</span>}{o.empresa === "vs" && <span style={{ marginLeft: 6, fontSize: 10, fontWeight: 700, color: "#5B4B8A", background: "#EEEAF7", borderRadius: 999, padding: "1px 7px" }}>VS</span>}</td>
+                <td style={tdS}>{o.cliente}</td>
+                <td style={tdS}>{o.responsavel || "—"}</td>
+                <td style={{ ...tdS, textAlign: "right", whiteSpace: "nowrap", fontWeight: 700 }}>{brl(o.saldo)}{o.fat > 0 && <div style={{ fontSize: 11, color: MUTED, fontWeight: 400 }}>de {brl(o.valor)}</div>}</td>
+                <td style={tdS}>{o.status === "autorizado_faturamento" ? <span style={{ fontSize: 11, fontWeight: 700, color: OK, background: "#E8F4EE", borderRadius: 999, padding: "2px 8px", whiteSpace: "nowrap" }}>Autorizado p/ faturar</span> : "Aprovado"}</td>
+              </tr>
+            ); })}
+          </tbody>
+        </table>
+      </Card>
+    );
+  }
+
+  function imprimir() {
+    const e = (v) => String(v ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+    const tab = (lista, titulo) => `<h2>${e(titulo)} — ${lista.length} · ${e(brl(soma(lista)))}</h2><table><tr><th>Data</th><th>PR</th><th>Evento</th><th>Cliente</th><th>Resp.</th><th class="r">A faturar</th><th>Situação</th></tr>${lista.map((o) => `<tr><td>${o.data_evento ? e(fmtDataBR(o.data_evento)) : "—"}</td><td>${e(fmtPR(o.numero_or) || "—")}</td><td>${e(o.evento)}</td><td>${e(o.cliente)}</td><td>${e(o.responsavel || "—")}</td><td class="r">${e(brl(o.saldo))}</td><td>${o.status === "autorizado_faturamento" ? "Autorizado p/ faturar" : "Aprovado"}</td></tr>`).join("")}</table>`;
+    const html = `<!doctype html><html lang="pt-BR"><head><meta charset="utf-8"><title>Vendido a faturar</title><style>
+      @page { size: A4 landscape; margin: 10mm; } body { font-family: Arial, sans-serif; font-size: 12px; color: #111; }
+      h1 { font-size: 18px; margin: 0 0 4px; } h2 { font-size: 14px; margin: 16px 0 6px; } .sub { color: #555; }
+      table { width: 100%; border-collapse: collapse; } th, td { border: 1px solid #999; padding: 4px 6px; text-align: left; } th { background: #EEE; } .r { text-align: right; white-space: nowrap; }
+      tr { page-break-inside: avoid; }
+    </style></head><body><h1>Orçamentos vendidos e não faturados</h1><div class="sub">Posição em ${e(fmtDataBR(hoje))} · total ${e(brl(soma(pendentes)))}</div>
+    ${tab(realizados, "Eventos já realizados — prontos para faturar")}${tab(futuros, "Eventos futuros já vendidos")}
+    <script>window.onload=function(){setTimeout(function(){window.print();},300);};<\/script></body></html>`;
+    const w = window.open("", "_blank");
+    if (!w) { setErro("O navegador bloqueou a janela de impressão."); return; }
+    w.document.open(); w.document.write(html); w.document.close();
+  }
+
+  return (
+    <div>
+      <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap", marginBottom: 14 }}>
+        <input value={busca} onChange={(e) => setBusca(e.target.value)} placeholder="Buscar evento, cliente, PR" style={{ ...inputStyle, width: 240 }} />
+        <select value={empresa} onChange={(e) => setEmpresa(e.target.value)} style={{ ...selStyle, width: "auto" }}>
+          <option value="todas">Prosign + VS</option><option value="prosign">Prosign</option><option value="vs">VS</option>
+        </select>
+        <select value={resp} onChange={(e) => setResp(e.target.value)} style={{ ...selStyle, width: "auto" }}>
+          <option value="todos">Todos os responsáveis</option>
+          {responsaveis.map((r) => <option key={r} value={r}>{r}</option>)}
+          <option value="sem">Sem responsável</option>
+        </select>
+        <button onClick={imprimir} disabled={carregando} style={btnGhostSmall}>🖨 Imprimir</button>
+      </div>
+      {carregando ? <div style={{ color: MUTED }}>Carregando...</div> : (
+        <>
+          <div style={{ display: "flex", gap: 12, flexWrap: "wrap", marginBottom: 16 }}>
+            {[["Total vendido a faturar", pendentes], ["Já realizados (faturar agora)", realizados], ["Eventos futuros", futuros]].map(([rot, l], i) => (
+              <Card key={rot} style={{ flex: "1 1 200px", padding: "12px 16px", borderLeft: `4px solid ${i === 1 ? DANGER : i === 2 ? NAVY : GOLD}` }}>
+                <div style={{ fontSize: 12, color: MUTED }}>{rot}</div>
+                <div style={{ fontSize: 22, fontWeight: 700 }}>{brl(soma(l))}</div>
+                <div style={{ fontSize: 12, color: MUTED }}>{l.length} orçamento(s)</div>
+              </Card>
+            ))}
+          </div>
+          {tabela(realizados, "Eventos já realizados — prontos para faturar", "data do evento já passou")}
+          {tabela(futuros, "Eventos futuros já vendidos", "faturam depois do evento ou como combinado")}
+          {atencao.length > 0 && (
+            <Card style={{ background: "#FFF8E6", border: `1px solid ${GOLD}` }}>
+              <b style={{ fontSize: 13 }}>Cadastros para conferir</b>
+              {atencao.map((o) => (
+                <div key={o.id} style={{ fontSize: 13, marginTop: 6 }}>
+                  {fmtPR(o.numero_or) || "sem PR"} · {o.evento} ({o.cliente}) — {o.valor <= 0 ? "aprovado com valor zero" : `já faturado (${brl(o.fat)}), mas o status ainda está "${o.status === "aprovado" ? "Aprovado" : "Autorizado"}"`}
+                </div>
+              ))}
+            </Card>
+          )}
+          <div style={{ fontSize: 11, color: MUTED, marginTop: 10 }}>Considera orçamentos "Aprovado" e "Autorizado p/ faturar". Se o orçamento tem faturamento parcial, mostra só o saldo. Os lançamentos "Consolidado 2025" (histórico importado) ficam de fora.</div>
+        </>
+      )}
+    </div>
+  );
+}
+
 function FinanceiroView({ session, setErro }) {
   const [subtab, setSubtab] = useState("inicio");
   const [centros, setCentros] = useState([]);
@@ -10718,6 +13377,8 @@ function FinanceiroView({ session, setErro }) {
   const SUBABAS = [
     { id: "inicio", label: "Início (alertas)" },
     { id: "faturamento", label: "Faturamento" },
+    { id: "afaturar", label: "Vendido a faturar" },
+    { id: "conferencia", label: "Conferência a receber" },
     { id: "ordens", label: "Ordens de pagamento" },
     { id: "lancamentos", label: "Lançamentos" },
     { id: "caixa", label: "Fluxo de caixa" },
@@ -10737,9 +13398,11 @@ function FinanceiroView({ session, setErro }) {
         ))}
       </div>
       {subtab === "faturamento" && <FaturamentoFinanceiroView session={session} setErro={setErro} />}
+      {subtab === "afaturar" && <VendidosAFaturarView session={session} setErro={setErro} />}
+      {subtab === "conferencia" && <ConferenciaReceberView session={session} setErro={setErro} />}
       {subtab === "inicio" && <FinanceiroInicioView session={session} setErro={setErro} irPara={setSubtab} />}
       {subtab === "ordens" && <OrdensPagamentoFinanceiroView session={session} setErro={setErro} />}
-      {!["faturamento", "ordens", "inicio"].includes(subtab) && carregandoCentros && <div style={{ color: MUTED, fontSize: 13 }}>Carregando...</div>}
+      {!["faturamento", "ordens", "inicio", "afaturar", "conferencia"].includes(subtab) && carregandoCentros && <div style={{ color: MUTED, fontSize: 13 }}>Carregando...</div>}
       {subtab === "lancamentos" && !carregandoCentros && <LancamentosFinView session={session} setErro={setErro} centros={centros} />}
       {subtab === "caixa" && <CaixaFinView session={session} setErro={setErro} />}
       {subtab === "relatorios" && !carregandoCentros && <RelatoriosFinView session={session} setErro={setErro} centros={centros} />}
@@ -11000,6 +13663,7 @@ function PessoasCadView({ session, setErro }) {
     try {
       if (editando?.id) await sbRequest(`pessoas?id=eq.${editando.id}`, session, { method: "PATCH", body: payload });
       else await sbRequest("pessoas", session, { method: "POST", body: payload });
+      avisarPessoasMudaram();
       setEditando(null); setVersao((v) => v + 1);
     } catch (e) { setErro(msgSupabase(e)); }
     finally { setSalvando(false); }
@@ -11660,9 +14324,9 @@ function ImportarCadastrosView({ session, setErro }) {
   );
 }
 
-function CadastrosView({ session, setErro }) {
+function CadastrosView({ session, setErro, isAdmin }) {
   const [subtab, setSubtab] = useState("pessoas");
-  const SUBABAS = [{ id: "pessoas", label: "Clientes / Fornecedores" }, { id: "itens", label: "Itens" }, { id: "centros", label: "Centros de resultado" }, { id: "observacoes", label: "Observações" }, { id: "importar", label: "Importar planilhas" }];
+  const SUBABAS = [{ id: "pessoas", label: "Clientes / Fornecedores" }, { id: "itens", label: "Itens" }, { id: "centros", label: "Centros de resultado" }, { id: "observacoes", label: "Observações" }, { id: "importar", label: "Importar planilhas" }, ...(isAdmin ? [{ id: "config", label: "⚙️ Configurações" }] : [])];
   return (
     <div>
       <h2 style={{ margin: "0 0 18px", fontSize: 18, fontWeight: 700 }}>Cadastros</h2>
@@ -11679,6 +14343,278 @@ function CadastrosView({ session, setErro }) {
       {subtab === "centros" && <CentrosResultadoCadView session={session} setErro={setErro} />}
       {subtab === "observacoes" && <ObservacoesCadView session={session} setErro={setErro} />}
       {subtab === "importar" && <ImportarCadastrosView session={session} setErro={setErro} />}
+      {subtab === "config" && isAdmin && <ConfigMargensView session={session} setErro={setErro} />}
+    </div>
+  );
+}
+
+// =========================================================
+// Configurações do sistema (somente administradores) · margens e alertas
+// =========================================================
+function ConfigMargensView({ session, setErro }) {
+  const cfg = useCfgMargem(session);
+  const toTxt = (f) => String(Math.round(f * 1000) / 10).replace(".", ",");
+  const [f, setF] = useState(null);
+  const [salvando, setSalvando] = useState(false);
+  const [ok, setOk] = useState("");
+  const [simplesEx, setSimplesEx] = useState("12");
+  useEffect(() => { carregarCfgMargem(session, true).then((c) => setF({ min: toTxt(c.min), ideal: toTxt(c.ideal), teto: toTxt(c.teto), diverg: toTxt(c.diverg) })); }, []); // eslint-disable-line
+  if (!f) return <div style={{ color: MUTED, fontSize: 13 }}>Carregando...</div>;
+  const v = { min: numBR(f.min) / 100, ideal: numBR(f.ideal) / 100, teto: numBR(f.teto) / 100, diverg: numBR(f.diverg) / 100 };
+  const imp = numBR(simplesEx) / 100;
+  const problema = !(v.min > 0 && v.min < 1) ? "A margem mínima precisa ficar entre 0 e 100%."
+    : v.ideal < v.min ? "A margem ideal não pode ser menor que a mínima."
+    : v.teto <= v.ideal ? "O teto de alerta precisa ser maior que a margem ideal."
+    : v.teto + imp >= 1 ? "O teto + impostos chegou a 100% — diminua o teto." : "";
+  async function salvar() {
+    if (problema) return;
+    setSalvando(true); setOk("");
+    try {
+      const agora = new Date().toISOString();
+      await sbRequest("config_sistema?on_conflict=chave", session, {
+        method: "POST",
+        body: [["margem_minima", v.min], ["margem_ideal", v.ideal], ["margem_teto_alerta", v.teto], ["margem_divergencia_real", v.diverg]].map(([chave, valor]) => ({ chave, valor: String(valor), atualizado_em: agora })),
+        extraHeaders: { Prefer: "resolution=merge-duplicates,return=minimal" },
+      });
+      await carregarCfgMargem(session, true);
+      setOk("Configuração salva. Os alertas dos orçamentos e a análise de margens já usam os novos valores.");
+    } catch (e) { setErro(msgSupabase(e)); }
+    finally { setSalvando(false); }
+  }
+  const campo = (k, rotulo, ajuda) => (
+    <tr style={{ borderTop: `1px solid ${BORDER}` }}>
+      <td style={{ ...tdS, fontWeight: 600 }}>{rotulo}<div style={{ fontSize: 11, fontWeight: 400, color: MUTED }}>{ajuda}</div></td>
+      <td style={{ ...tdS, width: 110 }}><div style={{ display: "flex", alignItems: "center", gap: 4 }}><input style={{ ...inputStyle, width: 70, textAlign: "right" }} inputMode="decimal" value={f[k]} onChange={(e) => { setOk(""); setF({ ...f, [k]: e.target.value }); }} />%</div></td>
+      <td style={{ ...tdS, textAlign: "right", fontFamily: FONT_MONO, color: MUTED, width: 150 }}>{k === "diverg" ? "" : `markup ${fmtX(markupDaMargem(v[k], imp))}`}</td>
+    </tr>
+  );
+  return (
+    <div style={{ maxWidth: 760 }}>
+      <Card>
+        <div style={{ fontWeight: 700, color: NAVY, marginBottom: 4 }}>Margens e alertas dos orçamentos</div>
+        <p style={{ margin: "0 0 12px", fontSize: 13, color: MUTED }}>
+          Só administradores alteram. Vale para os alertas da composição, para a margem padrão de composições novas e para a análise de margens em Resultados.
+          O markup mínimo não é digitado: é sempre o equivalente à margem, calculado com os impostos (BV + Simples + comissão) de cada orçamento.
+        </p>
+        <table style={{ width: "100%", borderCollapse: "collapse" }}>
+          <tbody>
+            {campo("min", "Margem mínima", "abaixo disso: alerta vermelho (\"abaixo do mínimo\")")}
+            {campo("ideal", "Margem ideal", "padrão das composições novas; entre a mínima e a ideal: alerta amarelo")}
+            {campo("teto", "Teto de alerta (margem alta demais)", "acima disso a análise aponta como incoerência — normalmente falta custo na composição")}
+            {campo("diverg", "Diferença real × prevista", "a análise aponta quando a margem real (custos lançados) fica esses pontos abaixo da prevista")}
+          </tbody>
+        </table>
+        <div style={{ fontSize: 12, color: MUTED, marginTop: 10, display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+          Markups acima calculados com impostos de
+          <input style={{ ...inputStyle, width: 56, padding: "4px 6px", textAlign: "right", fontSize: 12 }} inputMode="decimal" value={simplesEx} onChange={(e) => setSimplesEx(e.target.value)} />% (só para conferência, não é salvo).
+        </div>
+        {problema && <div style={{ background: "#FDECEC", color: DANGER, padding: 10, borderRadius: 8, fontSize: 13, marginTop: 12 }}>{problema}</div>}
+        {ok && <div style={{ background: "#E8F3EC", color: OK, padding: 10, borderRadius: 8, fontSize: 13, marginTop: 12 }}>{ok}</div>}
+        <div style={{ marginTop: 14 }}><button onClick={salvar} disabled={salvando || !!problema} style={{ ...btnPrimary, opacity: salvando || problema ? 0.6 : 1 }}>{salvando ? "Salvando..." : "Salvar configuração"}</button></div>
+        <div style={{ fontSize: 11, color: MUTED, marginTop: 10 }}>Em uso agora: mínima {fmtPctM(cfg.min)} · ideal {fmtPctM(cfg.ideal)} · teto {fmtPctM(cfg.teto)} · diferença real {fmtPctM(cfg.diverg)}.</div>
+      </Card>
+    </div>
+  );
+}
+
+// =========================================================
+// Resultados · Análise de margens por orçamento
+// =========================================================
+const FAIXAS_MARGEM = [
+  { id: "abaixo", label: "Abaixo do mínimo", cor: DANGER, fundo: "#FDECEC" },
+  { id: "atencao", label: "Entre mínimo e ideal", cor: "#7A5200", fundo: "#FFF1B8" },
+  { id: "boa", label: "Boas (ideal ou mais)", cor: "#2E7D5B", fundo: "#E8F3EC" },
+  { id: "alta", label: "Acima do teto", cor: "#1D6FA5", fundo: "#E6F0F8" },
+  { id: "sem", label: "Sem custo para medir", cor: MUTED, fundo: "#F1F1F1" },
+];
+function faixaDaMargem(m, temCusto) {
+  if (!temCusto || m == null) return "sem";
+  if (m < CFG_MARGEM.min - 1e-9) return "abaixo";
+  if (m < CFG_MARGEM.ideal - 1e-9) return "atencao";
+  if (m > CFG_MARGEM.teto + 1e-9) return "alta";
+  return "boa";
+}
+async function buscarEmLotes(ids, montar, session, tam = 80) {
+  const out = [];
+  for (let i = 0; i < ids.length; i += tam) out.push(...((await sbRequest(montar(ids.slice(i, i + tam).join(",")), session)) || []));
+  return out;
+}
+
+function AnaliseMargensView({ session, setErro, centros, onAbrirEvento }) {
+  useCfgMargem(session);
+  const hoje = new Date();
+  const [modoPer, setModoPer] = useState("ano"); // ano | mes
+  const [ano, setAno] = useState(String(hoje.getFullYear()));
+  const [mes, setMes] = useState(MESES[hoje.getMonth()]);
+  const [empresa, setEmpresa] = useState("todas");
+  const [base, setBase] = useState("prevista"); // prevista (composição) | real (custos lançados)
+  const [faixa, setFaixa] = useState("todas");
+  const [dados, setDados] = useState(null);
+  const [carregando, setCarregando] = useState(false);
+  const [verInc, setVerInc] = useState(true);
+
+  useEffect(() => {
+    let vivo = true;
+    (async () => {
+      setCarregando(true);
+      try {
+        const ini = modoPer === "ano" ? `${ano}-01-01` : `${ano}-${mes}-01`;
+        const fim = modoPer === "ano" ? `${ano}-12-31` : `${ano}-${mes}-31`;
+        const orcs = (await sbRequest(`orcamentos?select=id,evento,numero_or,valor,status,mes_ref,empresa,tem_composicao,bv_pct,simples_pct,comissao_pct,margem_pct,margem_modo,markup_pct,ajuste,desconto_final,clientes:pessoas(nome)&status=in.(${STATUS_VENDA.join(",")})&mes_ref=gte.${ini}&mes_ref=lte.${fim}&order=mes_ref.asc&limit=3000`, session)) || [];
+        const ids = orcs.map((o) => o.id);
+        const [itens, lancs] = ids.length ? await Promise.all([
+          buscarEmLotes(ids.filter((id) => orcs.find((o) => o.id === id)?.tem_composicao), (l) => `orcamento_itens?select=orcamento_id,categoria,largura,altura,qtd,diaria,valor_custo,centro_resultado_id,descricao&orcamento_id=in.(${l})&limit=5000`, session),
+          buscarEmLotes(ids, (l) => `lancamentos_fin?select=orcamento_id,valor,centro_custo_id&tipo=eq.pagar&orcamento_id=in.(${l})&limit=5000`, session),
+        ]) : [[], []];
+        const cfgInt = await sbRequest("config_sistema?select=valor&chave=eq.integracao_fin_inicio", session).catch(() => []);
+        if (vivo) setDados({ orcs, itens, lancs, inicioInteg: String(cfgInt?.[0]?.valor || "9999").slice(0, 7) });
+      } catch (e) { setErro(msgSupabase(e)); }
+      finally { if (vivo) setCarregando(false); }
+    })();
+    return () => { vivo = false; };
+  }, [modoPer, ano, mes]); // eslint-disable-line
+
+  const porCentro = useMemo(() => Object.fromEntries((centros || []).map((c) => [c.id, c])), [centros]);
+
+  const linhas = useMemo(() => {
+    if (!dados) return [];
+    const itensPor = {}, custoRealPor = {};
+    dados.itens.forEach((r) => { (itensPor[r.orcamento_id] = itensPor[r.orcamento_id] || []).push(itemFromRow(r)); });
+    dados.lancs.forEach((l) => { if (porCentro[l.centro_custo_id]?.classificacao === "fixo") return; custoRealPor[l.orcamento_id] = (custoRealPor[l.orcamento_id] || 0) + Number(l.valor || 0); });
+    const mesAtual = `${hoje.getFullYear()}-${MESES[hoje.getMonth()]}`;
+    return dados.orcs
+      .filter((o) => empresa === "todas" || (o.empresa || "prosign") === empresa)
+      .map((o) => {
+        const venda = Number(o.valor || 0);
+        const imp = Number(o.bv_pct || 0) + Number(o.simples_pct || 0) + Number(o.comissao_pct || 0);
+        const its = itensPor[o.id] || [];
+        const comp = o.tem_composicao && its.length ? calcularComposicao(its, { bv: Number(o.bv_pct || 0), simples: Number(o.simples_pct || 0), comissao: Number(o.comissao_pct || 0), margem: o.margem_modo === "custo" && o.markup_pct != null && Number(o.markup_pct) > -1 ? Number(o.markup_pct) / (1 + Number(o.markup_pct)) : Number(o.margem_pct || 0) }, Number(o.ajuste || 0) - Number(o.desconto_final || 0)) : null;
+        const custoPrev = comp ? comp.total6 : null;
+        const custoReal = custoRealPor[o.id] || 0;
+        const medir = (custo) => (custo > 0 && venda > 0 ? { margem: 1 - imp - custo / venda, mult: venda / custo } : null);
+        const prev = custoPrev != null ? medir(custoPrev) : null;
+        const real = medir(custoReal);
+        const usado = base === "real" ? real : prev;
+        const custo = base === "real" ? custoReal : custoPrev;
+        // incoerências
+        const inc = [];
+        if (!o.tem_composicao || !its.length) inc.push({ t: "semcomp", msg: "Vendido sem composição de custos" });
+        else {
+          if (custoPrev <= 0) inc.push({ t: "semcusto", msg: "Composição sem nenhum custo" });
+          if (comp && Math.abs(comp.precoFinal - venda) > Math.max(1, venda * 0.01)) inc.push({ t: "valor", msg: `Valor do orçamento (${brl(venda)}) diferente do preço da composição (${brl(comp.precoFinal)})` });
+          const semCentro = its.filter((i) => i.categoria !== "servico_nao_gera_lucro" && i.categoria !== "lona_adesivo" && !i.centroId);
+          const vSem = semCentro.reduce((s, i) => s + custoDoItem(i), 0);
+          if (semCentro.length && vSem > 0) inc.push({ t: "centro", msg: `${semCentro.length} item(ns) sem centro de resultado (${brl(vSem)} de custo)` });
+          if (Number(o.simples_pct || 0) === 0) inc.push({ t: "imposto", msg: "Simples zerado na composição" });
+          if (prev && prev.margem < 0) inc.push({ t: "negativa", msg: "Margem prevista negativa" });
+          if (prev && prev.margem > CFG_MARGEM.teto) inc.push({ t: "alta", msg: `Margem prevista acima do teto (${fmtPctM(CFG_MARGEM.teto)}) — pode faltar custo` });
+          const mesO = String(o.mes_ref || "").slice(0, 7);
+          if (custoPrev > 0 && custoReal === 0 && o.status === "faturado" && mesO < mesAtual && mesO >= dados.inicioInteg) inc.push({ t: "semreal", msg: "Faturado sem nenhum custo lançado no Financeiro" });
+          if (prev && real && prev.margem - real.margem > CFG_MARGEM.diverg) inc.push({ t: "diverg", msg: `Margem real ${fmtPctM(real.margem)} bem abaixo da prevista ${fmtPctM(prev.margem)} (custo real ${brl(custoReal)} × previsto ${brl(custoPrev)})` });
+        }
+        return { o, venda, imp, custo, prev, real, usado, faixa: faixaDaMargem(usado?.margem, !!usado), inc };
+      });
+  }, [dados, base, empresa, porCentro]); // eslint-disable-line
+
+  const resumo = useMemo(() => {
+    const r = Object.fromEntries(FAIXAS_MARGEM.map((f) => [f.id, { n: 0, venda: 0 }]));
+    linhas.forEach((l) => { r[l.faixa].n++; r[l.faixa].venda += l.venda; });
+    const med = linhas.filter((l) => l.usado);
+    const vendaMed = med.reduce((s, l) => s + l.venda, 0);
+    const margemPond = vendaMed > 0 ? med.reduce((s, l) => s + l.usado.margem * l.venda, 0) / vendaMed : null;
+    const custoMed = med.reduce((s, l) => s + l.custo, 0);
+    return { r, margemPond, multMed: custoMed > 0 ? vendaMed / custoMed : null };
+  }, [linhas]);
+
+  const visiveis = linhas.filter((l) => faixa === "todas" || l.faixa === faixa).sort((a, b) => (a.usado?.margem ?? 9) - (b.usado?.margem ?? 9));
+  const comInc = linhas.filter((l) => l.inc.some((i) => i.t !== "semcomp"));
+  const nSemComp = linhas.filter((l) => l.inc.some((i) => i.t === "semcomp")).length;
+  const anos = []; for (let a = hoje.getFullYear() + 1; a >= 2024; a--) anos.push(String(a));
+  const pctTxt = (v) => (v == null ? "—" : `${(v * 100).toFixed(1).replace(".", ",")}%`);
+  const sel = { ...inputStyle, padding: "6px 8px", fontSize: 13 };
+
+  return (
+    <div>
+      <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center", marginBottom: 12 }}>
+        <select style={sel} value={modoPer} onChange={(e) => setModoPer(e.target.value)}><option value="ano">Ano</option><option value="mes">Mês</option></select>
+        {modoPer === "mes" && <select style={sel} value={mes} onChange={(e) => setMes(e.target.value)}>{MESES.map((m, i) => <option key={m} value={m}>{MESES_ABREV[i]}</option>)}</select>}
+        <select style={sel} value={ano} onChange={(e) => setAno(e.target.value)}>{anos.map((a) => <option key={a}>{a}</option>)}</select>
+        <select style={sel} value={empresa} onChange={(e) => setEmpresa(e.target.value)}><option value="todas">Prosign + VS</option><option value="prosign">Prosign</option><option value="vs">VS</option></select>
+        <div style={{ display: "flex", border: `1px solid ${BORDER}`, borderRadius: 8, overflow: "hidden" }}>
+          {[["prevista", "Prevista (composição)"], ["real", "Real (custos lançados)"]].map(([id, rot]) => (
+            <button key={id} onClick={() => setBase(id)} style={{ padding: "6px 12px", border: "none", background: base === id ? NAVY : "#fff", color: base === id ? "#fff" : TEXT, fontSize: 12, fontWeight: 600, cursor: "pointer" }}>{rot}</button>
+          ))}
+        </div>
+        <span style={{ fontSize: 11, color: MUTED }}>Mínimo {fmtPctM(CFG_MARGEM.min)} · ideal {fmtPctM(CFG_MARGEM.ideal)} · teto {fmtPctM(CFG_MARGEM.teto)} (Cadastros › Configurações)</span>
+      </div>
+
+      {carregando || !dados ? <div style={{ color: MUTED, fontSize: 13 }}>Carregando...</div> : (<>
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))", gap: 8, marginBottom: 12 }}>
+          <button onClick={() => setFaixa("todas")} style={{ textAlign: "left", padding: 10, borderRadius: 8, border: `2px solid ${faixa === "todas" ? NAVY : BORDER}`, background: "#fff", cursor: "pointer" }}>
+            <div style={{ fontSize: 11, color: MUTED, fontWeight: 600 }}>TODAS · margem média</div>
+            <div style={{ fontSize: 18, fontWeight: 700, color: NAVY }}>{pctTxt(resumo.margemPond)}</div>
+            <div style={{ fontSize: 11, color: MUTED }}>{linhas.length} vendas · markup {resumo.multMed ? fmtX(resumo.multMed) : "—"}</div>
+          </button>
+          {FAIXAS_MARGEM.map((fx) => (
+            <button key={fx.id} onClick={() => setFaixa(fx.id)} style={{ textAlign: "left", padding: 10, borderRadius: 8, border: `2px solid ${faixa === fx.id ? fx.cor : BORDER}`, background: fx.fundo, cursor: "pointer" }}>
+              <div style={{ fontSize: 11, color: fx.cor, fontWeight: 700 }}>{fx.label.toUpperCase()}</div>
+              <div style={{ fontSize: 18, fontWeight: 700, color: fx.cor }}>{resumo.r[fx.id].n}</div>
+              <div style={{ fontSize: 11, color: MUTED }}>{brl(resumo.r[fx.id].venda)}</div>
+            </button>
+          ))}
+        </div>
+
+        <Card style={{ padding: 0, overflowX: "auto", marginBottom: 14 }}>
+          <table style={{ width: "100%", borderCollapse: "collapse" }}>
+            <thead><tr style={{ background: "#F7F7F5" }}>
+              <th style={thS}>Mês</th><th style={thS}>Orçamento</th><th style={{ ...thS, textAlign: "right" }}>Venda</th>
+              <th style={{ ...thS, textAlign: "right" }}>Margem</th><th style={{ ...thS, textAlign: "right" }}>Markup ×</th><th style={{ ...thS, textAlign: "right" }}>Markup %</th><th style={thS}>Faixa</th>
+            </tr></thead>
+            <tbody>
+              {visiveis.length === 0 && <tr><td colSpan={7} style={{ ...tdS, color: MUTED, textAlign: "center" }}>Nenhum orçamento nesta faixa.</td></tr>}
+              {visiveis.map((l) => {
+                const fx = FAIXAS_MARGEM.find((x) => x.id === l.faixa);
+                return (
+                  <tr key={l.o.id} style={{ borderTop: `1px solid ${BORDER}` }}>
+                    <td style={{ ...tdS, whiteSpace: "nowrap", color: MUTED }}>{String(l.o.mes_ref || "").slice(5, 7)}/{String(l.o.mes_ref || "").slice(2, 4)}</td>
+                    <td style={tdS}>
+                      <span onClick={() => onAbrirEvento && onAbrirEvento(l.o.id)} style={{ cursor: "pointer", color: NAVY, fontWeight: 600 }}>{l.o.numero_or ? `${l.o.numero_or} · ` : ""}{l.o.evento}</span>
+                      <div style={{ fontSize: 11, color: MUTED }}>{l.o.clientes?.nome || ""}{(l.o.empresa || "prosign") === "vs" ? " · VS" : ""}{l.inc.some((i) => i.t !== "semcomp") ? " · ⚠️ incoerência" : ""}</div>
+                    </td>
+                    <td style={{ ...tdS, textAlign: "right", fontFamily: FONT_MONO }}>{brl(l.venda)}</td>
+                    <td style={{ ...tdS, textAlign: "right", fontFamily: FONT_MONO, fontWeight: 700, color: fx.cor }}>{pctTxt(l.usado?.margem)}</td>
+                    <td style={{ ...tdS, textAlign: "right", fontFamily: FONT_MONO }}>{l.usado ? fmtX(l.usado.mult) : "—"}</td>
+                    <td style={{ ...tdS, textAlign: "right", fontFamily: FONT_MONO }}>{l.usado ? pctTxt(l.usado.mult - 1) : "—"}</td>
+                    <td style={tdS}><span style={{ fontSize: 11, fontWeight: 700, color: fx.cor, background: fx.fundo, padding: "2px 8px", borderRadius: 10, whiteSpace: "nowrap" }}>{fx.label}</span></td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </Card>
+
+        <Card>
+          <div onClick={() => setVerInc(!verInc)} style={{ display: "flex", justifyContent: "space-between", cursor: "pointer" }}>
+            <div style={{ fontWeight: 700, color: NAVY }}>⚠️ Incoerências nos orçamentos ({comInc.length})</div>
+            <span style={{ color: MUTED, fontSize: 12 }}>{verInc ? "ocultar ▲" : "mostrar ▼"}</span>
+          </div>
+          {nSemComp > 0 && <div style={{ fontSize: 12, color: MUTED, marginTop: 6 }}>Além disso, {nSemComp} venda(s) do período não têm composição de custos — a margem prevista delas não pode ser medida (filtre "Sem custo para medir").</div>}
+          {verInc && (
+            <div style={{ marginTop: 10 }}>
+              {comInc.length === 0 && <div style={{ fontSize: 13, color: OK }}>Nenhuma incoerência encontrada no período.</div>}
+              {comInc.map((l) => (
+                <div key={l.o.id} style={{ borderTop: `1px solid ${BORDER}`, padding: "8px 0" }}>
+                  <span onClick={() => onAbrirEvento && onAbrirEvento(l.o.id)} style={{ cursor: "pointer", color: NAVY, fontWeight: 600, fontSize: 13 }}>{l.o.numero_or ? `${l.o.numero_or} · ` : ""}{l.o.evento}</span>
+                  <span style={{ fontSize: 12, color: MUTED }}> · {brl(l.venda)}</span>
+                  <ul style={{ margin: "4px 0 0", paddingLeft: 18, fontSize: 12, color: TEXT }}>
+                    {l.inc.filter((i) => i.t !== "semcomp").map((i, k) => <li key={k}>{i.msg}</li>)}
+                  </ul>
+                </div>
+              ))}
+            </div>
+          )}
+        </Card>
+      </>)}
     </div>
   );
 }
@@ -11902,7 +14838,7 @@ function ApresentacaoResultados({ session, setErro, centros, onAbrirEvento, onFe
               <div key={e.id} style={{ display: "flex", justifyContent: "space-between", gap: 10, padding: "6px 0", borderTop: `1px solid ${BORDER}`, fontSize: 13 }}>
                 <span>
                   {onAbrirEvento ? <span className="nao-imprimir-link" onClick={() => onAbrirEvento(e.id)} style={{ cursor: "pointer", textDecoration: "underline", color: NAVY }}>{e.evento}</span> : e.evento}
-                  {e.numeroOr ? <span style={{ color: MUTED }}> · PR {e.numeroOr}</span> : null}
+                  {e.numeroOr ? <span style={{ color: MUTED }}> · {fmtPR(e.numeroOr)}</span> : null}
                 </span>
                 <b style={{ fontFamily: FONT_MONO, color: e.pctMargem >= 0.5 ? "#2E7D5B" : e.pctMargem >= 0.3 ? "#B8860B" : DANGER, whiteSpace: "nowrap" }}>margem {pctFmt(e.pctMargem)}{emReais ? <span style={{ color: MUTED, fontWeight: 400 }}> · {brlR(e.receita)}</span> : null}</b>
               </div>
@@ -11926,6 +14862,7 @@ function ResultadosAdminView({ session, setErro }) {
   const [carregando, setCarregando] = useState(true);
   const [eventoAberto, setEventoAberto] = useState(null);
   const [apresentando, setApresentando] = useState(false);
+  const [visao, setVisao] = useState("mensal"); // mensal | margens
   useEffect(() => {
     sbRequest("centros_custo?select=*&order=codigo.asc&limit=1000", session)
       .then((rows) => setCentros(rows || []))
@@ -11940,8 +14877,13 @@ function ResultadosAdminView({ session, setErro }) {
         <h2 style={{ margin: "0 0 6px", fontSize: 18, fontWeight: 700 }}>Resultados</h2>
         <button onClick={() => setApresentando(true)} style={btnPrimary}>📊 Apresentação (mês, trimestre, ano)</button>
       </div>
-      <p style={{ margin: "0 0 16px", color: MUTED, fontSize: 13 }}>Análise mensal por competência. Clique no nome de um evento para ver os custos reais e o rateio dos fixos.</p>
-      {carregando ? <div style={{ color: MUTED, fontSize: 13 }}>Carregando...</div> : <ResultadoFinView session={session} setErro={setErro} centros={centros} onAbrirEvento={setEventoAberto} />}
+      <div style={{ display: "flex", gap: 6, margin: "6px 0 12px" }}>
+        {[["mensal", "Resultado mensal"], ["margens", "Margens dos orçamentos"]].map(([id, rot]) => (
+          <button key={id} onClick={() => setVisao(id)} style={{ padding: "8px 16px", borderRadius: 8, border: `1px solid ${visao === id ? GOLD : BORDER}`, background: visao === id ? GOLD : "#fff", color: visao === id ? "#fff" : TEXT, fontSize: 13, fontWeight: 600, cursor: "pointer" }}>{rot}</button>
+        ))}
+      </div>
+      <p style={{ margin: "0 0 16px", color: MUTED, fontSize: 13 }}>{visao === "mensal" ? "Análise mensal por competência. Clique no nome de um evento para ver os custos reais e o rateio dos fixos." : "Margem, markup multiplicador e % markup de cada venda, por faixa, e as incoerências encontradas. Clique no orçamento para abrir os custos."}</p>
+      {carregando ? <div style={{ color: MUTED, fontSize: 13 }}>Carregando...</div> : visao === "mensal" ? <ResultadoFinView session={session} setErro={setErro} centros={centros} onAbrirEvento={setEventoAberto} /> : <AnaliseMargensView session={session} setErro={setErro} centros={centros} onAbrirEvento={setEventoAberto} />}
     </div>
   );
 }
