@@ -826,6 +826,15 @@ export default function App() {
   const [session, setSession] = useState(() => lerSessaoPontoLocal()?.session || null);
   useEffect(() => {
     registrarAppOffline();
+    // login guardado pela versão anterior do Meu ponto (só o refresh_token): recupera com internet
+    if (!session && !lerSessaoPontoLocal()) {
+      let antigo = null; try { antigo = JSON.parse(localStorage.getItem(SESSAO_PONTO_KEY) || "null"); } catch { /* nada */ }
+      if (antigo?.refresh_token) {
+        const s0 = { refresh_token: antigo.refresh_token };
+        renovarSessao(s0).then((ok) => { if (ok && s0.user) setSession((atual) => atual || s0); });
+      }
+      return;
+    }
     if (!session || !lerSessaoPontoLocal()) return;
     const s = session; // o mesmo objeto da tela: a renovação atualiza os tokens nele
     renovarSessao(s).then((ok) => {
