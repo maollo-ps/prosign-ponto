@@ -10798,6 +10798,33 @@ const proximoStatus = (setor, st) => {
   const f = fluxoDoSetor(setor); const i = f.indexOf(st); return i >= 0 && i < f.length - 1 ? f[i + 1] : null;
 };
 // item resolvido (conta como pronto no progresso)
+// orçamento dividido em várias OS: a mesma peça (mesmo setor, descrição e medidas) vira UMA linha na produção,
+// que atende todas as OS; o que se faz nela (status, foto, responsável) vale para todas as cópias
+function unirItensProducao(rows) {
+  const norm = (t) => String(t || "").toUpperCase().replace(/\s+/g, " ").trim();
+  const ordem = (x) => Math.max(0, fluxoDoSetor(x.setor).indexOf(x.status_producao));
+  const grupos = new Map(); const out = [];
+  rows.forEach((x) => {
+    const orc = x.os?.orcamento_id;
+    if (!orc) { out.push(x); return; }
+    const k = [orc, x.setor, norm(x.descricao), Number(x.largura) || 0, Number(x.altura) || 0].join("|");
+    if (!grupos.has(k)) { grupos.set(k, []); out.push(k); }
+    grupos.get(k).push(x);
+  });
+  return out.map((k) => {
+    if (typeof k !== "string") return k;
+    const cs = grupos.get(k).sort((a, b) => new Date(a.os?.montagem_inicio || "2999-01-01") - new Date(b.os?.montagem_inicio || "2999-01-01"));
+    if (cs.length === 1) return cs[0];
+    const adiantado = cs.reduce((m, c) => (ordem(c) > ordem(m) ? c : m), cs[0]);
+    const com = (campo) => cs.find((c) => c[campo])?.[campo] || null;
+    return {
+      ...cs[0], status_producao: adiantado.status_producao, foto_path: com("foto_path"), responsavel_producao: com("responsavel_producao"),
+      produzido_por: com("produzido_por"), produzido_em: com("produzido_em"), obs: com("obs"),
+      qtd: Math.max(...cs.map((c) => Number(c.qtd) || 0)) || cs[0].qtd,
+      _ids: cs.map((c) => c.id), _oss: cs.map((c) => c.os).filter(Boolean),
+    };
+  });
+}
 const itemResolvido = (x) => x.status_producao === "pronto" || (x.setor === "terceiro" && x.status_producao === "estoque");
 // rótulo do "pronto" muda para compra: o item já está na empresa
 const labelStatus = (setor, st) => (setor === "terceiro" && st === "pronto" ? "Recebido / separado" : statusProd(st).label);
@@ -11777,8 +11804,8 @@ function ProducaoView({ session, setErro }) {
   async function carregar(silencioso = false) {
     if (!silencioso) setCarregando(true);
     try {
-      const rows = (await sbRequest("os_itens?select=*,os:ordens_servico!inner(id,numero,evento,cliente_nome,local,montagem_inicio,status,orcamento_id,orcamentos(numero_or,responsavel))&setor=not.is.null&os.status=not.in.(concluida,cancelada)&limit=2000", session)) || [];
-      setItens(rows);
+      const rows = (await sbRequest("os_itens?select=*,os:ordens_servico!inner(id,numero,evento,cliente_nome,local,montagem_inicio,status,orcamento_id,orcamentos(numero_or,responsavel,evento))&setor=not.is.null&os.status=not.in.(concluida,cancelada)&limit=2000", session)) || [];
+      setItens(unirItensProducao(rows));
     } catch (e) {
       setErro(/os_itens|ordens_servico/.test(e.message) ? "A área de Produção ainda não foi ativada no banco (falta rodar o SQL migracao_producao_logistica.sql)." : msgSupabase(e));
     } finally { setCarregando(false); }
@@ -11788,7 +11815,8 @@ function ProducaoView({ session, setErro }) {
   async function mudar(x, campos) {
     setErro("");
     try {
-      await sbRequest(`os_itens?id=eq.${x.id}`, session, { method: "PATCH", body: campos });
+      const ids = x._ids || [x.id]; // peça que atende várias OS: grava em todas
+      await sbRequest(`os_itens?id=in.(${ids.join(",")})`, session, { method: "PATCH", body: campos });
       setItens((xs) => xs.map((y) => (y.id === x.id ? { ...y, ...campos } : y)));
     } catch (e) { setErro(msgSupabase(e)); }
   }
@@ -11834,6 +11862,16 @@ function ProducaoView({ session, setErro }) {
                   <div style={{ fontWeight: 700, color: NAVY, fontSize: 15 }}>{Number(x.qtd) !== 1 ? `${String(x.qtd).replace(".", ",")} × ` : ""}{x.descricao}</div>
                   {(Number(x.largura) > 0 || x.obs) && <div style={{ fontSize: 12, color: TEXT }}>{Number(x.largura) > 0 && Number(x.altura) > 0 ? `${String(x.largura).replace(".", ",")} x ${String(x.altura).replace(".", ",")} m · ${fmtM2(m2)}` : ""}{x.obs ? ` · ${x.obs}` : ""}</div>}
                   {!dentroDoGrupo && <div style={{ fontSize: 12, color: MUTED, marginTop: 2 }}>{x.os?.orcamentos?.numero_or ? `${fmtPR(x.os.orcamentos.numero_or)} · ` : ""}{x.os?.evento} · {x.os?.cliente_nome || "—"} · {numOS(x.os?.numero)}</div>}
+                  {x._oss?.length > 1 && (() => {
+                    const dias = x._oss.map((o) => (o.montagem_inicio ? diaISO(o.montagem_inicio) : ""));
+                    const mesmoDia = dias.some((d, i) => d && dias.indexOf(d) !== i);
+                    return (
+                      <div style={{ fontSize: 12, marginTop: 4, padding: "4px 8px", borderRadius: 6, background: mesmoDia ? "#FDECEC" : "#E9EEF6", color: mesmoDia ? DANGER : NAVY }}>
+                        🔁 Uma peça só, para {x._oss.length} OS: {x._oss.map((o) => { const det = [o.local, o.montagem_inicio ? fmtDiaMes(diaISO(o.montagem_inicio)) : ""].filter(Boolean).join(", "); return `${numOS(o.numero)}${det ? ` (${det})` : ""}`; }).join(" · ")}
+                        {mesmoDia && <div style={{ fontWeight: 700 }}>Atenção: duas OS montam no mesmo dia — confira se precisa de mais de uma peça.</div>}
+                      </div>
+                    );
+                  })()}
                   {!dentroDoGrupo && <div style={{ fontSize: 12, color: TEXT, marginTop: 2 }}>👤 Comercial: <b>{x.os?.orcamentos?.responsavel || "não definido"}</b></div>}
                   <div style={{ fontSize: 12, color: TEXT, marginTop: 4, display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                     🛠 Produção:
@@ -11873,17 +11911,22 @@ function ProducaoView({ session, setErro }) {
   // agrupado por PR (ou OS quando não tem orçamento)
   const daSetor = base.filter((x) => setor === "todos" || x.setor === setor);
   const mapa = new Map();
+  const chaveGrupo = (x) => x.os?.orcamento_id ? `orc:${x.os.orcamento_id}` : (x.os_id || x.os?.id); // um card por orçamento, mesmo com várias OS
   daSetor.forEach((x) => {
-    const id = x.os_id || x.os?.id;
-    if (!mapa.has(id)) mapa.set(id, { id, os: x.os, pr: x.os?.orcamentos?.numero_or || null, todos: [] });
-    mapa.get(id).todos.push(x);
+    const id = chaveGrupo(x);
+    if (!mapa.has(id)) mapa.set(id, { id, os: x.os, pr: x.os?.orcamentos?.numero_or || null, todos: [], oss: new Map() });
+    const g = mapa.get(id);
+    g.todos.push(x);
+    (x._oss || [x.os]).filter(Boolean).forEach((o) => g.oss.set(o.id, o));
+    if (new Date(x.os?.montagem_inicio || "2999-01-01") < new Date(g.os?.montagem_inicio || "2999-01-01")) g.os = x.os;
   });
-  const idsNaLista = new Set(lista.map((x) => x.os_id || x.os?.id));
+  const idsNaLista = new Set(lista.map(chaveGrupo));
   const grupos = [...mapa.values()]
     .filter((g) => idsNaLista.has(g.id))
     .map((g) => ({
       ...g,
-      itens: lista.filter((x) => (x.os_id || x.os?.id) === g.id),
+      itens: lista.filter((x) => chaveGrupo(x) === g.id),
+      listaOS: [...g.oss.values()].sort((a, b) => (a.numero || 0) - (b.numero || 0)),
       total: g.todos.length,
       prontos: g.todos.filter(itemResolvido).length,
       aguardando: g.todos.filter((x) => x.status_producao === "aguardando_arte").length,
@@ -11954,24 +11997,24 @@ function ProducaoView({ session, setErro }) {
       {agrupar ? (
         <div style={{ display: "grid", gap: 10 }}>
           {grupos.map((g) => {
-            const aberto = !!abertos[g.id];
+            const aberto = !!abertos[g.id] || g.listaOS.some((o) => abertos[o.id]);
             const pct = g.total ? Math.round((g.prontos / g.total) * 100) : 0;
             return (
               <Card key={g.id} className={g.novos > 0 && !aberto ? "prod-novo" : undefined} style={{ padding: 0, overflow: "hidden", borderLeft: `5px solid ${g.prontos === g.total ? OK : g.aguardando ? "#B8902E" : NAVY}` }}>
-                <div data-os-grupo={g.id} style={{ scrollMarginTop: 12 }} />
-                <button type="button" onClick={() => { if (aberto) marcarVistos(g.todos.map((x) => x.id)); setAbertos((a) => ({ ...a, [g.id]: !a[g.id] })); }}
+                {g.listaOS.map((o) => <div key={o.id} data-os-grupo={o.id} style={{ scrollMarginTop: 12 }} />)}
+                <button type="button" onClick={() => { if (aberto) marcarVistos(g.todos.map((x) => x.id)); setAbertos((a) => { const n = { ...a, [g.id]: !aberto }; g.listaOS.forEach((o) => { delete n[o.id]; }); return n; }); }}
                   style={{ width: "100%", textAlign: "left", background: aberto ? "#F4F6FA" : "#fff", border: "none", padding: 14, cursor: "pointer", display: "flex", gap: 14, alignItems: "center", flexWrap: "wrap", fontFamily: "inherit" }}>
                   <span style={{ fontSize: 16, color: MUTED, width: 14 }}>{aberto ? "▾" : "▸"}</span>
                   <div style={{ flex: 1, minWidth: 240 }}>
                     <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", marginBottom: 3 }}>
                       <span style={{ fontFamily: FONT_MONO, fontWeight: 700, color: NAVY, fontSize: 15 }}>{g.pr ? fmtPR(g.pr) : numOS(g.os?.numero)}</span>
-                      {g.pr && <span style={{ fontSize: 11, color: MUTED }}>{numOS(g.os?.numero)}</span>}
+                      {g.pr && <span style={{ fontSize: 11, color: MUTED }}>{g.listaOS.length > 1 ? `${g.listaOS.length} OS: ${g.listaOS.map((o) => numOS(o.numero)).join(", ")}` : numOS(g.os?.numero)}</span>}
                       {!g.pr && !g.os?.orcamento_id && <span style={{ fontSize: 10, fontWeight: 700, color: "#5B4B8A", background: "#EEEAF7", borderRadius: 999, padding: "1px 7px" }}>sem orçamento</span>}
                       {!g.pr && g.os?.orcamento_id && <span title="O orçamento existe, mas está sem número de PR" style={{ fontSize: 10, fontWeight: 700, color: "#8A5A00", background: "#FFF3D6", borderRadius: 999, padding: "1px 7px" }}>orçamento sem nº de PR</span>}
                       <BadgePrazo ts={g.os?.montagem_inicio} />
                       {g.novos > 0 && <span className="prod-selo-novo">🆕 {g.novos} novo{g.novos > 1 ? "s" : ""}</span>}
                     </div>
-                    <div style={{ fontWeight: 700, color: TEXT }}>{g.os?.evento || "—"}</div>
+                    <div style={{ fontWeight: 700, color: TEXT }}>{(g.listaOS.length > 1 && g.os?.orcamentos?.evento) || g.os?.evento || "—"}</div>
                     <div style={{ fontSize: 12, color: MUTED }}>{g.os?.cliente_nome || "—"}{g.os?.montagem_inicio ? ` · montagem ${fmtDH(g.os.montagem_inicio)}` : ""}</div>
                     <div style={{ fontSize: 12, color: TEXT, marginTop: 2 }}>👤 Comercial: <b style={{ color: g.os?.orcamentos?.responsavel ? NAVY : MUTED }}>{g.os?.orcamentos?.responsavel || "não definido"}</b></div>
                     {(() => { const rp = [...new Set(g.todos.map((x) => x.responsavel_producao).filter(Boolean))]; return (
