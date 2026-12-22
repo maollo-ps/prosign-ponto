@@ -1249,6 +1249,7 @@ function MeuPontoApp({ session, perfil, onLogout }) {
         {!online && <div style={{ background: "#FFF6DD", color: "#7A5200", padding: 10, borderRadius: 8, fontSize: 13, marginBottom: 10 }}>📵 Sem internet. Você pode marcar: fica guardado no celular e é enviado quando o sinal voltar.</div>}
         {fila.length > 0 && <div style={{ background: "#FFF6DD", color: "#7A5200", padding: 10, borderRadius: 8, fontSize: 13, marginBottom: 10, display: "flex", justifyContent: "space-between", gap: 8, alignItems: "center" }}><span>⏳ {fila.length} marcação(ões) aguardando sinal para enviar.</span><button onClick={enviarFila} style={{ ...btnGhostSmall }}>Enviar agora</button></div>}
         {aviso && <div style={{ background: corAviso[aviso.tipo][0], color: corAviso[aviso.tipo][1], padding: 12, borderRadius: 8, fontSize: 14, marginBottom: 12, fontWeight: 600 }}>{aviso.msg}</div>}
+        {(aba === "marcar" || aba === "agenda") && <AvisosPontoBanner session={session} />}
 
         {aba === "marcar" && (<>
           <div style={{ textAlign: "center", margin: "6px 0 14px" }}>
@@ -1744,6 +1745,7 @@ function PontoExternoRHView({ session, setErro, funcionarios }) {
     <div>
       <p style={{ margin: "0 0 12px", color: MUTED, fontSize: 13 }}>Marcações feitas pelo celular em trabalho externo e viagens. Aprove ou recuse cada uma e lance o dia no ponto. Nenhuma marcação é apagada.</p>
       <AcessosPontoCard session={session} setErro={setErro} funcionarios={funcionarios} perfisFunc={perfisFunc} aberto={verAcessos} setAberto={setVerAcessos} onMudou={carregar} />
+      <AvisosPontoCard session={session} setErro={setErro} />
       <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center", margin: "12px 0" }}>
         <select style={sel} value={mes} onChange={(e) => setMes(e.target.value)}>{meses.map((m) => <option key={m} value={m}>{NOMES_MESES_EXTENSO[Number(m.slice(5, 7)) - 1]} {m.slice(0, 4)}</option>)}</select>
         <select style={sel} value={filtroFunc} onChange={(e) => setFiltroFunc(e.target.value)}><option value="todos">Todos os funcionários</option>{[...new Set(marcs.map((m) => m.funcionario_id))].map((id) => <option key={id} value={String(id)}>{nomeFunc(id)}</option>)}</select>
@@ -1792,6 +1794,107 @@ function PontoExternoRHView({ session, setErro, funcionarios }) {
         );
       })}
     </div>
+  );
+}
+
+// ---------- avisos para os funcionários no Meu ponto (ex.: premiação de um evento); somem sozinhos depois da data de fim ----------
+function useAvisosPonto(session) {
+  const [avisos, setAvisos] = useState(() => { try { return JSON.parse(localStorage.getItem("psv_ponto_avisos") || "[]"); } catch { return []; } });
+  useEffect(() => {
+    const hoje = hojeSP();
+    sbRequest(`avisos_ponto?select=id,titulo,texto,inicio,fim&inicio=lte.${hoje}&fim=gte.${hoje}&order=inicio.desc`, session)
+      .then((r) => { setAvisos(r || []); try { localStorage.setItem("psv_ponto_avisos", JSON.stringify(r || [])); } catch { /* cheio */ } })
+      .catch(() => {});
+  }, []); // eslint-disable-line
+  const hoje = hojeSP();
+  return avisos.filter((a) => a.inicio <= hoje && a.fim >= hoje);
+}
+function AvisosPontoBanner({ session }) {
+  const avisos = useAvisosPonto(session);
+  if (!avisos.length) return null;
+  return avisos.map((a) => (
+    <div key={a.id} style={{ background: "#FFF3C4", border: `1px solid ${GOLD}`, borderLeft: `5px solid ${GOLD}`, borderRadius: 10, padding: "10px 12px", marginBottom: 12 }}>
+      <div style={{ fontWeight: 800, color: NAVY, fontSize: 15 }}>📣 {a.titulo}</div>
+      {a.texto && <div style={{ fontSize: 14, marginTop: 4, whiteSpace: "pre-wrap", lineHeight: 1.4 }}>{a.texto}</div>}
+      <div style={{ fontSize: 11, color: MUTED, marginTop: 6 }}>Aviso válido até {fmtDiaMes(a.fim)}</div>
+    </div>
+  ));
+}
+function AvisosPontoCard({ session, setErro }) {
+  const [aberto, setAberto] = useState(false);
+  const [lista, setLista] = useState([]);
+  const vazio = { titulo: "", texto: "", inicio: hojeSP(), fim: "" };
+  const [f, setF] = useState(vazio);
+  const [editId, setEditId] = useState(null);
+  const hoje = hojeSP();
+  async function carregar() {
+    try { setLista((await sbRequest("avisos_ponto?select=*&order=fim.desc&limit=30", session)) || []); }
+    catch (e) { setErro(/avisos_ponto/.test(e.message) ? "Rode antes o SQL dos avisos do Meu ponto no Supabase." : e.message); }
+  }
+  useEffect(() => { carregar(); }, []); // eslint-disable-line
+  function modelo() {
+    setF((x) => ({ ...x, titulo: x.titulo || "Premiação por fim de semana trabalhado", texto: x.texto || "Quem trabalhar no sábado e/ou no domingo do evento ____ recebe uma premiação de R$ 200,00 por dia trabalhado no fim de semana, além das horas que vão para o banco de horas.\nFale com o coordenador para confirmar sua disponibilidade." }));
+  }
+  async function salvar() {
+    if (!f.titulo.trim()) { setErro("Escreva o título do aviso."); return; }
+    if (!f.fim) { setErro("Informe até quando o aviso fica no Meu ponto."); return; }
+    if (f.fim < f.inicio) { setErro("A data de fim é antes do início."); return; }
+    setErro("");
+    const corpo = { titulo: f.titulo.trim(), texto: f.texto.trim() || null, inicio: f.inicio || hoje, fim: f.fim };
+    try {
+      if (editId) await sbRequest(`avisos_ponto?id=eq.${editId}`, session, { method: "PATCH", body: corpo });
+      else await sbRequest("avisos_ponto", session, { method: "POST", body: corpo });
+      setF(vazio); setEditId(null); carregar();
+    } catch (e) { setErro(e.message); }
+  }
+  async function tirarHoje(a) {
+    if (!window.confirm(`Tirar do Meu ponto agora o aviso "${a.titulo}"?`)) return;
+    const ontem = somaDiasISO(hoje, -1);
+    try { await sbRequest(`avisos_ponto?id=eq.${a.id}`, session, { method: "PATCH", body: { fim: ontem, inicio: a.inicio > ontem ? ontem : a.inicio } }); carregar(); }
+    catch (e) { setErro(e.message); }
+  }
+  async function excluir(a) {
+    if (!window.confirm(`Excluir o aviso "${a.titulo}"?`)) return;
+    try { await sbRequest(`avisos_ponto?id=eq.${a.id}`, session, { method: "DELETE" }); carregar(); } catch (e) { setErro(e.message); }
+  }
+  const noAr = lista.filter((a) => a.inicio <= hoje && a.fim >= hoje);
+  return (
+    <Card style={{ padding: 12, marginTop: 10 }}>
+      <div onClick={() => setAberto(!aberto)} style={{ display: "flex", justifyContent: "space-between", cursor: "pointer", alignItems: "center" }}>
+        <div><span style={{ fontWeight: 700, color: NAVY }}>📣 Avisos no Meu ponto</span> <span style={{ fontSize: 12, color: MUTED }}>· {noAr.length ? `${noAr.length} no ar agora` : "nenhum no ar"}</span></div>
+        <span style={{ fontSize: 12, color: MUTED }}>{aberto ? "ocultar ▲" : "gerenciar ▼"}</span>
+      </div>
+      {aberto && (<>
+        <div style={{ fontSize: 12, color: MUTED, margin: "8px 0" }}>O aviso aparece em destaque no alto do Meu ponto de todos os funcionários, do dia de início até o dia de fim, e depois some sozinho. Use para premiações de um evento, comunicados rápidos etc.</div>
+        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
+          <div style={{ gridColumn: "1 / -1" }}><Field label="Título"><input style={inputStyle} value={f.titulo} onChange={(e) => setF({ ...f, titulo: e.target.value })} placeholder="Ex.: Premiação — Verão Norte 2027" /></Field></div>
+          <div style={{ gridColumn: "1 / -1" }}><Field label="Texto"><textarea style={{ ...inputStyle, minHeight: 80 }} value={f.texto} onChange={(e) => setF({ ...f, texto: e.target.value })} /></Field></div>
+          <Field label="Aparece a partir de"><input type="date" style={inputStyle} value={f.inicio} onChange={(e) => setF({ ...f, inicio: e.target.value })} /></Field>
+          <Field label="Some depois de"><input type="date" style={inputStyle} value={f.fim} onChange={(e) => setF({ ...f, fim: e.target.value })} /></Field>
+        </div>
+        <div style={{ display: "flex", gap: 8, marginTop: 8, flexWrap: "wrap" }}>
+          <button onClick={salvar} style={btnPrimary}><Save size={15} /> {editId ? "Salvar alteração" : "Publicar aviso"}</button>
+          {!editId && <button onClick={modelo} style={btnGhostSmall}>Usar modelo de premiação</button>}
+          {editId && <button onClick={() => { setEditId(null); setF(vazio); }} style={btnGhostSmall}>Cancelar edição</button>}
+        </div>
+        {lista.length > 0 && <div style={{ marginTop: 12 }}>
+          {lista.map((a) => {
+            const st = a.fim < hoje ? ["encerrado", MUTED] : a.inicio > hoje ? ["agendado", "#7A5200"] : ["no ar", OK];
+            return (
+              <div key={a.id} style={{ borderTop: `1px solid ${BORDER}`, padding: "8px 0", display: "flex", gap: 8, alignItems: "flex-start" }}>
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  <div style={{ fontWeight: 700, fontSize: 13 }}>{a.titulo} <span style={{ fontSize: 11, color: st[1], fontWeight: 700 }}>· {st[0]}</span></div>
+                  <div style={{ fontSize: 12, color: MUTED }}>{fmtDiaMes(a.inicio)} a {fmtDiaMes(a.fim)}/{a.fim.slice(0, 4)}</div>
+                </div>
+                <button onClick={() => { setEditId(a.id); setF({ titulo: a.titulo, texto: a.texto || "", inicio: a.inicio, fim: a.fim }); }} style={btnGhostSmall}>Editar</button>
+                {st[0] !== "encerrado" && <button onClick={() => tirarHoje(a)} style={btnGhostSmall}>Tirar do ar</button>}
+                <button onClick={() => excluir(a)} style={{ background: "none", border: "none", color: DANGER, cursor: "pointer" }}><Trash2 size={13} /></button>
+              </div>
+            );
+          })}
+        </div>}
+      </>)}
+    </Card>
   );
 }
 
