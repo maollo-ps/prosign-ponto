@@ -5672,6 +5672,10 @@ function ComposicaoOrcamentoView({ orcamentoId, session, setErro, onVoltar }) {
 
 function ComposicaoOrcamentoBase({ orcamentoId, session, setErro, onVoltar, versao, barra }) {
   const [carregando, setCarregando] = useState(true);
+  // custo médio do m² de impressão calculado pelo sistema (Resultados › Impressão)
+  const [custoM2, setCustoM2] = useState(null);
+  useEffect(() => { carregarCustoM2(session).then((r) => setCustoM2(r?.total ? Number(r.total) : null)); }, []); // eslint-disable-line
+  const custoM2Txt = custoM2 ? custoM2.toFixed(2).replace(".", ",") : "";
   const [salvando, setSalvando] = useState(false);
   const [salvo, setSalvo] = useState(false);
   const [orc, setOrc] = useState(null);
@@ -5805,7 +5809,7 @@ function ComposicaoOrcamentoBase({ orcamentoId, session, setErro, onVoltar, vers
     setSalvo(false);
     setItens((is) => [...is, {
       id: crypto.randomUUID(), categoria, descricao: "", largura: "", altura: "", qtd: 1, diaria: 1,
-      valorCusto: "", status: "", fornecedor: "", contratado: "", ordemPagto: "", itemId: null, centroId,
+      valorCusto: categoria === "lona_adesivo" && custoM2Txt ? custoM2Txt : "", status: "", fornecedor: "", contratado: "", ordemPagto: "", itemId: null, centroId,
     }]);
   }
   function setItem(id, campo, valor) {
@@ -6041,8 +6045,15 @@ function ComposicaoOrcamentoBase({ orcamentoId, session, setErro, onVoltar, vers
             </tbody>
           </table>
         </div>
-        <div style={{ padding: 8 }}>
+        <div style={{ padding: 8, display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
           <button onClick={adicionar} style={btnGhostSmall}><Plus size={12} style={{ verticalAlign: -2 }} /> Adicionar linha</button>
+          {ehLona && custoM2 && (() => {
+            const vazias = lista.filter((it) => !numBR(it.valorCusto));
+            return (<>
+              <span style={{ fontSize: 12, color: MUTED }}>Custo médio do m² pelo sistema: <b style={{ color: NAVY }}>{brl(custoM2)}</b> <span title="Lona + tinta + impressores + energia, calculado com as compras e as vendas. Detalhes em Resultados › Impressão (m²).">ⓘ</span> — já vem nas linhas novas</span>
+              {vazias.length > 0 && <button onClick={() => vazias.forEach((it) => setItem(it.id, "valorCusto", custoM2Txt))} style={{ ...btnGhostSmall, fontSize: 11 }}>usar nas {vazias.length} linha{vazias.length > 1 ? "s" : ""} sem custo</button>}
+            </>);
+          })()}
         </div>
       </div>
     );
@@ -14690,6 +14701,194 @@ async function buscarEmLotes(ids, montar, session, tam = 80) {
   return out;
 }
 
+// ---------- Resultados › Impressão (m²): metros vendidos x produzidos por mês e o ponto de equilíbrio da plotter ----------
+// parâmetros do custo do m² da impressão (o cálculo é feito no banco: custo_m2_impressao)
+const EQUIL_IMPRESSAO_PADRAO = { sal1: 2400, pct1: 0.8, sal2: 2800, pct2: 0.5, encargos: 1.7, kw: 1.35, plotters: 2, kwAr: 0, horas: 8, diasUteis: 22, tarifa: 1.28, perda: 0.15, meses: 3, tintaManual: "", desgaste: 1728, venda: 80 };
+const CAMPOS_PCT_IMPRESSAO = ["pct1", "pct2", "perda"];
+// custo médio do m² calculado pelo sistema (compras de lona e tinta + impressores + energia), usado na composição
+let _custoM2Promise = null;
+function carregarCustoM2(session, forcar = false) {
+  if (!_custoM2Promise || forcar) _custoM2Promise = sbRequest("rpc/custo_m2_impressao", session, { method: "POST", body: {} }).catch(() => null);
+  return _custoM2Promise;
+}
+function ImpressaoM2View({ session, setErro }) {
+  const hoje = hojeSP();
+  const meses = []; { const [y, m] = hoje.slice(0, 7).split("-").map(Number); for (let k = -11; k <= 2; k++) { const d = new Date(y, m - 1 + k, 1); meses.push(`${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`); } }
+  const [vend, setVend] = useState(null);
+  const [prod, setProd] = useState(null);
+  const paraTela = (c) => Object.fromEntries(Object.entries(c).map(([k, v]) => [k, v === "" || v == null ? "" : String(CAMPOS_PCT_IMPRESSAO.includes(k) ? Math.round(Number(v) * 1000) / 10 : v).replace(".", ",")]));
+  const [f, setF] = useState(() => paraTela(EQUIL_IMPRESSAO_PADRAO));
+  const [calc, setCalc] = useState(null);
+  const [msg, setMsg] = useState("");
+  const [mesAberto, setMesAberto] = useState(null);
+  const [verParam, setVerParam] = useState(false);
+  useEffect(() => {
+    const ini = `${meses[0]}-01`, fim = `${meses[meses.length - 1]}-31`;
+    sbRequest(`orcamento_itens?select=descricao,largura,altura,qtd,orcamento:orcamentos!inner(id,numero_or,evento,data_evento,mes_ref,status)&categoria=eq.lona_adesivo&largura=gt.0&altura=gt.0&orcamento.status=in.(aprovado,autorizado_faturamento,faturado)&limit=5000`, session)
+      .then((r) => setVend((r || []).filter((x) => { const d = x.orcamento?.data_evento || x.orcamento?.mes_ref; return d && d >= ini && d <= fim; })))
+      .catch((e) => { setErro(msgSupabase(e)); setVend([]); });
+    sbRequest(`os_itens?select=*,os:ordens_servico!inner(id,numero,orcamento_id,status)&setor=eq.impressao&status_producao=eq.pronto&produzido_em=gte.${ini}&limit=5000`, session)
+      .then((r) => setProd(unirItensProducao(r || [])))
+      .catch(() => setProd([]));
+    sbRequest("config_sistema?select=valor&chave=eq.impressao_equilibrio", session).then((r) => {
+      try { const v = JSON.parse(r?.[0]?.valor || "null"); if (v) setF(paraTela({ ...EQUIL_IMPRESSAO_PADRAO, ...v })); } catch { /* padrão */ }
+    }).catch(() => {});
+  }, []); // eslint-disable-line
+  const num = (t) => Number(String(t).replace(/\./g, "").replace(",", ".")) || 0;
+  const c = Object.fromEntries(Object.keys(EQUIL_IMPRESSAO_PADRAO).map((k) => [k, k === "tintaManual" ? (String(f[k] || "").trim() ? num(f[k]) : "") : CAMPOS_PCT_IMPRESSAO.includes(k) ? num(f[k]) / 100 : num(f[k])]));
+  const chaveCalc = JSON.stringify(c);
+  // recalcula no banco (com os valores digitados, mesmo antes de salvar)
+  useEffect(() => {
+    const t = setTimeout(() => {
+      sbRequest("rpc/custo_m2_impressao", session, { method: "POST", body: { p_cfg: c } })
+        .then((r) => setCalc(r))
+        .catch((e) => setErro(/custo_m2_impressao/.test(e.message) ? "Falta criar no banco a função do custo do m²." : msgSupabase(e)));
+    }, 400);
+    return () => clearTimeout(t);
+  }, [chaveCalc]); // eslint-disable-line
+  const fixo = calc ? Number(calc.mao_obra_mes) + Number(calc.energia_mes) + c.desgaste : 0;
+  const materialM2 = calc ? Number(calc.lona_m2) * (1 + Number(calc.perda)) + Number(calc.tinta_m2 || 0) : 0;
+  const margemM2 = c.venda - materialM2;
+  const meta = margemM2 > 0 ? fixo / margemM2 : 0;
+  async function salvarCfg() {
+    setMsg("");
+    try {
+      await sbRequest("config_sistema?on_conflict=chave", session, { method: "POST", body: [{ chave: "impressao_equilibrio", valor: JSON.stringify(c) }], extraHeaders: { Prefer: "resolution=merge-duplicates,return=minimal" } });
+      carregarCustoM2(session, true);
+      setMsg("Valores salvos. A composição dos orçamentos já usa o novo custo.");
+    } catch (e) { setMsg(/row-level|permission|42501/i.test(e.message) ? "Só administradores salvam esses valores. A conta acima já usa o que você digitou." : msgSupabase(e)); }
+  }
+  // medida digitada em centímetro (ex.: 70 x 70) vira metro
+  const emM = (v) => { const n = Number(v) || 0; return n >= 30 ? n / 100 : n; };
+  const m2v = (x) => (Number(x.qtd) || 1) * Number(x.largura) * Number(x.altura);
+  const m2p = (x) => (Number(x.qtd) || 1) * emM(x.largura) * emM(x.altura);
+  const porMes = meses.map((mes) => {
+    const vs = (vend || []).filter((x) => (x.orcamento?.data_evento || x.orcamento?.mes_ref || "").slice(0, 7) === mes);
+    const ps = (prod || []).filter((x) => x.produzido_em && diaISO(x.produzido_em).slice(0, 7) === mes);
+    const psMed = ps.filter((x) => Number(x.largura) > 0 && Number(x.altura) > 0);
+    const vendidos = vs.reduce((a, x) => a + m2v(x), 0);
+    return { mes, vs, vendidos, orcs: new Set(vs.map((x) => x.orcamento.id)).size, produzidos: psMed.reduce((a, x) => a + m2p(x), 0), pecas: ps.length, pecasMed: psMed.length, resultado: vendidos * margemM2 - fixo };
+  });
+  const maxM2 = Math.max(meta, ...porMes.map((x) => x.vendidos), 1);
+  const nomeMes = (m) => { const [y, mm] = m.split("-"); return `${["jan", "fev", "mar", "abr", "mai", "jun", "jul", "ago", "set", "out", "nov", "dez"][Number(mm) - 1]}/${y.slice(2)}`; };
+  const campo = (k, rot, ajuda, pre = "R$") => (
+    <div><div style={{ fontSize: 12, fontWeight: 600 }}>{rot}</div>
+      <div style={{ display: "flex", alignItems: "center", gap: 4 }}>{pre && <span style={{ fontSize: 12, color: MUTED }}>{pre}</span>}<input style={{ ...inputStyle, textAlign: "right", flex: 1, minWidth: 0, width: "auto", boxSizing: "border-box" }} inputMode="decimal" value={f[k]} onChange={(e) => setF({ ...f, [k]: e.target.value })} /></div>
+      {ajuda && <div style={{ fontSize: 11, color: MUTED }}>{ajuda}</div>}</div>
+  );
+  const fmtN = (v, d = 0) => v.toLocaleString("pt-BR", { maximumFractionDigits: d });
+  return (
+    <div>
+      <Card style={{ padding: 16, marginBottom: 14 }}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", gap: 10, flexWrap: "wrap" }}>
+          <div style={{ fontWeight: 700, color: NAVY, fontSize: 15 }}>Custo do m² de impressão</div>
+          <div style={{ fontSize: 12, color: MUTED }}>calculado pelo sistema, atualiza sozinho com as compras e as vendas</div>
+        </div>
+        {!calc ? <div style={{ color: MUTED, fontSize: 13, marginTop: 8 }}>Calculando...</div> : (<>
+          <div style={{ display: "flex", alignItems: "baseline", gap: 10, margin: "8px 0 10px", flexWrap: "wrap" }}>
+            <span style={{ fontSize: 30, fontWeight: 800, color: NAVY }}>{brl(Number(calc.total))}</span><span style={{ color: MUTED, fontSize: 13 }}>por m² (é o valor sugerido na composição)</span>
+          </div>
+          <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 13 }}>
+            <tbody>
+              {[
+                ["Lona", Number(calc.lona_m2) * (1 + Number(calc.perda)), `${brl(Number(calc.lona_m2))} o m² em ${calc.lona_rolos} compras com o tamanho do rolo na nota (${fmtN(Number(calc.lona_area))} m², últimos 12 meses) + ${fmtN(Number(calc.perda) * 100)}% de perda`],
+                ["Tinta", Number(calc.tinta_m2 || 0), calc.tinta_manual ? "valor fixo digitado nos parâmetros" : `${brl(Number(calc.tinta_total))} de tinta de impressão em 12 meses ÷ ${fmtN(Number(calc.lona_area))} m² de lona comprados`],
+                ["Impressores", Number(calc.mao_obra_m2 || 0), `${brl(Number(calc.mao_obra_mes))}/mês (salários × encargos × parte do tempo na impressão) ÷ ${fmtN(Number(calc.m2_mes), 1)} m²/mês vendidos`],
+                ["Energia das plotters", Number(calc.energia_m2 || 0), `${brl(Number(calc.energia_mes))}/mês ÷ ${fmtN(Number(calc.m2_mes), 1)} m²/mês vendidos`],
+              ].map(([r, v, como]) => (
+                <tr key={r} style={{ borderTop: `1px solid ${BORDER}` }}>
+                  <td style={{ padding: "6px 4px", fontWeight: 600, whiteSpace: "nowrap" }}>{r}</td>
+                  <td style={{ padding: "6px 4px", textAlign: "right", fontFamily: FONT_MONO, fontWeight: 700, whiteSpace: "nowrap" }}>{brl(v)}</td>
+                  <td style={{ padding: "6px 4px", fontSize: 12, color: MUTED }}>{como}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          <div style={{ fontSize: 12, color: MUTED, marginTop: 6 }}>Volume usado: {fmtN(Number(calc.m2_periodo), 1)} m² vendidos de {fmtDiaMes(calc.inicio)}/{String(calc.inicio).slice(0, 4)} a {fmtDiaMes(calc.fim)}/{String(calc.fim).slice(0, 4)} ({calc.meses} {calc.meses > 1 ? "meses" : "mês"}). Quanto mais m² por mês, menor o custo, porque salário e energia são fixos.</div>
+        </>)}
+        <button type="button" onClick={() => setVerParam(!verParam)} style={{ ...btnGhostSmall, marginTop: 10 }}>{verParam ? "Ocultar parâmetros ▲" : "Parâmetros do cálculo e ponto de equilíbrio ▼"}</button>
+        {verParam && (<>
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(160px, 1fr))", gap: 10, marginTop: 10 }}>
+            {campo("sal1", "Salário impressor 1", "sem encargos")}
+            {campo("pct1", "% do tempo na impressão", "impressor 1", "%")}
+            {campo("sal2", "Salário impressor 2", "sem encargos")}
+            {campo("pct2", "% do tempo na impressão", "impressor 2", "%")}
+            {campo("encargos", "Encargos (multiplicador)", "1,7 = salário + 70%", "×")}
+            {campo("plotters", "Plotters ligadas", "", "")}
+            {campo("kw", "Consumo de cada plotter", "kW", "kW")}
+            {campo("kwAr", "Ar-condicionado da sala", "kW (0 se não tem)", "kW")}
+            {campo("horas", "Horas ligadas por dia", "", "h")}
+            {campo("diasUteis", "Dias úteis no mês", "", "")}
+            {campo("tarifa", "Tarifa de energia", "por kWh")}
+            {campo("perda", "Perda de lona", "sangria, emenda, erro", "%")}
+            {campo("meses", "Meses para a média de m²", "últimos meses de vendas", "")}
+            {campo("tintaManual", "Tinta por m² (opcional)", "vazio = calcula pelas compras")}
+          </div>
+          <div style={{ fontWeight: 700, color: NAVY, marginTop: 16 }}>Ponto de equilíbrio da plotter</div>
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(160px, 1fr))", gap: 10, marginTop: 6 }}>
+            {campo("desgaste", "Desgaste da máquina e da sala", "por mês (valor ÷ meses de uso)")}
+            {campo("venda", "Preço médio de venda por m²", "lona comum ~R$ 80; com metalon ~R$ 200")}
+          </div>
+          <div style={{ display: "flex", gap: 10, flexWrap: "wrap", marginTop: 12 }}>
+            {[["Custo fixo por mês", brl(fixo)], ["Sobra por m² (venda − lona − tinta)", brl(margemM2)], ["Meta para empatar", margemM2 > 0 ? `${fmtN(Math.ceil(meta))} m²/mês` : "—"], ["Por dia útil", margemM2 > 0 && c.diasUteis ? `${fmtN(meta / c.diasUteis, 1)} m²/dia` : "—"]].map(([r, v], i) => (
+              <div key={r} style={{ flex: "1 1 150px", background: i === 2 ? "#FFF3C4" : "#F4F6FA", borderRadius: 8, padding: "8px 12px" }}><div style={{ fontSize: 11, color: MUTED }}>{r}</div><div style={{ fontSize: 18, fontWeight: 800, color: NAVY }}>{v}</div></div>
+            ))}
+          </div>
+          <div style={{ display: "flex", gap: 10, alignItems: "center", marginTop: 10, flexWrap: "wrap" }}>
+            <button onClick={salvarCfg} style={btnPrimary}><Save size={15} /> Salvar parâmetros</button>
+            {msg && <span style={{ fontSize: 12, color: /salvos/.test(msg) ? OK : DANGER }}>{msg}</span>}
+          </div>
+        </>)}
+      </Card>
+      <Card style={{ padding: 0, overflow: "hidden" }}>
+        <div style={{ padding: "12px 14px", fontSize: 12, color: MUTED }}><b style={{ color: TEXT }}>Vendidos</b> = m² de lona/adesivo da composição dos orçamentos aprovados, pelo mês do evento. <b style={{ color: TEXT }}>Produzidos</b> = peças da impressão marcadas como prontas no mês (só as que têm medida). Clique no mês para ver os itens.</div>
+        {vend === null ? <div style={{ padding: 14, color: MUTED }}>Carregando...</div> : (
+          <table style={{ width: "100%", borderCollapse: "collapse" }}>
+            <thead><tr style={{ background: "#F4F6FA" }}><th style={thS}>Mês</th><th style={{ ...thS, textAlign: "right" }}>Vendidos</th><th style={{ ...thS, width: "35%" }}>Meta {margemM2 > 0 ? `${fmtN(Math.ceil(meta))} m²` : ""}</th><th style={{ ...thS, textAlign: "right" }}>Produzidos</th><th style={{ ...thS, textAlign: "right" }}>Resultado da plotter</th></tr></thead>
+            <tbody>
+              {porMes.map((r) => {
+                const futuro = r.mes > hoje.slice(0, 7);
+                const bate = r.vendidos >= meta && meta > 0;
+                return (<React.Fragment key={r.mes}>
+                  <tr onClick={() => setMesAberto(mesAberto === r.mes ? null : r.mes)} style={{ borderTop: `1px solid ${BORDER}`, cursor: "pointer", background: r.mes === hoje.slice(0, 7) ? "#FFFBEA" : "transparent" }}>
+                    <td style={tdS}><b>{nomeMes(r.mes)}</b>{futuro && <span style={{ fontSize: 11, color: MUTED }}> · previsto</span>}<div style={{ fontSize: 11, color: MUTED }}>{r.orcs} orçamento{r.orcs !== 1 ? "s" : ""}</div></td>
+                    <td style={{ ...tdS, textAlign: "right", fontFamily: FONT_MONO, fontWeight: 700 }}>{fmtN(r.vendidos, 1)} m²</td>
+                    <td style={tdS}>
+                      <div style={{ position: "relative", height: 14, background: "#E6E9EF", borderRadius: 999, overflow: "hidden" }}>
+                        <div style={{ width: `${Math.min(100, (r.vendidos / maxM2) * 100)}%`, height: "100%", background: bate ? OK : "#D98E04" }} />
+                        {meta > 0 && <div style={{ position: "absolute", top: 0, bottom: 0, left: `${(meta / maxM2) * 100}%`, width: 2, background: NAVY }} />}
+                      </div>
+                      <div style={{ fontSize: 11, color: bate ? OK : "#8A5A00", marginTop: 2 }}>{meta > 0 ? (bate ? `bateu a meta (+${fmtN(r.vendidos - meta)} m²)` : `faltam ${fmtN(meta - r.vendidos)} m²`) : ""}</div>
+                    </td>
+                    <td style={{ ...tdS, textAlign: "right", fontFamily: FONT_MONO }}>{r.pecas ? `${fmtN(r.produzidos, 1)} m²` : "—"}{r.pecas > 0 && <div style={{ fontSize: 11, color: r.pecasMed < r.pecas ? "#8A5A00" : MUTED, fontFamily: "inherit" }}>{r.pecasMed} de {r.pecas} peças com medida</div>}</td>
+                    <td style={{ ...tdS, textAlign: "right", fontFamily: FONT_MONO, fontWeight: 700, color: r.resultado >= 0 ? OK : DANGER }}>{brl(r.resultado)}</td>
+                  </tr>
+                  {mesAberto === r.mes && (
+                    <tr><td colSpan={5} style={{ padding: "4px 14px 12px", background: "#FAFBFD" }}>
+                      {r.vs.length === 0 ? <span style={{ fontSize: 12, color: MUTED }}>Nenhum item de lona/adesivo com medida neste mês.</span> : (
+                        <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12 }}>
+                          <tbody>{[...r.vs].sort((a, b) => m2v(b) - m2v(a)).map((x, i) => (
+                            <tr key={i} style={{ borderTop: `1px solid ${BORDER}` }}>
+                              <td style={{ padding: "4px 6px", fontFamily: FONT_MONO, whiteSpace: "nowrap" }}>{x.orcamento.numero_or ? fmtPR(x.orcamento.numero_or) : "—"}</td>
+                              <td style={{ padding: "4px 6px" }}>{x.orcamento.evento}</td>
+                              <td style={{ padding: "4px 6px" }}>{String(x.descricao || "").slice(0, 70)}</td>
+                              <td style={{ padding: "4px 6px", textAlign: "right", whiteSpace: "nowrap" }}>{Number(x.qtd) !== 1 ? `${fmtN(Number(x.qtd), 2)} × ` : ""}{fmtN(Number(x.largura), 2)} x {fmtN(Number(x.altura), 2)} m</td>
+                              <td style={{ padding: "4px 6px", textAlign: "right", fontFamily: FONT_MONO, fontWeight: 700, color: m2v(x) > 50 ? "#8A5A00" : TEXT }}>{fmtN(m2v(x), 1)} m²</td>
+                            </tr>))}</tbody>
+                        </table>
+                      )}
+                    </td></tr>
+                  )}
+                </React.Fragment>);
+              })}
+            </tbody>
+          </table>
+        )}
+      </Card>
+    </div>
+  );
+}
+
 function AnaliseMargensView({ session, setErro, centros, onAbrirEvento }) {
   useCfgMargem(session);
   const hoje = new Date();
@@ -15128,12 +15327,12 @@ function ResultadosAdminView({ session, setErro }) {
         <button onClick={() => setApresentando(true)} style={btnPrimary}>📊 Apresentação (mês, trimestre, ano)</button>
       </div>
       <div style={{ display: "flex", gap: 6, margin: "6px 0 12px" }}>
-        {[["mensal", "Resultado mensal"], ["margens", "Margens dos orçamentos"]].map(([id, rot]) => (
+        {[["mensal", "Resultado mensal"], ["margens", "Margens dos orçamentos"], ["impressao", "Impressão (m²)"]].map(([id, rot]) => (
           <button key={id} onClick={() => setVisao(id)} style={{ padding: "8px 16px", borderRadius: 8, border: `1px solid ${visao === id ? GOLD : BORDER}`, background: visao === id ? GOLD : "#fff", color: visao === id ? "#fff" : TEXT, fontSize: 13, fontWeight: 600, cursor: "pointer" }}>{rot}</button>
         ))}
       </div>
-      <p style={{ margin: "0 0 16px", color: MUTED, fontSize: 13 }}>{visao === "mensal" ? "Análise mensal por competência. Clique no nome de um evento para ver os custos reais e o rateio dos fixos." : "Margem, markup multiplicador e % markup de cada venda, por faixa, e as incoerências encontradas. Clique no orçamento para abrir os custos."}</p>
-      {carregando ? <div style={{ color: MUTED, fontSize: 13 }}>Carregando...</div> : visao === "mensal" ? <ResultadoFinView session={session} setErro={setErro} centros={centros} onAbrirEvento={setEventoAberto} /> : <AnaliseMargensView session={session} setErro={setErro} centros={centros} onAbrirEvento={setEventoAberto} />}
+      <p style={{ margin: "0 0 16px", color: MUTED, fontSize: 13 }}>{visao === "mensal" ? "Análise mensal por competência. Clique no nome de um evento para ver os custos reais e o rateio dos fixos." : visao === "impressao" ? "Metros quadrados de impressão vendidos e produzidos por mês, comparados com o ponto de equilíbrio da plotter." : "Margem, markup multiplicador e % markup de cada venda, por faixa, e as incoerências encontradas. Clique no orçamento para abrir os custos."}</p>
+      {carregando ? <div style={{ color: MUTED, fontSize: 13 }}>Carregando...</div> : visao === "mensal" ? <ResultadoFinView session={session} setErro={setErro} centros={centros} onAbrirEvento={setEventoAberto} /> : visao === "impressao" ? <ImpressaoM2View session={session} setErro={setErro} /> : <AnaliseMargensView session={session} setErro={setErro} centros={centros} onAbrirEvento={setEventoAberto} />}
     </div>
   );
 }
