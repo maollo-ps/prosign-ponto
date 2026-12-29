@@ -535,13 +535,53 @@ function cpfValido(v) {
   return dig(9) === Number(d[9]) && dig(10) === Number(d[10]);
 }
 
+// ---------- Feriados: nacionais automáticos + estaduais/municipais lançados no RH ----------
+// valem automaticamente no cálculo a partir desta data (antes disso, só o que foi marcado à mão no ponto)
+const FERIADO_AUTO_DESDE = "2026-12-01";
+function pascoa(ano) { // algoritmo de Meeus
+  const a = ano % 19, b = Math.floor(ano / 100), c = ano % 100, d = Math.floor(b / 4), e = b % 4, f = Math.floor((b + 8) / 25), g = Math.floor((b - f + 1) / 3);
+  const h = (19 * a + b - d - g + 15) % 30, i = Math.floor(c / 4), k = c % 4, l = (32 + 2 * e + 2 * i - h - k) % 7, m = Math.floor((a + 11 * h + 22 * l) / 451);
+  const mes = Math.floor((h + l - 7 * m + 114) / 31), dia = ((h + l - 7 * m + 114) % 31) + 1;
+  return `${ano}-${String(mes).padStart(2, "0")}-${String(dia).padStart(2, "0")}`;
+}
+const _cacheNacionais = {};
+function feriadosNacionais(ano) {
+  if (_cacheNacionais[ano]) return _cacheNacionais[ano];
+  const f = (md, nome) => ({ data: `${ano}-${md}`, nome, tipo: "nacional" });
+  const lista = [
+    f("01-01", "Confraternização Universal"), { data: somaDiasISO(pascoa(ano), -2), nome: "Sexta-feira Santa", tipo: "nacional" },
+    f("04-21", "Tiradentes"), f("05-01", "Dia do Trabalho"), f("09-07", "Independência do Brasil"), f("10-12", "Nossa Senhora Aparecida"),
+    f("11-02", "Finados"), f("11-15", "Proclamação da República"), f("11-20", "Dia Nacional de Zumbi e da Consciência Negra"), f("12-25", "Natal"),
+  ].sort((x, y) => x.data.localeCompare(y.data));
+  _cacheNacionais[ano] = lista;
+  return lista;
+}
+let _feriadosManuais = new Map(); // data -> { nome, tipo }
+let _feriadosPromise = null;
+function carregarFeriados(session, forcar = false) {
+  if (!_feriadosPromise || forcar) {
+    _feriadosPromise = sbRequest("feriados?select=data,nome,abrangencia&order=data.asc", session)
+      .then((r) => { _feriadosManuais = new Map((r || []).map((x) => [x.data, { nome: x.nome, tipo: x.abrangencia || "municipal" }])); return r || []; })
+      .catch(() => []);
+  }
+  return _feriadosPromise;
+}
+function comFeriados(session, fn) { return carregarFeriados(session).then(fn); }
+function feriadoDoDia(dataISO) {
+  if (!dataISO) return null;
+  const m = _feriadosManuais.get(dataISO);
+  if (m) return m;
+  return feriadosNacionais(Number(dataISO.slice(0, 4))).find((x) => x.data === dataISO) || null;
+}
+function feriadoAutomatico(dataISO) { return !!dataISO && dataISO >= FERIADO_AUTO_DESDE && !!feriadoDoDia(dataISO); }
+
 function registroFromRow(r) {
   return {
     id: r.id, funcionarioId: r.funcionario_id, data: r.data,
     entrada: (r.hora_entrada || "").slice(0,5), saida: (r.hora_saida || "").slice(0,5),
     entrada2: (r.hora_entrada_2 || "").slice(0,5), saida2: (r.hora_saida_2 || "").slice(0,5),
     entrada3: (r.hora_entrada_3 || "").slice(0,5), saida3: (r.hora_saida_3 || "").slice(0,5),
-    feriado: !!r.feriado, almocoHoras: Number(r.almoco_horas || 0),
+    feriado: !!r.feriado || feriadoAutomatico(r.data), almocoHoras: Number(r.almoco_horas || 0),
     semIntervalo: !!r.sem_intervalo,
     observacao: r.observacao || "",
   };
@@ -608,6 +648,8 @@ function situacaoDoDia(d, lanc, afastsDoMes) {
   if ((lanc?.folgasDatas || []).includes(d)) { const o = String(lanc?.folgasObs?.[d] || "").trim(); return { label: `Folga${o ? " — " + o : ""}`, cor: "#2E7D5B", bg: "#E8F3EC" }; }
   const a = (afastsDoMes || []).find((x) => (x.diasNoMes || []).includes(d));
   if (a) { const t = TIPOS_AFAST[a.tipo] || { label: a.tipo, cor: "#6B7280", bg: "#F3F4F6" }; return { label: t.label, cor: t.cor, bg: t.bg }; }
+  const fer = feriadoDoDia(d);
+  if (fer) return { label: `Feriado · ${fer.nome}`, cor: "#0E5A8A", bg: "#E3F0FA" };
   return null;
 }
 function diasDoMesISO(mes) { const out = []; const { inicio, fimExclusivo } = mesRange(mes); for (let d = inicio; d < fimExclusivo; d = somaDiasISO(d, 1)) out.push(d); return out; }
@@ -1651,6 +1693,92 @@ function TrocarSenhaPonto({ session }) {
 // =========================================================
 // RH · Ponto externo: acessos dos funcionários + aprovação das marcações + lançar no ponto
 // =========================================================
+// RH › Feriados: nacionais entram sozinhos; estaduais e municipais são lançados aqui
+const ABRANGENCIA_FERIADO = { nacional: ["Nacional", "#0E5A8A", "#E3F0FA"], estadual: ["Estadual", "#2E7D5B", "#E8F3EC"], municipal: ["Municipal", "#7A5200", "#FFF3C4"], ponto_facultativo: ["Ponto facultativo", "#6B21A8", "#F3E8FF"], outro: ["Outro", "#374151", "#F3F4F6"] };
+const SUGESTOES_FERIADO_ES = (ano) => [
+  { data: somaDiasISO(pascoa(ano), 8), nome: "Nossa Senhora da Penha (padroeira do ES)", abrangencia: "estadual" },
+  { data: `${ano}-09-08`, nome: "Nossa Senhora da Vitória (padroeira de Vitória)", abrangencia: "municipal" },
+  { data: somaDiasISO(pascoa(ano), -48), nome: "Carnaval (segunda-feira)", abrangencia: "ponto_facultativo" },
+  { data: somaDiasISO(pascoa(ano), -47), nome: "Carnaval (terça-feira)", abrangencia: "ponto_facultativo" },
+  { data: somaDiasISO(pascoa(ano), 60), nome: "Corpus Christi", abrangencia: "ponto_facultativo" },
+];
+function FeriadosView({ session, setErro }) {
+  const [ano, setAno] = useState(Number(hojeSP().slice(0, 4)));
+  const [manuais, setManuais] = useState([]);
+  const [f, setF] = useState({ data: "", nome: "", abrangencia: "municipal" });
+  const carregar = async () => { const r = await carregarFeriados(session, true); setManuais(r); };
+  useEffect(() => { carregar(); }, []); // eslint-disable-line
+  async function adicionar(item) {
+    const x = item || f;
+    if (!x.data || !String(x.nome).trim()) { setErro("Informe a data e o nome do feriado."); return; }
+    if (feriadosNacionais(Number(x.data.slice(0, 4))).some((n) => n.data === x.data)) { setErro("Essa data já é feriado nacional — entra sozinha."); return; }
+    setErro("");
+    try {
+      await sbRequest("feriados?on_conflict=data", session, { method: "POST", body: [{ data: x.data, nome: String(x.nome).trim(), abrangencia: x.abrangencia }], extraHeaders: { Prefer: "resolution=merge-duplicates,return=minimal" } });
+      if (!item) setF({ data: "", nome: "", abrangencia: f.abrangencia });
+      await carregar();
+    } catch (e) { setErro(/feriados/.test(e.message) ? "Falta criar a tabela de feriados no Supabase." : msgSupabase(e)); }
+  }
+  async function excluir(d) {
+    if (!window.confirm(`Tirar o feriado de ${fmtDataBR(d)}?`)) return;
+    try { await sbRequest(`feriados?data=eq.${d}`, session, { method: "DELETE" }); await carregar(); } catch (e) { setErro(msgSupabase(e)); }
+  }
+  const doAno = [...feriadosNacionais(ano), ...manuais.filter((m) => m.data.startsWith(String(ano))).map((m) => ({ ...m, tipo: m.abrangencia, manual: true }))]
+    .sort((a, b) => a.data.localeCompare(b.data));
+  const sugestoes = SUGESTOES_FERIADO_ES(ano).filter((x) => !manuais.some((m) => m.data === x.data));
+  const diaSem = (d) => ["domingo", "segunda", "terça", "quarta", "quinta", "sexta", "sábado"][new Date(d + "T12:00:00").getDay()];
+  return (
+    <div>
+      <Card style={{ padding: 14, marginBottom: 14 }}>
+        <div style={{ fontWeight: 700, color: NAVY }}>Lançar feriado estadual ou municipal</div>
+        <div style={{ fontSize: 12, color: MUTED, margin: "4px 0 10px" }}>Os feriados nacionais já entram sozinhos. Aqui vão os do Espírito Santo, de Vitória ou de outra cidade onde a equipe trabalhe. O dia vira feriado no ponto: horas trabalhadas nele são pagas em dobro.</div>
+        <div style={{ display: "grid", gridTemplateColumns: "150px 1fr 180px auto", gap: 8, alignItems: "end" }}>
+          <Field label="Data"><input type="date" style={inputStyle} value={f.data} onChange={(e) => setF({ ...f, data: e.target.value })} /></Field>
+          <Field label="Nome"><input style={inputStyle} value={f.nome} onChange={(e) => setF({ ...f, nome: e.target.value })} placeholder="Ex.: Aniversário de Vila Velha" /></Field>
+          <Field label="Tipo">
+            <select style={inputStyle} value={f.abrangencia} onChange={(e) => setF({ ...f, abrangencia: e.target.value })}>
+              <option value="municipal">Municipal</option><option value="estadual">Estadual</option><option value="ponto_facultativo">Ponto facultativo</option><option value="outro">Outro</option>
+            </select>
+          </Field>
+          <button onClick={() => adicionar()} style={{ ...btnPrimary, height: 38 }}><Plus size={15} /> Lançar</button>
+        </div>
+        {sugestoes.length > 0 && (
+          <div style={{ marginTop: 10, fontSize: 12 }}>
+            <span style={{ color: MUTED }}>Sugestões para {ano} (clique para lançar): </span>
+            {sugestoes.map((x) => <button key={x.data} onClick={() => adicionar(x)} style={{ ...btnGhostSmall, fontSize: 11, margin: "2px 4px 2px 0" }}>{fmtDataBR(x.data).slice(0, 5)} · {x.nome}</button>)}
+          </div>
+        )}
+      </Card>
+      <Card style={{ padding: 0, overflow: "hidden" }}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "10px 14px" }}>
+          <b style={{ color: NAVY }}>Feriados de {ano}</b>
+          <div style={{ display: "flex", gap: 6 }}>
+            <button onClick={() => setAno(ano - 1)} style={btnGhostSmall}>← {ano - 1}</button>
+            <button onClick={() => setAno(ano + 1)} style={btnGhostSmall}>{ano + 1} →</button>
+          </div>
+        </div>
+        <table style={{ width: "100%", borderCollapse: "collapse" }}>
+          <thead><tr style={{ background: "#F4F6FA" }}><th style={thS}>Data</th><th style={thS}>Feriado</th><th style={thS}>Tipo</th><th style={thS}></th></tr></thead>
+          <tbody>
+            {doAno.map((x) => {
+              const t = ABRANGENCIA_FERIADO[x.tipo] || ABRANGENCIA_FERIADO.outro;
+              return (
+                <tr key={x.data + x.nome} style={{ borderTop: `1px solid ${BORDER}` }}>
+                  <td style={{ ...tdS, whiteSpace: "nowrap" }}><b>{fmtDataBR(x.data)}</b> <span style={{ fontSize: 11, color: MUTED }}>{diaSem(x.data)}</span></td>
+                  <td style={tdS}>{x.nome}</td>
+                  <td style={tdS}><span style={{ fontSize: 11, fontWeight: 700, color: t[1], background: t[2], borderRadius: 8, padding: "2px 8px" }}>{t[0]}</span>{!x.manual && <span style={{ fontSize: 11, color: MUTED }}> · automático</span>}</td>
+                  <td style={{ ...tdS, textAlign: "right" }}>{x.manual && <button onClick={() => excluir(x.data)} style={{ background: "none", border: "none", color: DANGER, cursor: "pointer" }}><Trash2 size={14} /></button>}</td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+        <div style={{ padding: "8px 14px", fontSize: 11, color: MUTED }}>Ponto facultativo (Carnaval, Corpus Christi) só vira feriado no ponto se for lançado aqui. No cálculo das horas, os feriados valem automaticamente a partir de {fmtDataBR(FERIADO_AUTO_DESDE)}; antes disso vale só o que foi marcado no lançamento do dia.</div>
+      </Card>
+    </div>
+  );
+}
+
 function PontoExternoRHView({ session, setErro, funcionarios }) {
   const [mes, setMes] = useState(hojeSP().slice(0, 7));
   const [filtroFunc, setFiltroFunc] = useState("todos");
@@ -1671,7 +1799,7 @@ function PontoExternoRHView({ session, setErro, funcionarios }) {
       const fimMais = new Date(fimMes + "T12:00:00"); fimMais.setDate(fimMais.getDate() + 1);
       const [m, r, p] = await Promise.all([
         sbRequest(`ponto_externo?select=*&registrado_em=gte.${ini}T00:00:00-03:00&registrado_em=lt.${fimMais.toISOString().slice(0, 10)}T05:00:00-03:00&order=registrado_em.asc&limit=5000`, session),
-        sbRequest(`registros_ponto?select=*&data=gte.${ini}&data=lt.${fimMes}`, session),
+        comFeriados(session, () => sbRequest(`registros_ponto?select=*&data=gte.${ini}&data=lt.${fimMes}`, session)),
         sbRequest("perfis?select=id,funcionario_id,bloqueado,email&tipo=eq.funcionario", session),
       ]);
       // ajustes podem apontar para outro mês: busca também pelos horários informados
@@ -2394,6 +2522,7 @@ function RecursosHumanosView({
     { id: "ferias", label: "Férias" },
     { id: "banco", label: "Banco de horas" },
     { id: "externo", label: "Ponto externo (celular)" },
+    { id: "feriados", label: "Feriados" },
   ];
 
   return (
@@ -2416,6 +2545,7 @@ function RecursosHumanosView({
       </div>
 
       {subtab === "externo" && <PontoExternoRHView session={session} setErro={setErro} funcionarios={funcionarios} />}
+      {subtab === "feriados" && <FeriadosView session={session} setErro={setErro} />}
       {subtab === "cargos" && (
         <CargosView cargos={cargos} setCargos={setCargos} session={session} setErro={setErro} />
       )}
@@ -2476,7 +2606,7 @@ function BancoHorasView({ funcionarios, cargos, lancamentos, mesRef, setMesRef, 
   useEffect(() => {
     const { inicio, fimExclusivo } = mesRange(mesRef);
     const fx = faixaSemanasInteiras(inicio, somaDiasISO(fimExclusivo, -1));
-    sbRequest(`registros_ponto?select=*&data=gte.${fx.ini}&data=lte.${fx.fim}`, session)
+    comFeriados(session, () => sbRequest(`registros_ponto?select=*&data=gte.${fx.ini}&data=lte.${fx.fim}`, session))
       .then((rows) => setRegs((rows || []).map(registroFromRow))).catch((e) => setErro(e.message));
   }, [mesRef]); // eslint-disable-line
 
@@ -3134,7 +3264,7 @@ function LancamentosView({ funcionarios, cargos, lancamentos, setLancamentos, me
     const { inicio, fimExclusivo } = mesRange(mesRef);
     const fx = faixaSemanasInteiras(inicio, somaDiasISO(fimExclusivo, -1));
     setCarregandoRegistros(true);
-    sbRequest(`registros_ponto?select=*&funcionario_id=eq.${selId}&data=gte.${fx.ini}&data=lte.${fx.fim}&order=data.asc`, session)
+    comFeriados(session, () => sbRequest(`registros_ponto?select=*&funcionario_id=eq.${selId}&data=gte.${fx.ini}&data=lte.${fx.fim}&order=data.asc`, session))
       .then((rows) => setRegistros((rows || []).map(registroFromRow)))
       .catch((e) => setErro(e.message))
       .finally(() => setCarregandoRegistros(false));
@@ -3296,7 +3426,7 @@ function LancamentosView({ funcionarios, cargos, lancamentos, setLancamentos, me
             <h3 style={{ marginTop: 0, fontSize: 14, color: MUTED, fontWeight: 600, textTransform: "uppercase", letterSpacing: 0.5 }}>Bater ponto do dia</h3>
             <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr auto", gap: 10, alignItems: "end" }}>
               <Field label="Data">
-                <input type="date" style={inputStyle} value={pontoForm.data} onChange={(e) => setPontoForm({ ...pontoForm, data: e.target.value })} />
+                <input type="date" style={inputStyle} value={pontoForm.data} onChange={(e) => { const d = e.target.value; const fer = feriadoDoDia(d); setPontoForm({ ...pontoForm, data: d, feriado: fer ? true : (feriadoDoDia(pontoForm.data) ? false : pontoForm.feriado) }); }} />
               </Field>
               <Field label="Entrada">
                 <input type="time" style={inputStyle} value={pontoForm.entrada} onChange={(e) => setPontoForm({ ...pontoForm, entrada: e.target.value })} />
@@ -3306,7 +3436,7 @@ function LancamentosView({ funcionarios, cargos, lancamentos, setLancamentos, me
               </Field>
               <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, color: MUTED, paddingBottom: 9 }}>
                 <input type="checkbox" checked={pontoForm.feriado} onChange={(e) => setPontoForm({ ...pontoForm, feriado: e.target.checked })} />
-                Feriado
+                Feriado{feriadoDoDia(pontoForm.data) && <span style={{ color: NAVY, fontWeight: 600 }}> · 🎉 {feriadoDoDia(pontoForm.data).nome}</span>}
               </label>
             </div>
 
@@ -3698,7 +3828,7 @@ function RelatoriosView({ funcionarios, cargos, lancamentos, mesRef, setMesRef, 
     const { inicio, fimExclusivo } = mesRange(mesRef);
     const fx = faixaSemanasInteiras(inicio, somaDiasISO(fimExclusivo, -1));
     setCarregando(true);
-    sbRequest(`registros_ponto?select=*&data=gte.${fx.ini}&data=lte.${fx.fim}`, session)
+    comFeriados(session, () => sbRequest(`registros_ponto?select=*&data=gte.${fx.ini}&data=lte.${fx.fim}`, session))
       .then((rows) => setRegistrosSemanas((rows || []).map(registroFromRow)))
       .catch((e) => setErro(e.message))
       .finally(() => setCarregando(false));
@@ -4035,7 +4165,7 @@ function ConsultaView({ funcionarios, cargos, lancamentos, session, setErro }) {
     if (!selId || !dataInicio || !dataFim) return;
     setCarregando(true);
     const fx = faixaSemanasInteiras(dataInicio, dataFim);
-    sbRequest(`registros_ponto?select=*&funcionario_id=eq.${selId}&data=gte.${fx.ini}&data=lte.${fx.fim}&order=data.asc`, session)
+    comFeriados(session, () => sbRequest(`registros_ponto?select=*&funcionario_id=eq.${selId}&data=gte.${fx.ini}&data=lte.${fx.fim}&order=data.asc`, session))
       .then((rows) => setRegistros((rows || []).map(registroFromRow)))
       .catch((e) => setErro(e.message))
       .finally(() => setCarregando(false));
