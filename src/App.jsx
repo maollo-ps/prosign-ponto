@@ -5610,6 +5610,7 @@ function ComposicaoOrcamentoView({ orcamentoId, session, setErro, onVoltar }) {
     .then((r) => { setVersoes(r || []); setSemTabela(false); })
     .catch((e) => { if (/orcamento_versoes/.test(e.message)) setSemTabela(true); });
   useEffect(() => { carregarVersoes(); }, [orcamentoId]); // eslint-disable-line
+  useEffect(() => { const h = () => carregarVersoes(); window.addEventListener("psv-versoes", h); return () => window.removeEventListener("psv-versoes", h); }, [orcamentoId]); // eslint-disable-line
 
   async function guardar() {
     setGravando(true); setErro("");
@@ -5676,6 +5677,10 @@ function ComposicaoOrcamentoBase({ orcamentoId, session, setErro, onVoltar, vers
   const [custoM2, setCustoM2] = useState(null);
   useEffect(() => { carregarCustoM2(session).then((r) => setCustoM2(r?.total ? Number(r.total) : null)); }, []); // eslint-disable-line
   const custoM2Txt = custoM2 ? custoM2.toFixed(2).replace(".", ",") : "";
+  // orçamento já aprovado: ao mudar custos, pergunta se mantém o valor enviado ao cliente (a margem muda) ou se muda o valor (guarda a versão anterior)
+  const [pergValor, setPergValor] = useState(null);
+  const perguntarValor = (aprovado, novo) => new Promise((resolve) => setPergValor({ aprovado, novo, resolve }));
+  const responderValor = (r) => { pergValor?.resolve(r); setPergValor(null); };
   const [salvando, setSalvando] = useState(false);
   const [salvo, setSalvo] = useState(false);
   const [orc, setOrc] = useState(null);
@@ -5841,6 +5846,24 @@ function ComposicaoOrcamentoBase({ orcamentoId, session, setErro, onVoltar, vers
     setSalvando(true);
     setErro("");
     try {
+      const statusAprovado = ["aprovado", "autorizado_faturamento"].includes(orc?.status);
+      const valorAntes = Number(orc?.valor || 0);
+      const valorNovoCalc = Math.round(calc.precoFinal * 100) / 100;
+      let ajusteSalvar = numBR(ajuste);
+      let escolhaValor = null;
+      if (statusAprovado && orc?.tem_composicao && itens.length > 0 && valorAntes > 0 && Math.abs(valorNovoCalc - valorAntes) > 0.009) {
+        escolhaValor = await perguntarValor(valorAntes, valorNovoCalc);
+        if (!escolhaValor) { setSalvando(false); return; }
+        if (escolhaValor === "manter") {
+          // o valor enviado fica igual: a diferença vai para o ajuste e a margem real muda
+          ajusteSalvar = Math.round((numBR(ajuste) + (valorAntes - valorNovoCalc)) * 100) / 100;
+          setAjuste(String(ajusteSalvar).replace(".", ","));
+        } else {
+          // guarda como estava antes (o que está gravado no banco) e segue com o valor novo
+          await sbRequest("rpc/criar_versao_orcamento", session, { method: "POST", body: { oid: orcamentoId, descricao: `Antes da mudança de valor (${brl(valorAntes)} → ${brl(valorNovoCalc)})`, nome: meuNomeComp || null } });
+          try { window.dispatchEvent(new Event("psv-versoes")); } catch { /* ok */ }
+        }
+      }
       if (itens.length > 0) {
         const body = itens.map((i, idx) => ({
           id: i.id, orcamento_id: orcamentoId, categoria: i.categoria, descricao: i.descricao || null,
@@ -5858,7 +5881,7 @@ function ComposicaoOrcamentoBase({ orcamentoId, session, setErro, onVoltar, vers
       // Proteção: orçamento que veio com valor (importado / lançado sem composição) NÃO pode ser zerado
       // só porque alguém abriu a composição e salvou sem itens.
       const valorAtual = Number(orc?.valor || 0);
-      const valorComposicao = Math.round(calc.precoFinal * 100) / 100;
+      const valorComposicao = escolhaValor === "manter" ? valorAtual : Math.round(calc.precoFinal * 100) / 100;
       let usarComposicao = itens.length > 0;
       if (usarComposicao && !orc?.tem_composicao && valorAtual > 0 && Math.abs(valorComposicao - valorAtual) > 0.009) {
         usarComposicao = window.confirm(
@@ -5873,8 +5896,9 @@ function ComposicaoOrcamentoBase({ orcamentoId, session, setErro, onVoltar, vers
           numero_or: numeroOr || null,
           bv_pct: params.bv, simples_pct: params.simples, comissao_pct: params.comissao, margem_pct: params.margem,
           margem_modo: modoMargem, markup_pct: modoMargem === "custo" ? markupF : null,
-          ajuste: numBR(ajuste), desconto_final: descFinalR, mostrar_desconto: !!mostrarDesc,
+          ajuste: ajusteSalvar, desconto_final: descFinalR, mostrar_desconto: !!mostrarDesc,
           ...(usarComposicao ? { tem_composicao: true, valor: valorComposicao } : {}),
+          ...(escolhaValor === "mudar" ? { valor_aprovado: valorComposicao } : {}),
         },
       });
       if (!usarComposicao && valorAtual > 0 && itens.length === 0) {
@@ -6061,6 +6085,24 @@ function ComposicaoOrcamentoBase({ orcamentoId, session, setErro, onVoltar, vers
 
   return (
     <div>
+      {pergValor && createPortal(
+        <div style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,.45)", zIndex: 1000, display: "flex", alignItems: "center", justifyContent: "center", padding: 16 }}>
+          <div style={{ background: "#fff", borderRadius: 12, maxWidth: 520, width: "100%", padding: 20, boxShadow: "0 20px 50px rgba(0,0,0,.3)" }}>
+            <div style={{ fontWeight: 800, fontSize: 16, color: NAVY }}>Este orçamento já foi aprovado</div>
+            <div style={{ fontSize: 13, marginTop: 8, lineHeight: 1.5 }}>
+              O cliente aprovou <b>{brl(pergValor.aprovado)}</b>. Com os custos de agora, a composição daria <b>{brl(pergValor.novo)}</b> ({pergValor.novo > pergValor.aprovado ? "+" : ""}{brl(pergValor.novo - pergValor.aprovado)}).
+            </div>
+            <button onClick={() => responderValor("manter")} style={{ ...btnPrimary, width: "100%", marginTop: 14, justifyContent: "center", flexDirection: "column", alignItems: "center", display: "flex", padding: "10px 12px" }}>
+              <span>Manter {brl(pergValor.aprovado)} e só registrar os custos</span>
+              <span style={{ fontSize: 11, fontWeight: 400, opacity: 0.85 }}>o valor do cliente não muda; a margem é recalculada</span>
+            </button>
+            <button onClick={() => responderValor("mudar")} style={{ ...btnGhostSmall, width: "100%", marginTop: 8, padding: "10px 12px", display: "flex", flexDirection: "column", alignItems: "center", borderColor: GOLD, color: TEXT }}>
+              <span style={{ fontWeight: 700 }}>Mudar o valor para {brl(pergValor.novo)}</span>
+              <span style={{ fontSize: 11, color: MUTED }}>o orçamento como está hoje fica guardado como versão anterior</span>
+            </button>
+            <button onClick={() => responderValor(null)} style={{ background: "none", border: "none", color: MUTED, width: "100%", marginTop: 10, cursor: "pointer", fontSize: 13 }}>Cancelar (não salvar)</button>
+          </div>
+        </div>, document.body)}
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 14, flexWrap: "wrap", gap: 10 }}>
         <button onClick={onVoltar} style={btnGhostSmall}>{versao ? "← Voltar para a versão atual" : "← Voltar aos orçamentos"}</button>
         <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
@@ -6167,6 +6209,12 @@ function ComposicaoOrcamentoBase({ orcamentoId, session, setErro, onVoltar, vers
         {calc.divisor <= 0 && (
           <div style={{ background: "#FDECEC", color: DANGER, padding: 10, fontSize: 12 }}>
             A soma de margem + BV + Simples + comissão chegou a 100% ou mais (ou o markup ficou alto demais para os impostos) — não dá pra calcular o preço de venda.
+          </div>
+        )}
+        {!versao && ["aprovado", "autorizado_faturamento", "faturado"].includes(orc?.status) && Number(orc?.valor) > 0 && (
+          <div style={{ background: "#EEF2F8", color: NAVY, padding: "8px 12px", fontSize: 12, borderBottom: `1px solid ${BORDER}` }}>
+            ✅ Aprovado por <b>{brl(Number(orc.valor))}</b>{orc.aprovado_em ? ` em ${fmtDataBR(orc.aprovado_em)}` : ""} · margem real com esse valor <b>{((1 - (calc.total6 + Number(orc.valor) * calc.impostosPct) / Number(orc.valor)) * 100).toFixed(1).replace(".", ",")}%</b>
+            {Math.abs(calc.precoFinal - Number(orc.valor)) > 0.009 && <span style={{ color: "#8A5A00" }}> · com os custos de agora daria {brl(calc.precoFinal)} — ao salvar, o sistema pergunta se mantém o valor</span>}
           </div>
         )}
         {markupBaixo(calc) && (
