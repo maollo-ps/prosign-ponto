@@ -674,8 +674,11 @@ function afastamentosNoMes(lancamentos, funcId, mesRef, atuaisDoMes) {
 //   - atraso na entrada (1ª batida depois do início do horário);
 //   - saída antecipada (última batida antes do fim do horário);
 //   - almoço além de 1 hora (intervalo real entre os turnos, que pode ser 12:30–13:30, por exemplo).
-// Tolerância: se a soma do dia for de até 10 minutos, não desconta nada; passou de 10, desconta o total.
-const TOLERANCIA_ATRASO_MIN = 10;
+// Tolerância do art. 58, § 1º, da CLT: variação de até 5 minutos por marcação não desconta, desde que a soma do dia
+// não passe de 10 minutos. Se alguma marcação passar de 5 min ou o dia passar de 10, desconta o total (Súmula 366 do TST).
+const TOLERANCIA_ATRASO_MIN = 10; // limite diário
+const TOLERANCIA_MARCACAO_MIN = 5; // por marcação
+const HORARIO_5X2 = { inicio: "09:00", fim: "18:24", almocoMin: 60 };
 function detalheAtrasoDia(r) {
   const vazio = { entrada: 0, saida: 0, almoco: 0, curto: 0, total: 0 };
   if (!r?.data || !r.entrada || !diaTemHorarioFixo(r.data, r.feriado)) return vazio;
@@ -684,7 +687,14 @@ function detalheAtrasoDia(r) {
     const temSaida = r.entrada3 ? r.saida3 : r.entrada2 ? r.saida2 : r.saida;
     if (!temSaida) return vazio;
     const curto = Math.max(0, JORNADA_5X2_MIN - minutosTrabalhados5x2(r).length);
-    return { ...vazio, curto, total: curto };
+    if (!curto) return vazio;
+    // variação de cada marcação em relação ao horário da escala (09:00–18:24, 1h de almoço), para a tolerância
+    const e1 = toMin(r.entrada);
+    const entrada = Math.max(0, e1 - toMin(HORARIO_5X2.inicio));
+    const saida = Math.max(0, toMin(HORARIO_5X2.fim) - toMin(temSaida));
+    let almoco = 0;
+    if (r.entrada2 && r.saida) almoco = Math.max(0, toMin(r.entrada2) - toMin(r.saida) - HORARIO_5X2.almocoMin);
+    return { ...vazio, entrada, saida, almoco, curto, total: curto };
   }
   const h = HORARIOS_SEMANA[new Date(r.data + "T00:00:00").getDay()];
   if (!h) return vazio;
@@ -718,9 +728,13 @@ function detalheAtrasoDia(r) {
   const total = entrada + saida + almoco;
   return { entrada, saida, almoco, total };
 }
+// dentro da tolerância do art. 58, § 1º: cada marcação até 5 min e o dia até 10 min
+function dentroTolerancia(d) {
+  return d.total <= TOLERANCIA_ATRASO_MIN && [d.entrada, d.saida, d.almoco].every((m) => (m || 0) <= TOLERANCIA_MARCACAO_MIN);
+}
 function atrasoDoDia(r) {
   const d = detalheAtrasoDia(r);
-  return d.total > TOLERANCIA_ATRASO_MIN ? d.total / 60 : 0;
+  return d.total > 0 && !dentroTolerancia(d) ? d.total / 60 : 0;
 }
 function calcularAtrasosMes(registros, excluir) {
   const dias = [];
@@ -3660,7 +3674,7 @@ function LancamentosView({ funcionarios, cargos, lancamentos, setLancamentos, me
                       const partes = [d.det?.entrada ? `entrada ${d.det.entrada}min` : "", d.det?.almoco ? `almoço +${d.det.almoco}min` : "", d.det?.saida ? `saída ${d.det.saida}min` : "", d.det?.curto ? `faltaram ${d.det.curto}min das 8h24` : ""].filter(Boolean).join(", ");
                       return `${fmtDiaMes(d.data)} ${decimalToHHMM(d.horas)}${partes ? ` (${partes})` : ""}`;
                     }).join(" · ")}
-                    <div style={{ marginTop: 2 }}>Tolerância: até {TOLERANCIA_ATRASO_MIN} min por dia (entrada + almoço + saída) não desconta; passou disso, desconta tudo.</div>
+                    <div style={{ marginTop: 2 }}>Tolerância (art. 58, § 1º, da CLT): até {TOLERANCIA_MARCACAO_MIN} min por marcação, com no máximo {TOLERANCIA_ATRASO_MIN} min no dia, não desconta. Se uma marcação passar de {TOLERANCIA_MARCACAO_MIN} min ou o dia passar de {TOLERANCIA_ATRASO_MIN}, desconta o total do dia.</div>
                   </div>
                 )}
               </Field>
