@@ -13834,6 +13834,7 @@ function FinanceiroView({ session, setErro }) {
     { id: "conferencia", label: "Conferência a receber" },
     { id: "ordens", label: "Ordens de pagamento" },
     { id: "lancamentos", label: "Lançamentos" },
+    { id: "conciliacao", label: "Conciliação bancária" },
     { id: "caixa", label: "Fluxo de caixa" },
     { id: "relatorios", label: "Relatórios" },
     { id: "plano", label: "Plano de contas" },
@@ -13855,12 +13856,282 @@ function FinanceiroView({ session, setErro }) {
       {subtab === "conferencia" && <ConferenciaReceberView session={session} setErro={setErro} />}
       {subtab === "inicio" && <FinanceiroInicioView session={session} setErro={setErro} irPara={setSubtab} />}
       {subtab === "ordens" && <OrdensPagamentoFinanceiroView session={session} setErro={setErro} />}
-      {!["faturamento", "ordens", "inicio", "afaturar", "conferencia"].includes(subtab) && carregandoCentros && <div style={{ color: MUTED, fontSize: 13 }}>Carregando...</div>}
+      {subtab === "conciliacao" && <ConciliacaoBancariaView session={session} setErro={setErro} />}
+      {!["faturamento", "ordens", "inicio", "afaturar", "conferencia", "conciliacao"].includes(subtab) && carregandoCentros && <div style={{ color: MUTED, fontSize: 13 }}>Carregando...</div>}
       {subtab === "lancamentos" && !carregandoCentros && <LancamentosFinView session={session} setErro={setErro} centros={centros} />}
       {subtab === "caixa" && <CaixaFinView session={session} setErro={setErro} />}
       {subtab === "relatorios" && !carregandoCentros && <RelatoriosFinView session={session} setErro={setErro} centros={centros} />}
       {subtab === "importar" && !carregandoCentros && <ImportarFinView session={session} setErro={setErro} centros={centros} />}
       {subtab === "plano" && !carregandoCentros && <PlanoContasFinView session={session} setErro={setErro} centros={centros} recarregar={carregarCentros} />}
+    </div>
+  );
+}
+
+// =========================================================
+// Financeiro › Conciliação bancária: extrato OFX do banco × lançamentos do sistema
+// =========================================================
+const CONTAS_CONCILIACAO = [
+  { id: "SIC PRO -SICCOB PROSIGN", label: "Sicoob Prosign" },
+  { id: "SIC VS -SICOOB VS", label: "Sicoob VS" },
+];
+const CONCILIACAO_INICIO = "2027-01-01";
+function lerOFX(texto) {
+  const tag = (bloco, t) => { const m = bloco.match(new RegExp(`<${t}>([^<\\r\\n]*)`, "i")); return m ? m[1].trim() : ""; };
+  const data8 = (s) => (s && s.length >= 8 ? `${s.slice(0, 4)}-${s.slice(4, 6)}-${s.slice(6, 8)}` : "");
+  const num = (s) => Number(String(s || "").replace(",", ".")) || 0;
+  const blocos = texto.split(/<STMTTRN>/i).slice(1).map((b) => b.split(/<\/STMTTRN>/i)[0]);
+  const linhas = blocos.map((b, i) => {
+    const data = data8(tag(b, "DTPOSTED"));
+    const valor = Math.round(num(tag(b, "TRNAMT")) * 100) / 100;
+    const memo = tag(b, "MEMO"), nome = tag(b, "NAME");
+    const descricao = [nome, memo].filter((x, k, a) => x && a.indexOf(x) === k).join(" — ");
+    const fitid = tag(b, "FITID") || `${data}|${valor}|${descricao}|${i}`;
+    return { data, valor, descricao, fitid, documento: tag(b, "CHECKNUM") || tag(b, "REFNUM") || null, tipo_ofx: tag(b, "TRNTYPE") || null };
+  }).filter((l) => l.data && l.valor);
+  const lb = texto.match(/<LEDGERBAL>([\s\S]*?)(<\/LEDGERBAL>|<AVAILBAL>|$)/i);
+  const saldo = lb ? { valor: num(tag(lb[1], "BALAMT")), data: data8(tag(lb[1], "DTASOF")) } : null;
+  return { linhas, saldo, conta: tag(texto, "ACCTID"), banco: tag(texto, "BANKID") };
+}
+function ConciliacaoBancariaView({ session, setErro }) {
+  const hoje = hojeSP();
+  const [conta, setConta] = useState(CONTAS_CONCILIACAO[0].id);
+  const [mes, setMes] = useState(hoje.slice(0, 7) < CONCILIACAO_INICIO.slice(0, 7) ? CONCILIACAO_INICIO.slice(0, 7) : hoje.slice(0, 7));
+  const [linhas, setLinhas] = useState(null);
+  const [lancs, setLancs] = useState([]);
+  const [vinculados, setVinculados] = useState(new Set());
+  const [msg, setMsg] = useState("");
+  const [ocupado, setOcupado] = useState("");
+  const [escolhendo, setEscolhendo] = useState(null);
+  const [busca, setBusca] = useState("");
+  const [filtro, setFiltro] = useState("pendentes");
+  const inputRef = useRef(null);
+  const { inicio, fimExclusivo } = mesRange(mes);
+  const fim = somaDiasISO(fimExclusivo, -1);
+  const contaLabel = CONTAS_CONCILIACAO.find((c) => c.id === conta)?.label || conta;
+  const q = (v) => `"${String(v).replace(/"/g, '\\"')}"`;
+
+  async function carregar() {
+    setLinhas(null);
+    try {
+      const ini2 = somaDiasISO(inicio, -25), fim2 = somaDiasISO(fim, 25);
+      const [ext, ls, vinc] = await Promise.all([
+        sbRequest(`extrato_bancario?select=*&conta=eq.${encodeURIComponent(conta)}&data=gte.${inicio}&data=lte.${fim}&order=data.asc,valor.asc`, session),
+        sbRequest(`lancamentos_fin?select=id,tipo,empresa,historico,fornecedor_cliente,valor,valor_pago,vencimento,pagamento,situacao,banco,numero_conta,parcela_num,parcela_total&and=(or(banco.eq.${encodeURIComponent(q(conta))},banco.is.null),or(and(pagamento.gte.${ini2},pagamento.lte.${fim2}),and(situacao.in.(aberta,vencida),vencimento.gte.${ini2},vencimento.lte.${fim2})))&limit=5000`, session),
+        sbRequest(`extrato_bancario?select=lancamento_id&lancamento_id=not.is.null&data=gte.${somaDiasISO(inicio, -60)}&limit=10000`, session),
+      ]);
+      setLinhas(ext || []); setLancs(ls || []); setVinculados(new Set((vinc || []).map((v) => v.lancamento_id)));
+    } catch (e) { setErro(/extrato_bancario/.test(e.message) ? "Falta criar a tabela do extrato no Supabase." : msgSupabase(e)); setLinhas([]); }
+  }
+  useEffect(() => { carregar(); }, [conta, mes]); // eslint-disable-line
+
+  async function importar(file) {
+    if (!file) return;
+    setMsg(""); setErro("");
+    try {
+      const buf = await file.arrayBuffer();
+      // arquivo em UTF-8 de verdade abre direto; o que não for (o normal do OFX dos bancos) é lido como Windows-1252
+      let txt;
+      try { txt = new TextDecoder("utf-8", { fatal: true }).decode(buf); } catch { txt = new TextDecoder("windows-1252").decode(buf); }
+      const ofx = lerOFX(txt);
+      if (!ofx.linhas.length) { setErro("Não encontrei lançamentos nesse arquivo. Confira se é o extrato em OFX."); return; }
+      const validas = ofx.linhas.filter((l) => l.data >= CONCILIACAO_INICIO);
+      const antes = ofx.linhas.length - validas.length;
+      if (validas.length) {
+        for (let k = 0; k < validas.length; k += 200) {
+          await sbRequest("extrato_bancario?on_conflict=conta,fitid", session, { method: "POST", body: validas.slice(k, k + 200).map((l) => ({ ...l, conta, importado_por: session?.user?.email || null })), extraHeaders: { Prefer: "resolution=ignore-duplicates,return=minimal" } });
+        }
+      }
+      const meses = [...new Set(validas.map((l) => l.data.slice(0, 7)))].sort();
+      setMsg(`${validas.length} movimentos lidos do arquivo${ofx.conta ? ` (conta ${ofx.conta})` : ""} e guardados em ${contaLabel}. Os que já estavam importados foram ignorados.${antes ? ` ${antes} anteriores a ${fmtDataBR(CONCILIACAO_INICIO)} ficaram de fora.` : ""}${ofx.saldo ? ` Saldo do banco em ${fmtDataBR(ofx.saldo.data)}: ${brl(ofx.saldo.valor)}.` : ""}`);
+      if (meses.length && !meses.includes(mes)) setMes(meses[meses.length - 1]); else carregar();
+    } catch (e) { setErro(msgSupabase(e)); }
+    finally { if (inputRef.current) inputRef.current.value = ""; }
+  }
+
+  // ----- pares sugeridos -----
+  const valorLanc = (l) => (l.situacao === "quitada" ? Number(l.valor_pago || l.valor) : Number(l.valor));
+  const dias = (a, b) => Math.abs((new Date(a + "T12:00:00") - new Date(b + "T12:00:00")) / 86400000);
+  const usadosNaTela = new Set((linhas || []).map((x) => x.lancamento_id).filter(Boolean));
+  const livres = lancs.filter((l) => !vinculados.has(l.id) && !usadosNaTela.has(l.id));
+  const sugestoes = new Map();
+  {
+    const tomados = new Set();
+    (linhas || []).filter((x) => !x.lancamento_id && !x.ignorado).forEach((x) => {
+      const tipo = x.valor < 0 ? "pagar" : "receber";
+      const alvo = Math.abs(Number(x.valor));
+      const cand = livres.filter((l) => !tomados.has(l.id) && l.tipo === tipo && Math.abs(valorLanc(l) - alvo) < 0.011)
+        .map((l) => ({ l, d: l.situacao === "quitada" ? (l.pagamento ? dias(l.pagamento, x.data) : 99) : dias(l.vencimento, x.data) }))
+        .filter((c) => (c.l.situacao === "quitada" ? c.d <= 4 : c.d <= 10))
+        .sort((a, b) => a.d - b.d || (a.l.banco ? -1 : 1));
+      if (cand.length) { sugestoes.set(x.id, cand[0].l); tomados.add(cand[0].l.id); }
+    });
+  }
+
+  async function vincular(x, l) {
+    setOcupado(x.id); setErro("");
+    try {
+      if (l.situacao !== "quitada") {
+        const pago = Math.abs(Number(x.valor));
+        const dif = Math.round((pago - Number(l.valor)) * 100) / 100;
+        await sbRequest(`lancamentos_fin?id=eq.${l.id}`, session, { method: "PATCH", body: { situacao: "quitada", pagamento: x.data, valor_pago: pago, banco: conta, ...(dif > 0 ? { juros: dif } : dif < 0 ? { desconto: -dif } : {}) } });
+      } else if (!l.banco) {
+        await sbRequest(`lancamentos_fin?id=eq.${l.id}`, session, { method: "PATCH", body: { banco: conta } });
+      }
+      await sbRequest(`extrato_bancario?id=eq.${x.id}`, session, { method: "PATCH", body: { lancamento_id: l.id, ignorado: false, conciliado_em: new Date().toISOString(), conciliado_por: session?.user?.email || null } });
+      setEscolhendo(null); setBusca("");
+      await carregar();
+    } catch (e) { setErro(/duplicate|unique/i.test(e.message) ? "Esse lançamento já está conciliado com outra linha do extrato." : msgSupabase(e)); }
+    finally { setOcupado(""); }
+  }
+  async function confirmarTodas() {
+    const pares = (linhas || []).filter((x) => sugestoes.has(x.id));
+    if (!pares.length || !window.confirm(`Confirmar as ${pares.length} sugestões? Os boletos em aberto recebem baixa com a data e o valor do banco.`)) return;
+    for (const x of pares) { await vincular(x, sugestoes.get(x.id)); } // eslint-disable-line no-await-in-loop
+  }
+  async function ignorar(x) {
+    const obs = window.prompt("Motivo (ex.: tarifa bancária, transferência entre contas, aplicação):", x.valor < 0 ? "Tarifa bancária" : "Transferência entre contas");
+    if (obs === null) return;
+    try { await sbRequest(`extrato_bancario?id=eq.${x.id}`, session, { method: "PATCH", body: { ignorado: true, obs: obs.trim() || null, conciliado_em: new Date().toISOString(), conciliado_por: session?.user?.email || null } }); carregar(); }
+    catch (e) { setErro(msgSupabase(e)); }
+  }
+  async function desfazer(x) {
+    if (!window.confirm("Desfazer a conciliação desta linha? A baixa do lançamento não é desfeita — se precisar, estorne em Lançamentos.")) return;
+    try { await sbRequest(`extrato_bancario?id=eq.${x.id}`, session, { method: "PATCH", body: { lancamento_id: null, ignorado: false, obs: null, conciliado_em: null, conciliado_por: null } }); carregar(); }
+    catch (e) { setErro(msgSupabase(e)); }
+  }
+
+  const porId = new Map(lancs.map((l) => [l.id, l]));
+  const lista = linhas || [];
+  const conciliadas = lista.filter((x) => x.lancamento_id || x.ignorado);
+  const pendentes = lista.filter((x) => !x.lancamento_id && !x.ignorado);
+  const mostrar = filtro === "todas" ? lista : filtro === "conciliadas" ? conciliadas : pendentes;
+  const entradas = lista.filter((x) => x.valor > 0).reduce((s, x) => s + Number(x.valor), 0);
+  const saidas = lista.filter((x) => x.valor < 0).reduce((s, x) => s + Number(x.valor), 0);
+  const sugeridos = new Set([...sugestoes.values()].map((l) => l.id));
+  const semExtrato = lancs.filter((l) => l.situacao === "quitada" && l.banco === conta && l.pagamento >= inicio && l.pagamento <= fim && !vinculados.has(l.id) && !usadosNaTela.has(l.id) && !sugeridos.has(l.id));
+  const descLanc = (l) => [l.fornecedor_cliente, l.historico].filter(Boolean).join(" — ") + (l.parcela_total > 1 ? ` (${l.parcela_num}/${l.parcela_total})` : "");
+  const candidatosManuais = (x) => {
+    const tipo = x.valor < 0 ? "pagar" : "receber";
+    const alvo = Math.abs(Number(x.valor));
+    const t = busca.trim().toUpperCase();
+    return livres.filter((l) => l.tipo === tipo && (!t || descLanc(l).toUpperCase().includes(t) || String(l.numero_conta || "").includes(t)))
+      .sort((a, b) => Math.abs(valorLanc(a) - alvo) - Math.abs(valorLanc(b) - alvo) || dias(a.pagamento || a.vencimento, x.data) - dias(b.pagamento || b.vencimento, x.data))
+      .slice(0, 12);
+  };
+  const nomeMes = (m) => { const [y, mm] = m.split("-"); return `${["janeiro", "fevereiro", "março", "abril", "maio", "junho", "julho", "agosto", "setembro", "outubro", "novembro", "dezembro"][Number(mm) - 1]}/${y}`; };
+  const mudaMes = (n) => { const [y, m] = mes.split("-").map(Number); const d = new Date(y, m - 1 + n, 1); const nm = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`; if (nm >= CONCILIACAO_INICIO.slice(0, 7)) setMes(nm); };
+
+  return (
+    <div>
+      <Card style={{ padding: 14, marginBottom: 14 }}>
+        <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center" }}>
+          <div style={{ display: "flex", gap: 6 }}>
+            {CONTAS_CONCILIACAO.map((c) => (
+              <button key={c.id} onClick={() => setConta(c.id)} style={{ padding: "7px 14px", borderRadius: 8, border: `1px solid ${conta === c.id ? NAVY : BORDER}`, background: conta === c.id ? NAVY : "#fff", color: conta === c.id ? "#fff" : TEXT, fontWeight: 600, fontSize: 13, cursor: "pointer" }}>{c.label}</button>
+            ))}
+          </div>
+          <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+            <button onClick={() => mudaMes(-1)} style={btnGhostSmall}>←</button>
+            <b style={{ minWidth: 130, textAlign: "center", textTransform: "capitalize" }}>{nomeMes(mes)}</b>
+            <button onClick={() => mudaMes(1)} style={btnGhostSmall}>→</button>
+          </div>
+          <div style={{ flex: 1 }} />
+          <input ref={inputRef} type="file" accept=".ofx,.OFX" style={{ display: "none" }} onChange={(e) => importar(e.target.files?.[0])} />
+          <button onClick={() => inputRef.current?.click()} style={btnPrimary}><Upload size={15} /> Importar extrato OFX ({contaLabel})</button>
+        </div>
+        <div style={{ fontSize: 12, color: MUTED, marginTop: 8 }}>No internet banking do Sicoob: Extrato › escolha o período › exportar em <b>OFX</b>. Pode importar o mesmo período mais de uma vez: o que já entrou não duplica. A conciliação começa em {fmtDataBR(CONCILIACAO_INICIO)}.</div>
+        {msg && <div style={{ fontSize: 13, color: OK, marginTop: 8 }}>{msg}</div>}
+      </Card>
+
+      {linhas === null ? <div style={{ color: MUTED }}>Carregando...</div> : (<>
+        <div style={{ display: "flex", gap: 10, flexWrap: "wrap", marginBottom: 12 }}>
+          {[["Entradas no extrato", brl(entradas), OK], ["Saídas no extrato", brl(saidas), DANGER], ["Conciliadas", `${conciliadas.length} de ${lista.length}`, NAVY], ["Pendentes", String(pendentes.length), pendentes.length ? "#8A5A00" : OK], ["Sugestões prontas", String(sugestoes.size), NAVY]].map(([r, v, cor]) => (
+            <div key={r} style={{ flex: "1 1 150px", background: "#fff", border: `1px solid ${BORDER}`, borderRadius: 10, padding: "8px 12px" }}><div style={{ fontSize: 11, color: MUTED }}>{r}</div><div style={{ fontSize: 18, fontWeight: 800, color: cor }}>{v}</div></div>
+          ))}
+        </div>
+        <Card style={{ padding: 0, overflow: "hidden", marginBottom: 14 }}>
+          <div style={{ display: "flex", gap: 8, alignItems: "center", padding: "10px 14px", flexWrap: "wrap" }}>
+            <b style={{ color: NAVY }}>Extrato {contaLabel}</b>
+            {[["pendentes", `Pendentes (${pendentes.length})`], ["conciliadas", `Conciliadas (${conciliadas.length})`], ["todas", "Todas"]].map(([id, rot]) => (
+              <button key={id} onClick={() => setFiltro(id)} style={{ ...btnGhostSmall, fontSize: 12, borderColor: filtro === id ? GOLD : BORDER, color: filtro === id ? GOLD : TEXT, fontWeight: filtro === id ? 700 : 400 }}>{rot}</button>
+            ))}
+            <div style={{ flex: 1 }} />
+            {sugestoes.size > 0 && <button onClick={confirmarTodas} style={{ ...btnPrimary, fontSize: 12 }}>✓ Confirmar as {sugestoes.size} sugestões</button>}
+          </div>
+          {lista.length === 0 ? <div style={{ padding: 14, fontSize: 13, color: MUTED }}>Nenhum movimento importado para {contaLabel} em {nomeMes(mes)}. Importe o extrato OFX.</div> : (
+            <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 13 }}>
+              <thead><tr style={{ background: "#F4F6FA" }}><th style={thS}>Data</th><th style={thS}>Descrição no banco</th><th style={{ ...thS, textAlign: "right" }}>Valor</th><th style={{ ...thS, width: "42%" }}>No sistema</th></tr></thead>
+              <tbody>
+                {mostrar.map((x) => {
+                  const l = x.lancamento_id ? porId.get(x.lancamento_id) : null;
+                  const sug = sugestoes.get(x.id);
+                  return (
+                    <tr key={x.id} style={{ borderTop: `1px solid ${BORDER}`, verticalAlign: "top", background: x.lancamento_id ? "#F3FAF5" : x.ignorado ? "#F7F7F7" : "transparent" }}>
+                      <td style={{ ...tdS, whiteSpace: "nowrap" }}>{fmtDataBR(x.data).slice(0, 5)}</td>
+                      <td style={tdS}>{x.descricao || "—"}{x.documento && <div style={{ fontSize: 11, color: MUTED }}>doc. {x.documento}</div>}</td>
+                      <td style={{ ...tdS, textAlign: "right", fontFamily: FONT_MONO, fontWeight: 700, color: x.valor < 0 ? DANGER : OK, whiteSpace: "nowrap" }}>{brl(Number(x.valor))}</td>
+                      <td style={tdS}>
+                        {x.lancamento_id ? (
+                          <div style={{ display: "flex", gap: 8, alignItems: "flex-start" }}>
+                            <div style={{ flex: 1 }}><span style={{ color: OK, fontWeight: 700 }}>✓ Conciliado</span> <span style={{ fontSize: 12 }}>{l ? descLanc(l) : "lançamento de outro período"}</span>{l && <div style={{ fontSize: 11, color: MUTED }}>{l.tipo === "pagar" ? "Pagar" : "Receber"} · venc. {fmtDataBR(l.vencimento)} · {brl(valorLanc(l))}</div>}</div>
+                            <button onClick={() => desfazer(x)} style={{ ...btnGhostSmall, fontSize: 11 }}>desfazer</button>
+                          </div>
+                        ) : x.ignorado ? (
+                          <div style={{ display: "flex", gap: 8 }}><div style={{ flex: 1, color: MUTED }}>Fora do sistema: {x.obs || "ignorado"}</div><button onClick={() => desfazer(x)} style={{ ...btnGhostSmall, fontSize: 11 }}>desfazer</button></div>
+                        ) : (<>
+                          {sug ? (
+                            <div style={{ background: "#FFF9E0", border: `1px solid #F0D98A`, borderRadius: 8, padding: "6px 8px" }}>
+                              <div style={{ fontSize: 11, fontWeight: 700, color: "#8A5A00" }}>Sugestão</div>
+                              <div style={{ fontSize: 12 }}>{descLanc(sug)}</div>
+                              <div style={{ fontSize: 11, color: MUTED }}>venc. {fmtDataBR(sug.vencimento)} · {brl(valorLanc(sug))} · {sug.situacao === "quitada" ? `já quitado em ${fmtDataBR(sug.pagamento)}` : <b style={{ color: "#8A5A00" }}>em aberto — confirma e dá baixa</b>}</div>
+                              <div style={{ display: "flex", gap: 6, marginTop: 6, flexWrap: "wrap" }}>
+                                <button disabled={ocupado === x.id} onClick={() => vincular(x, sug)} style={{ ...btnPrimary, fontSize: 12, padding: "5px 12px" }}>{ocupado === x.id ? "..." : "✓ Confirmar"}</button>
+                                <button onClick={() => { setEscolhendo(escolhendo === x.id ? null : x.id); setBusca(""); }} style={{ ...btnGhostSmall, fontSize: 11 }}>outro lançamento</button>
+                                <button onClick={() => ignorar(x)} style={{ ...btnGhostSmall, fontSize: 11 }}>não é do sistema</button>
+                              </div>
+                            </div>
+                          ) : (
+                            <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
+                              <span style={{ fontSize: 12, color: "#8A5A00" }}>Sem lançamento com esse valor e data</span>
+                              <button onClick={() => { setEscolhendo(escolhendo === x.id ? null : x.id); setBusca(""); }} style={{ ...btnGhostSmall, fontSize: 11 }}>escolher lançamento</button>
+                              <button onClick={() => ignorar(x)} style={{ ...btnGhostSmall, fontSize: 11 }}>não é do sistema</button>
+                            </div>
+                          )}
+                          {escolhendo === x.id && (
+                            <div style={{ marginTop: 6, border: `1px solid ${BORDER}`, borderRadius: 8, padding: 6, background: "#fff" }}>
+                              <input autoFocus style={{ ...inputStyle, fontSize: 12, marginBottom: 4 }} placeholder="Buscar fornecedor, cliente, histórico ou nº" value={busca} onChange={(e) => setBusca(e.target.value)} />
+                              {candidatosManuais(x).map((c) => (
+                                <div key={c.id} onClick={() => vincular(x, c)} style={{ padding: "4px 6px", borderTop: `1px solid ${BORDER}`, cursor: "pointer", fontSize: 12, display: "flex", gap: 8 }}>
+                                  <span style={{ flex: 1 }}>{descLanc(c)}<span style={{ color: MUTED }}> · venc. {fmtDataBR(c.vencimento)}{c.situacao === "quitada" ? ` · pago ${fmtDataBR(c.pagamento)}` : ` · ${c.situacao}`}</span></span>
+                                  <b style={{ fontFamily: FONT_MONO, color: Math.abs(valorLanc(c) - Math.abs(x.valor)) < 0.011 ? OK : TEXT }}>{brl(valorLanc(c))}</b>
+                                </div>
+                              ))}
+                              {candidatosManuais(x).length === 0 && <div style={{ fontSize: 12, color: MUTED, padding: 4 }}>Nenhum lançamento livre perto dessa data. Lance em Financeiro › Lançamentos e volte aqui.</div>}
+                            </div>
+                          )}
+                        </>)}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          )}
+        </Card>
+        {lista.length > 0 && semExtrato.length > 0 && (
+          <Card style={{ padding: 0, overflow: "hidden" }}>
+            <div style={{ padding: "10px 14px" }}><b style={{ color: "#8A5A00" }}>Quitados no sistema em {contaLabel} que não aparecem no extrato ({semExtrato.length})</b><div style={{ fontSize: 12, color: MUTED }}>Baixa com data ou conta errada, pagamento que ainda não compensou ou extrato incompleto. Confira cada um.</div></div>
+            <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12 }}>
+              <tbody>{semExtrato.sort((a, b) => a.pagamento.localeCompare(b.pagamento)).map((l) => (
+                <tr key={l.id} style={{ borderTop: `1px solid ${BORDER}` }}>
+                  <td style={{ ...tdS, whiteSpace: "nowrap" }}>{fmtDataBR(l.pagamento).slice(0, 5)}</td>
+                  <td style={tdS}>{descLanc(l)} <span style={{ color: MUTED }}>({l.tipo === "pagar" ? "pagar" : "receber"}{l.numero_conta ? ` · nº ${l.numero_conta}` : ""})</span></td>
+                  <td style={{ ...tdS, textAlign: "right", fontFamily: FONT_MONO, color: l.tipo === "pagar" ? DANGER : OK }}>{brl((l.tipo === "pagar" ? -1 : 1) * valorLanc(l))}</td>
+                </tr>))}</tbody>
+            </table>
+          </Card>
+        )}
+      </>)}
     </div>
   );
 }
